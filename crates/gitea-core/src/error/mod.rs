@@ -1444,8 +1444,8 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The runs that failed, one entry per workflow.
         failed: Vec<FailedRun>,
-        /// What to say beside each advice command about it, never in it: that a command naming
-        /// a commit for a branch does not follow pushes to it.
+        /// What to say about the advice commands, on a line of its own under them: that a
+        /// command naming a commit for a branch does not follow pushes to it.
         note: Option<String>,
     },
     /// `gea doctor` found at least one check that failed. The report, with each check's fix, is
@@ -1474,8 +1474,8 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The workflow files whose runs are still queued or in progress.
         pending: Vec<String>,
-        /// What to say beside each advice command about it, never in it: that a command naming
-        /// a commit for a branch does not follow pushes to it.
+        /// What to say about the advice commands, on a line of its own under them: that a
+        /// command naming a commit for a branch does not follow pushes to it.
         note: Option<String>,
     },
     /// Gitea Actions produced no run at all for one commit, and `gea ci watch` gave up waiting
@@ -1500,8 +1500,8 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The workflow file the user restricted to with `--workflow`, if any.
         workflow: Option<String>,
-        /// What to say beside each advice command about it, never in it: that a command naming
-        /// a commit for a branch does not follow pushes to it.
+        /// What to say about the advice commands, on a line of its own under them: that a
+        /// command naming a commit for a branch does not follow pushes to it.
         note: Option<String>,
     },
     /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
@@ -1678,8 +1678,8 @@ pub enum ErrorKind {
         failed: Vec<(String, StepFailure)>,
         total: usize,
         retry: Option<render::Command>,
-        /// What to say beside `retry`, never in it: that a command naming a commit for a
-        /// branch does not follow pushes to it.
+        /// What to say about `retry`, on a line of its own under it: that a command naming a
+        /// commit for a branch does not follow pushes to it.
         retry_note: Option<String>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the

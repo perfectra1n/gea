@@ -45,8 +45,10 @@ fn a_pinned_hint_says_so_beside_it() {
     let r = Resolved { note: Some(note.into()), ..resolved(Some(SHA)) };
     let out =
         view::render(&r, &[], &testing::term(), Some(&hint("logs", &r, &GlobalOpts::default())));
-    let next = out.lines().find(|l| l.starts_with("next: ")).expect("a next line");
-    assert_eq!(next, format!("next: gea ci logs {SHA} --host git.example.org  ({note})"));
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines.iter().position(|l| l.starts_with("next: ")).expect("a next line");
+    assert_eq!(lines[at], format!("next: gea ci logs {SHA} --host git.example.org"));
+    assert_eq!(lines.get(at + 1).copied(), Some(&*format!("note: {note}")), "{out}");
     assert!(!out.lines().next().unwrap_or_default().contains("pinned"), "{out}");
 }
 
@@ -62,9 +64,12 @@ fn a_pinned_target_s_errors_say_so_beside_their_advice() {
     let red = rendered(&view::verdict(&r, &views, repo_flag(&r, &g, FollowUp::Ci)).unwrap_err());
     let none = rendered(&no_runs_error(&r, &g, None));
     for out in [red, none] {
-        let steps: Vec<&str> = out.lines().filter(|l| l.contains("gea ci ")).collect();
-        assert!(!steps.is_empty(), "{out}");
-        assert!(steps.iter().all(|l| l.ends_with(&format!("  ({note})"))), "{out}");
+        // On a line of its own, never on a command's.
+        assert!(
+            out.lines().filter(|l| l.contains("gea ci ")).all(|l| !l.contains("pinned")),
+            "{out}"
+        );
+        assert!(out.lines().any(|l| l.trim() == format!("note: {note}")), "{out}");
     }
 }
 
@@ -1143,7 +1148,8 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
     let text = rendered(&err);
     assert_eq!(text.matches("ci.yml (run 6442)").count(), 1, "{text}");
     let retry = text.lines().find(|l| l.contains("gea ci rerun")).expect("a retry");
-    assert!(retry.ends_with(&format!("  ({note})")), "{text}");
+    assert!(!retry.contains("pinned"), "{text}");
+    assert!(text.lines().any(|l| l.trim() == format!("note: {note}")), "{text}");
 }
 
 /// Bug this prevents: a refusal said as it happened, then lost when a refused token stopped

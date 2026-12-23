@@ -150,8 +150,8 @@ pub(crate) struct Resolved {
     /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
     /// as the user gave it, or `None` for "here", which must stay implicit.
     pub selector: Option<String>,
-    /// What to say beside a hint about it, printed next to the command and never in it: that
-    /// a hint naming a commit for a branch does not follow pushes to it.
+    /// What to say about a hint, printed on a line of its own under the command and never on
+    /// it: that a hint naming a commit for a branch does not follow pushes to it.
     pub note: Option<String>,
     /// The instance the runs live on, as saved: a follow-up command that carries `-R` always
     /// names it with `--host`, so it reaches this instance wherever it is run.

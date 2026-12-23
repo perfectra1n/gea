@@ -309,6 +309,16 @@ impl Advice {
         self
     }
 
+    /// The note about the advice commands just above, on a line of its own (never on a
+    /// command's), when there is one: a command naming a commit for a branch does not follow
+    /// pushes to it.
+    fn todo_note(self, note: Option<&str>) -> Self {
+        match note {
+            Some(n) => self.todo(Line::note(n)),
+            None => self,
+        }
+    }
+
     /// A line of the remedy. One that shows a masked value in a `gea api` command (see
     /// [`Step::Api`]) brings [`masked_note`] with it, so no remedy can show the mask without
     /// saying it is not the value to send.
@@ -810,11 +820,6 @@ fn request_line(ctx: &RequestCtx) -> Option<String> {
         Some(m) => format!("{m} {path}"),
         None => path.into_owned(),
     })
-}
-
-/// A note about an advice command, to print beside it after two spaces: empty for none.
-fn beside(note: Option<&str>) -> String {
-    note.map(|n| format!("  ({n})")).unwrap_or_default()
 }
 
 /// The `endpoint:` line of a missing route, masked as the `request:` line is, or empty (and so
@@ -2791,7 +2796,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
         CiFailed { repo, target, sha, failed, note } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
-            let beside = beside(note.as_deref());
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
                 .fact("commit", sha.as_str())
@@ -2813,18 +2817,20 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 }
                 a.todo(
                     Line::step(1, ci("logs").flag("--all"))
-                        .and_text(format!("  (every job's log){beside}")),
+                        .and_text("  (every job's log)"),
                 )
+                .todo_note(note.as_deref())
             } else {
                 a.todo(Line::text("read the logs of the jobs that failed, then fix or rerun them."))
                     .todo(
                         Line::step(1, ci("logs"))
-                            .and_text(format!("  (only the failed jobs){beside}")),
+                            .and_text("  (only the failed jobs)"),
                     )
                     .todo(
                         Line::step(2, ci("rerun"))
-                            .and_text(format!("  (rerun only the failed jobs){beside}")),
+                            .and_text("  (rerun only the failed jobs)"),
                     )
+                    .todo_note(note.as_deref())
             }
             .todo(Line::note(
                 "a failed CI run returns exit code 1, as gea pr checks does for a failed check.",
@@ -2833,7 +2839,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         CiPending { repo, target, sha, pending, note } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
-            let beside = beside(note.as_deref());
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             a.fact("commit", sha.as_str())
                 .fact("target", target.as_deref().unwrap_or_default())
@@ -2845,8 +2850,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .todo(Line::text("nothing has failed yet; wait for the runs to finish."))
                 .todo(
                     Line::step(1, ci("watch"))
-                        .and_text(format!("  (follow them to the end){beside}")),
+                        .and_text("  (follow them to the end)"),
                 )
+                .todo_note(note.as_deref())
                 .todo(Line::note(
                     "pending CI returns exit code 8. Rate limits also use this code.",
                 ))
@@ -2858,7 +2864,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // the command, and the rest are things to check.
         CiNoRuns { repo, target, sha, workflow, note } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
-            let beside = beside(note.as_deref());
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
                 .fact("commit", sha.as_str())
@@ -2878,8 +2883,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
             a.todo(
                 Line::step(1, ci("watch").flag("--appear-timeout 300"))
-                    .and_text(format!("  (wait longer for a run to appear){beside}")),
+                    .and_text("  (wait longer for a run to appear)"),
             )
+            .todo_note(note.as_deref())
             .todo(Line::note(
                 "no CI result yet returns exit code 8, as pending CI does.",
             ))
@@ -3258,7 +3264,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // is not a no-op for every verb (a second delete is a 404), so the retry is only what
         // failed, or a command that redoes only what is undone.
         TargetsFailed { phase, failed, retry, retry_note, .. } => {
-            let beside = beside(retry_note.as_deref());
             let a = failures(a, failed);
             let names = || {
                 let quoted: Vec<String> =
@@ -3271,7 +3276,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "nothing was changed. Fix what each failure names, then run the whole \
                          command again:",
                     ))
-                    .todo(Line::step(1, reaching(ctx, cmd)).and_text(beside.clone())),
+                    .todo(Line::step(1, reaching(ctx, cmd)))
+                    .todo_note(retry_note.as_deref()),
                 (TargetsPhase::Check, None) => a.todo(Line::text(
                     "nothing was changed. Fix what each failure names, then run the whole \
                      command again, every target included.",
@@ -3283,7 +3289,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "the other targets are done. Fix what each failure names, then run:",
                     ))
-                    .todo(Line::step(1, reaching(ctx, cmd)).and_text(beside)),
+                    .todo(Line::step(1, reaching(ctx, cmd)))
+                    .todo_note(retry_note.as_deref()),
                 (TargetsPhase::Act, None) => a
                     .todo(Line::text(
                         "the other targets are done. Fix what each failure names, then run the \
@@ -5919,8 +5926,8 @@ mod tests {
     }
 
     /// Bug this prevents: a `gea ci` advice command pinned to a commit for a branch printed
-    /// with nothing to say so, where the `next:` line beside it did. Each command of the
-    /// advice carries the note beside it, outside the command.
+    /// with nothing to say so, where the `next:` line did. The advice carries the note on a
+    /// line of its own, under its commands, never on a command's line.
     #[test]
     fn a_pinned_ci_advice_command_says_so_beside_it() {
         let sha: crate::types::CommitSha =
@@ -5951,11 +5958,10 @@ mod tests {
             },
         ] {
             let out = snap(kind, RequestCtx::default());
+            // On a line of its own, never on a command's.
             let steps: Vec<&str> = out.lines().filter(|l| l.contains("gea ci ")).collect();
-            assert!(!steps.is_empty(), "{out}");
-            for step in steps {
-                assert!(step.ends_with(&format!("  ({note})")), "{step}");
-            }
+            assert!(!steps.is_empty() && steps.iter().all(|l| !l.contains("pinned")), "{out}");
+            assert!(out.lines().any(|l| l.trim() == format!("note: {note}")), "{out}");
         }
     }
 

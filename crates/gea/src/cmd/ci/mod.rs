@@ -492,8 +492,11 @@ async fn rerun(
     // The reruns that went through are worth watching even when another was refused, or the
     // token or the connection failed on a later one.
     if reruns.reran > 0 {
-        let next = hint("watch", &resolved, globals);
-        emit.line(&format!("next: {next}{}", view::beside(&resolved)))?;
+        emit.line(&format!("next: {}", hint("watch", &resolved, globals)))?;
+        // The note about it on a line of its own, never on the command's.
+        if let Some(note) = &resolved.note {
+            emit.line(&format!("note: {note}"))?;
+        }
     }
     if reruns.into_result(&resolved, repo_flag(&resolved, globals, FollowUp::Ci))? == 0 {
         // Nothing printed, but `--output`'s file must still hold this run's empty answer.
