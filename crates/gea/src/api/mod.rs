@@ -494,11 +494,18 @@ fn refuse_a_url(endpoint: &str) -> Result<()> {
     // holds an `@` (`docs//guide.md?ref=v@2`) is refused too, and told to drop the `//`. An
     // ordinary route's query is sent as typed and never quoted, so it is not read.
     if path.contains("//") && gitea_core::types::holds_unreadable_url(endpoint) {
-        return Err(usage(
+        // A `//` inside a route is told to go; an endpoint that starts as a URL, to be a path.
+        let route = !gitea_core::types::written_as_url(gitea_core::types::unwrapped(path));
+        let advice = if route {
+            " (a path with a '//' and an '@' after it is read as such a URL: write it without '//')"
+        } else {
+            ""
+        };
+        return Err(usage(format!(
             "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
-             takes a path on the instance, such as `gea api user`; pick the instance with --host \
-             (a path with a '//' and an '@' after it is read as such a URL: write it without '//')",
-        ));
+             takes a path on the instance, such as `gea api user`; pick the instance with \
+             --host{advice}"
+        )));
     }
     // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
     // anywhere after a `://`, as every argument parser reads an address.
@@ -791,8 +798,13 @@ mod tests {
             );
             assert!(e.to_string().contains("--host"), "{url}: {e}");
         }
+        // A `//` inside a route is told to go; a URL is told to be a path.
         let e = refuse_a_url("repos/o/r/contents/docs//guide.md?ref=release@2").unwrap_err();
         assert!(e.to_string().contains("without '//'"), "{e}");
+        for url in ["https://user:p?ss@forge.test/api/v1/user", "//user:p?ss@h/user"] {
+            let said = refuse_a_url(url).unwrap_err().to_string();
+            assert!(!said.contains("without '//'") && said.contains("--host"), "{url}: {said}");
+        }
         // A query may carry a URL as a value; the path is what must not be one.
         for path in [
             "user",
