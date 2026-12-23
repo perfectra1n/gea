@@ -69,10 +69,18 @@ fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
     // A script changed by hand (a line added after gea's marker) is someone's own: left as it
     // is, and said.
     if crate::cmd::completion::edited(&installed) {
+        // The command doctor names, from the one helper: `gea` when PATH has one, else this
+        // binary by its path.
+        let on_path = crate::cmd::doctor::find_on_path(
+            std::env::var_os("PATH"),
+            std::env::var("PATHEXT").ok(),
+        );
+        let program = crate::cmd::doctor::script_program(Some(binary), on_path.as_deref());
+        let command =
+            crate::cmd::doctor::write_script(&program, file.shell, Some(&installed), &file.path);
         return Err(format!(
             "it was changed after gea wrote it, so it was left as it is; to bring it up to date, \
-             write it again with `gea {} > FILE` and add your lines back",
-            crate::cmd::completion::regenerate_args(file.shell, kind).join(" ")
+             write it again with `{command}` and add your lines back"
         ));
     }
     let output = Command::new(binary)
@@ -223,6 +231,27 @@ mod tests {
         let results = refresh(&bin, &installed(&host(root), root));
         let said = results[0].1.as_ref().expect_err("left");
         assert!(said.contains("gea completion fish --static"), "{said}");
+    }
+
+    /// Bug this prevents: the command gea upgrade names for writing an edited script again
+    /// differing from doctor's, a POSIX `> FILE` even for a PowerShell script (whose `>` writes
+    /// UTF-16 in PowerShell 5.1). Both are built by the one helper: PowerShell's own quoting and
+    /// `Set-Content` for a PowerShell script, the file named.
+    #[test]
+    fn an_edited_powershell_script_is_told_doctors_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ps1 = root.join("gea.completion.ps1");
+        std::fs::write(&ps1, "x\n# gea 0.0.1 dynamic completion\nmine\n").unwrap();
+        let bin = fake_binary(root, r##"echo "# args: $*""##);
+        let results = refresh(&bin, &installed(&host(root), root));
+        let said = results
+            .iter()
+            .find(|(f, _)| f.shell == "powershell")
+            .map(|(_, r)| r.clone().expect_err("left"))
+            .expect("the PowerShell script");
+        assert!(said.contains("completion powershell | Set-Content -Encoding utf8"), "{said}");
+        assert!(said.contains(&ps1.to_string_lossy().into_owned()), "{said}");
     }
 
     /// A script that cannot be read (not UTF-8 or UTF-16) is left as it is, and said: its kind

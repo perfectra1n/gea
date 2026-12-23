@@ -23,7 +23,7 @@
 pub mod check;
 mod offline;
 
-pub use offline::find_on_path;
+pub use offline::{find_on_path, program as script_program, write_script};
 mod online;
 
 use std::path::{Path, PathBuf};

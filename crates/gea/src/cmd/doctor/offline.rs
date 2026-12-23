@@ -644,16 +644,13 @@ pub fn completion_with(
                 (format!("{} was written by another version of gea", path.display()), true)
             }
         };
-        let command = regenerate_fix(program, shell, text.as_deref());
+        let command = write_script(program, shell, text.as_deref(), path);
         // The one place a fix is offered, and never for an edited script: the command that
         // writes it again is said, for the reader to run and add their lines back.
         match (write_again, edited) {
             (true, false) => {
                 problems.push(problem);
-                fixes.push(match shell.as_str() {
-                    "powershell" => command.to_file_powershell(path),
-                    _ => command.to_file(path),
-                });
+                fixes.push(command);
             }
             (write_again, true) => {
                 // Only the edit to say (it would not be written again otherwise): said once.
@@ -675,6 +672,18 @@ pub fn completion_with(
     }
     let listed: Vec<String> = files.iter().map(|(_, p, _)| p.display().to_string()).collect();
     Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
+}
+
+/// The command that writes the completion script at `path` again for `shell`, as its installed
+/// text says it was written (`--static` kept): run with `program`, in that shell's own quoting,
+/// and saved as that shell needs (`| Set-Content -Encoding utf8` for PowerShell, whose `>` writes
+/// UTF-16 in 5.1). The one place it is built, for doctor and `gea upgrade` alike.
+pub fn write_script(program: &str, shell: &str, installed: Option<&str>, path: &Path) -> Fix {
+    let command = regenerate_fix(program, shell, installed);
+    match shell {
+        "powershell" => command.to_file_powershell(path),
+        _ => command.to_file(path),
+    }
 }
 
 /// [`regenerate`] as a command for the shell the script is for: PowerShell's own quoting, with
@@ -1034,7 +1043,8 @@ mod tests {
         let path = PathBuf::from("/c/_gea");
         let edited = Some("#compdef gea\n# gea 0.0.1 static completion\nmine\n".to_owned());
         let c = completion(&[("zsh".to_owned(), path, edited)], "/opt/my gea/gea");
-        assert!(c.detail.contains("`'/opt/my gea/gea' completion zsh --static`"), "{}", c.detail);
+        let said = "`'/opt/my gea/gea' completion zsh --static > /c/_gea`";
+        assert!(c.detail.contains(said), "{}", c.detail);
     }
 
     /// A current PowerShell script, as `gea completion powershell` writes it naming `program`.
@@ -1178,7 +1188,9 @@ mod tests {
         let edited = Some("x\n# gea 0.0.1 dynamic completion\nmine\n".to_owned());
         let ps = completion(&[("powershell".to_owned(), PathBuf::from("C:/p.ps1"), edited)], exe);
         assert!(
-            ps.detail.contains(r"`& 'C:\Program Files\gea''s\gea.exe' completion powershell`"),
+            ps.detail.contains(
+                r"`& 'C:\Program Files\gea''s\gea.exe' completion powershell | Set-Content"
+            ),
             "{}",
             ps.detail
         );
