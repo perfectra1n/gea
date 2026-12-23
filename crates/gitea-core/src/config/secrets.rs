@@ -1184,6 +1184,7 @@ impl<'a> Credentials<'a> {
                     self.file.delete(host, login, slot, hosts)?;
                     hosts.set_cached_store(host, CredentialStore::Keyring);
                     hosts.save_if_dirty()?;
+                    self.kept_unless_gone(hosts, host, login, slot, storing)?;
                     return Ok(source);
                 }
                 // Fall through to the file store. Losing the login entirely because the
@@ -1207,7 +1208,28 @@ impl<'a> Credentials<'a> {
         // keyring would be read first, and hold the stale copy.
         hosts.set_cached_store(host, kind);
         hosts.save_if_dirty()?;
+        self.kept_unless_gone(hosts, host, login, slot, storing)?;
         Ok(source)
+    }
+
+    /// A renewal whose login another gea logged out while it ran (the save left the login out):
+    /// the secret just written is no one's, and is taken back out of every store, so none is
+    /// left behind; and the renewal is refused, as the login is not there to renew.
+    fn kept_unless_gone(
+        &mut self,
+        hosts: &mut Hosts,
+        host: &HostKey,
+        login: &str,
+        slot: Slot,
+        storing: Storing,
+    ) -> Result<()> {
+        if storing != Storing::Renewal || hosts.get(host).and_then(|e| e.login(login)).is_some() {
+            return Ok(());
+        }
+        for kind in [CredentialStore::Keyring, CredentialStore::File] {
+            let _ = self.delete_in(kind, host, login, slot, hosts);
+        }
+        Err(Error::new(ErrorKind::NotAuthenticated { host: host.to_string() }))
     }
 
     /// Removes **every** credential for a login, from every store that could hold one. Keyring
@@ -1406,6 +1428,39 @@ mod tests {
         let entry = saved.get(&key).unwrap();
         assert!(entry.login("new").is_some(), "{:?}", std::fs::read_to_string(&path));
         assert_eq!(entry.active_login.as_deref(), Some("new"));
+    }
+
+    /// Bug this prevents: an OAuth refresh (or a renewed web session) racing `auth logout` in
+    /// another gea: the renewed secret written to the keyring, the save then leaving the login
+    /// out as logged out, and the secret staying in the keyring, no one's, until found. A renewal
+    /// whose login is gone takes its secret back out, and says so.
+    #[test]
+    fn a_renewal_racing_a_logout_leaves_no_secret_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let with_ada = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+                        active_login = \"ada\"\ncredential_store = \"keyring\"\n\n\
+                        [[hosts.logins]]\nuser = \"ada\"\n";
+        crate::config::write_atomic(&path, with_ada, Some(0o600)).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        // Another gea logs ada out meanwhile.
+        let gone = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n";
+        crate::config::write_atomic(&path, gone, Some(0o600)).unwrap();
+        let env = MapEnv::new();
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let renewed = creds.store(
+            &mut hosts,
+            &key,
+            "ada",
+            &"renewed".into(),
+            Grant::OAUTH2,
+            Storing::Renewal,
+        );
+        assert!(renewed.is_err(), "the login is gone");
+        let left = creds.keyring.get(&key, "ada", Slot::Api, &hosts).unwrap();
+        assert!(left.is_none(), "the renewed secret stayed in the keyring");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("renewed"));
     }
 
     /// Bug this prevents: a Gitea Actions job's token sent to whichever instance a runner's
