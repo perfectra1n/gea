@@ -2621,6 +2621,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
+        // Found by gea itself, with no request behind it (an autostash's conflicts, a branch
+        // that moved): its own words, which say what to do; no server read, no scope note.
+        StateConflict { resource, state, server_message }
+            if ctx.method.is_none() && ctx.status.is_none() && !server_message.is_empty() =>
+        {
+            a.fact("resource", resource.as_deref().unwrap_or_default())
+                .fact("state", state.as_deref().unwrap_or_default())
+                .fact("found", quoted(server_message))
+                .todo(Line::text("what it found is said above, with what to do about it."))
+                .todo(Line::step(1, api_command(ctx)).and_text("  (what the command acted on)"))
+                .todo(Line::text("2. do as said above, then run the command again").hang(3))
+        }
         StateConflict { resource, state, server_message } => a
             .fact("resource", resource.as_deref().unwrap_or_default())
             .fact("state", state.as_deref().unwrap_or_default())
@@ -5231,6 +5243,30 @@ mod tests {
             },
             c
         ));
+    }
+
+    /// Bug this prevents: a state gea found itself (uncommitted changes an autostash left in
+    /// conflict, a branch that moved) rendered as what "the server says", with a `gea api` read
+    /// and a note on token scopes, none of which has anything to do with it. With no request
+    /// behind it, it is said as gea's own finding, and what to do is what it says.
+    #[test]
+    fn a_state_found_locally_is_not_what_the_server_says() {
+        let kind = || ErrorKind::StateConflict {
+            resource: Some("branch main".into()),
+            state: Some("in conflict".into()),
+            server_message: "main was moved, but the changes are now conflicts in f".into(),
+        };
+        let local = render(&Error::new(kind()), Color::Never);
+        assert!(!local.contains("server says"), "{local}");
+        assert!(!local.contains("token scopes"), "{local}");
+        assert!(
+            local.contains("main was moved, but the changes are now conflicts in f"),
+            "{local}"
+        );
+        let mut c = ctx();
+        c.status = Some(405);
+        let remote = render(&Error::new(kind()).with_ctx(c), Color::Never);
+        assert!(remote.contains("server says"), "{remote}");
     }
 
     #[test]
