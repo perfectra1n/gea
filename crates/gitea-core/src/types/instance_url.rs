@@ -316,15 +316,20 @@ fn spanning_userinfo_masked(text: &str) -> String {
         // `@` of the prose around (`a literal @ in a path`, `… is down; ping @alice`).
         let host_follows =
             |at: usize| span[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
-        // Not a port's `:` (digits, then whitespace, a `/` or the end): `host:3000 is down`.
+        // Not a port's `:` (digits, then whitespace, a `/` or the end, after a name that is
+        // surely a host): `host.test:3000 is down`. After a name that may be a user's, digits
+        // then a space begin a password (`ada:12 34@host`).
         let user_colon = |at: usize| {
             span[..at].find(':').is_some_and(|colon| {
+                let before = &span[..colon];
                 let after = &span[colon + 1..];
                 let digits =
                     after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-                let port = digits > 0
+                let host = before.eq_ignore_ascii_case("localhost") || real_host(before, true);
+                let port = host
+                    && digits > 0
                     && after[digits..].chars().next().is_none_or(|c| c.is_whitespace() || c == '/');
-                !span[..colon].contains(char::is_whitespace) && !port
+                !before.contains(char::is_whitespace) && !port
             })
         };
         let end = span.rmatch_indices('@').map(|(at, _)| at).find(|&at| {
@@ -903,6 +908,31 @@ mod tests {
             masked_text("see https://forge.test/o/r/@x and a@b"),
             "see https://<redacted>@x and a@b"
         );
+    }
+
+    /// Bug this prevents: a password starting with digits then a space (`ada:12 34@host`) read
+    /// as a port, so it was shown. A port follows a name that is surely a host; best-effort
+    /// beyond that, as every masking is: a dotted user name (`ada.lovelace:12 34@host`) still
+    /// reads as a host and its port, which is why no refusal relies on masking
+    /// ([`holds_unreadable_url`]).
+    #[test]
+    fn a_password_starting_with_digits_then_a_space_is_no_port() {
+        for typed in [
+            "see https://ada:12 34@forge.test/o/r please",
+            "see https://ada:1 s3cret@forge.test/o/r please",
+        ] {
+            assert_eq!(masked_text(typed), "see https://<redacted>@forge.test/o/r please");
+        }
+        for port in [
+            "https://forge.test:3000 is down; ping ops@corp.org",
+            "https://localhost:3000 is down; ping ops@corp.org",
+            "https://10.0.0.1:3000 is down; ping ops@corp.org",
+        ] {
+            assert_eq!(masked_text(port), port);
+        }
+        let dotted = "see https://ada.lovelace:12 34@forge.test/o/r";
+        assert!(masked_text(dotted).contains("12"), "best-effort: read as a host and its port");
+        assert!(holds_unreadable_url(dotted));
     }
 
     /// What a message shows of a typed value: the value as `show` makes it, or nothing of one
