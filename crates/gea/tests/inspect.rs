@@ -538,6 +538,8 @@ fn a_bare_gea_with_the_variable_set_prints_the_script() {
     let help = cmd(dir.path()).args(["completion", "--help"]).output().unwrap();
     let help = text(&help.stdout);
     assert!(help.contains("GEA_COMPLETE") && help.contains("bare `gea`"), "{help}");
+    // And which gea the PowerShell script calls.
+    assert!(help.contains("PowerShell script calls the `gea` on PATH"), "{help}");
 }
 
 /// Bug this prevents: fish (and bash) completing nothing for a path the user started with `~/`,

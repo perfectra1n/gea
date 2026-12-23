@@ -69,7 +69,11 @@ or instance. Individual raw operations are not included in it. Find them with
 The scripts call `gea -- <words>` with GEA_COMPLETE set; only that call is a
 completion request. A bare `gea` with GEA_COMPLETE set prints the script, as
 `source <(GEA_COMPLETE=bash gea)` expects, so a GEA_COMPLETE left set in a shell
-changes only what a bare `gea` does; any other command runs as usual.";
+changes only what a bare `gea` does; any other command runs as usual.
+
+The PowerShell script calls the `gea` on PATH, so it follows what `gea` means in
+that shell (a version manager's shim included); only when PATH has no gea as it
+is written does it name this gea by its path.";
 
 /// The shells gea writes scripts for.
 ///
@@ -743,11 +747,12 @@ mod tests {
         assert!(script(Shell::Zsh, true).contains("_CLAP_COMPLETE_INDEX"));
     }
 
-    /// Bug this prevents: the PowerShell script calling whichever `gea` is on `PATH` (or none),
-    /// rather than the gea that wrote it, as clap's script does: a gea run from a directory not
-    /// on `PATH` completed nothing, or through another version.
+    /// The program the PowerShell script calls ([`program_for`] decides which): `gea`, or a path
+    /// in base64 so no quote in it ends a string, with the fallback to the `gea` on `PATH` kept
+    /// for when that path is gone. Bug this prevents: a path with a curly quote ending the
+    /// string and running the rest as code, and the fallback rewritten to the same path.
     #[test]
-    fn the_powershell_script_calls_the_gea_that_wrote_it() {
+    fn the_powershell_script_names_its_program_safely() {
         let ps = powershell_script("/opt/my gea’s/gea");
         // In base64, so no quote in the path (here a curly one) ends a string.
         let encoded = base64("/opt/my gea’s/gea".as_bytes());
