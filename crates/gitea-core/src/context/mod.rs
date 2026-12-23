@@ -177,6 +177,9 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
         let mut on_several = None;
         for url in remote.urls() {
             match remote_url::resolve(url, &keys) {
+                // Past the first plain remote, a same-ranked one is looked at only for whether
+                // it ties: its host is never the answer, so nothing about it can fail the command.
+                Resolution::Matched { .. } if plain.is_some() => break,
                 Resolution::Matched { host, .. } => {
                     hosts.over_https_only(url, host)?;
                     matched = Some(hosts.lookup_seen(host.as_str())?);
@@ -1115,6 +1118,16 @@ mod tests {
             .with_remote("beta", "git@h.example:o/r.git");
         assert!(resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).is_ok());
         assert!(host_from_remotes(&hosts, &git).unwrap().is_some());
+        // Bug this prevents: a same-ranked remote after the plain one failing the command over
+        // its own address (named over https for a host saved over http), though it is looked
+        // at only for whether it ties: its host is never the answer.
+        let mut hosts = hosts_with(&["https://h.example:3000"]);
+        hosts.add_host("http://x.example").unwrap();
+        let git = FakeGit::repo()
+            .with_remote("alpha", "https://h.example:3000/o/r.git")
+            .with_remote("beta", "https://x.example/o/r.git");
+        let host = host_from_remotes(&hosts, &git).unwrap();
+        assert_eq!(host.as_ref().map(HostKey::as_str), Some("h.example:3000"));
     }
 
     #[test]
