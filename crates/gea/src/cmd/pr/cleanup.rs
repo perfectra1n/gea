@@ -958,26 +958,29 @@ pub enum FastForward {
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
 /// ([`support::fetch_remote_tip`]), merged `--ff-only` (which leaves ignored files alone) by its
-/// id. The caller says how it went.
-pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
+/// id. The caller says how it went; an error is only what is neither (Ctrl-C).
+pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> Result<FastForward> {
     let Ok(Some(tip)) = support::fetch_remote_tip(git, remote, base, true) else {
-        return FastForward::Failed;
+        return Ok(FastForward::Failed);
     };
-    match git.merge_ff_only(&tip) {
+    Ok(match git.merge_ff_only(&tip) {
         Ok(true) => match support::refuse_conflicts_left(git, base) {
             Ok(()) => FastForward::Done,
             // Conflicts only when that is what was found; git failing to say is a fast-forward
-            // done that could not be checked.
+            // done that could not be checked; anything else as it came.
             Err(e) => match e.kind() {
                 gitea_core::ErrorKind::WorkTreeConflict { found, .. } => {
                     FastForward::Conflicts(found.clone())
                 }
-                _ => FastForward::Unchecked(support::git_said(&e)),
+                gitea_core::ErrorKind::GitFailed { .. } => {
+                    FastForward::Unchecked(support::git_said(&e))
+                }
+                _ => return Err(e),
             },
         },
         Ok(false) => FastForward::Failed,
         Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),
-    }
+    })
 }
 
 /// The `remote.<name>.<key>` gea sets to `true` on a remote it added itself. Only a remote marked

@@ -119,8 +119,11 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
         // Moved: a conflict check git could not do is said as that, never as the move failing.
         return match refuse_conflicts_left(git, branch) {
             Ok(()) => Ok(Forwarded::Done),
-            Err(e) if matches!(e.kind(), gitea_core::ErrorKind::WorkTreeConflict { .. }) => Err(e),
-            Err(e) => Err(unchecked_conflicts(branch, &e)),
+            // Only git failing to say; anything else (Ctrl-C) as it came.
+            Err(e) if matches!(e.kind(), gitea_core::ErrorKind::GitFailed { .. }) => {
+                Err(unchecked_conflicts(branch, &e))
+            }
+            Err(e) => Err(e),
         };
     }
     let failure = || {
@@ -308,8 +311,9 @@ struct KeptTip {
 
 impl Kept {
     /// After the reset: done, the note that the tip was set aside, and where. Failed, the kept
-    /// ref is dropped (only where it was put) while the branch is still at the old tip, which
-    /// holds the commits itself; a reset git reported as failed after the branch moved (a
+    /// ref is dropped quietly (only where it was put) while the branch still holds the old tip,
+    /// at it or past it (a reset refused because it moved meanwhile): the commits are the
+    /// branch's still. A reset git reported as failed after the branch moved off them (a
     /// `post-checkout` hook that exits 1) keeps it, and says so beside the failure. A dry run's
     /// withheld reset is its own answer.
     pub fn settle<T>(self, git: &dyn GitCtx, reset: Result<T>) -> Result<T> {
@@ -322,7 +326,10 @@ impl Kept {
             Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
             Err(e) => {
                 let full = format!("refs/heads/{}", kept.branch);
-                if git.ref_id(&full).ok().flatten().as_deref() == Some(kept.old.as_str()) {
+                let holds = git.ref_id(&full).ok().flatten().is_some_and(|now| {
+                    now == kept.old || git.is_ancestor(&kept.old, &now).unwrap_or(false)
+                });
+                if holds {
                     let _ = git.try_run(&["update-ref", "-d", &kept.name, &kept.old]);
                 } else {
                     super::warn(&kept.note);
@@ -413,9 +420,11 @@ pub fn set_aside(git: &dyn GitCtx, branch: &str, old: &str, tip: &str) -> Result
 }
 
 /// Whether `update-ref` failed because the ref was there already, or another git was writing
-/// it: `reference already exists`, a lock file that `File exists`.
+/// it: `reference already exists`, a lock file that `File exists`. Not a ref where the name's
+/// directory would go (`'refs/gea/kept' exists; cannot create`), which no other name escapes.
 fn taken(err: &gitea_core::Error) -> bool {
-    matches!(err.kind(), gitea_core::ErrorKind::GitFailed { stderr, .. } if stderr.contains("exists"))
+    matches!(err.kind(), gitea_core::ErrorKind::GitFailed { stderr, .. }
+        if stderr.contains("reference already exists") || stderr.contains("File exists"))
 }
 
 /// How many tips [`set_aside`] keeps under [`KEPT`], and how to list and drop them, for `pr
@@ -549,6 +558,12 @@ mod tests {
         );
         // Bug this prevents: only "Git command failed: git status" said, not why.
         assert!(shown.contains("unable to read the index"), "{shown}");
+        // Bug this prevents: Ctrl-C during the check (exit 130) said as "unchecked for
+        // conflicts" (exit 1). Only git failing to say is; anything else is as it came.
+        let e = fast_forward_to(&FakeGit::repo().with_cancelled_status(), "main", "abc")
+            .expect_err("cancelled");
+        assert!(matches!(e.kind(), gitea_core::ErrorKind::Cancelled), "{e:?}");
+        assert_eq!(e.exit_code(), 130);
     }
 
     /// A repository with `topic` checked out, one commit ahead of `main`, for the reset tests:
@@ -600,6 +615,47 @@ mod tests {
         kept.settle(&git, reset).expect_err("the hook failed");
         assert_eq!(sh_in(repo.path(), &["rev-parse", "refs/heads/topic"]), main, "moved");
         assert_eq!(sh_in(repo.path(), &["rev-parse", "refs/gea/kept/topic"]), topic, "kept");
+    }
+
+    /// Bug this prevents: a reset refused because the branch moved meanwhile (a commit on top)
+    /// leaving a kept ref and a note that commits were set aside, though the branch holds them
+    /// still. It goes quietly.
+    #[test]
+    fn a_reset_refused_for_a_moved_branch_keeps_nothing() {
+        use gitea_core::context::git::{Checkout, GitCli};
+        let (repo, main, topic) = topic_ahead();
+        let git = GitCli::in_dir(repo.path());
+        let kept = set_aside(&git, "topic", &topic, &main).unwrap();
+        sh_in(repo.path(), &["commit", "-q", "--allow-empty", "-m", "meanwhile"]);
+        let to = Checkout::new_branch("topic").from_point(&main).forced(true);
+        kept.settle(&git, reset_checked_out(&git, "topic", &topic, &to)).expect_err("moved");
+        assert_eq!(sh_in(repo.path(), &["for-each-ref", "refs/gea/kept/"]), "");
+    }
+
+    /// Bug this prevents: a name refused for good (a ref where the name's directory would go,
+    /// `'refs/gea/kept' exists; cannot create`) taken for one taken by another tip, and every
+    /// name tried. Only `reference already exists` and a lock's `File exists` are.
+    #[test]
+    fn only_a_taken_name_is_tried_again() {
+        let failed = |stderr: &str| {
+            gitea_core::Error::new(gitea_core::ErrorKind::GitFailed {
+                command: "git update-ref".into(),
+                stderr: stderr.into(),
+                status: Some(128),
+            })
+        };
+        assert!(taken(&failed(
+            "fatal: update_ref failed for ref 'refs/gea/kept/x': cannot lock ref \
+             'refs/gea/kept/x': reference already exists"
+        )));
+        assert!(taken(&failed(
+            "fatal: cannot lock ref 'refs/gea/kept/x': Unable to create \
+             '/r/.git/refs/gea/kept/x.lock': File exists."
+        )));
+        assert!(!taken(&failed(
+            "fatal: cannot lock ref 'refs/gea/kept/x': 'refs/gea/kept' exists; cannot create \
+             'refs/gea/kept/x'"
+        )));
     }
 
     /// Bug this prevents: the reset of a checked-out branch done from an `old` read earlier,

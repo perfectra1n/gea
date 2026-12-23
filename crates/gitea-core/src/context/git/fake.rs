@@ -69,6 +69,8 @@ pub struct FakeGit {
     refusing: Vec<String>,
     /// Whether `git status` fails (an index git cannot read).
     status_fails: bool,
+    /// `git status --porcelain -z` interrupted (Ctrl-C) rather than failed.
+    status_cancelled: bool,
     /// Other refs than branches, by full name, and the ids they point at.
     refs: BTreeMap<String, String>,
     /// A config key (its ending) whose write git refuses, for a test of what a failed write does.
@@ -323,6 +325,13 @@ impl FakeGit {
         self
     }
 
+    /// Make `git status --porcelain -z` interrupted, as Ctrl-C does: [`crate::ErrorKind::Cancelled`].
+    #[must_use]
+    pub fn with_cancelled_status(mut self) -> Self {
+        self.status_cancelled = true;
+        self
+    }
+
     /// Make `git status --porcelain -z` fail, as it does over an index git cannot read.
     #[must_use]
     pub fn with_failing_status(mut self) -> Self {
@@ -440,10 +449,15 @@ impl GitCtx for FakeGit {
             ["rev-parse", "--verify", "--quiet", "HEAD"]
                 if self.branch.is_some() && !self.revs.contains("HEAD") =>
             {
+                // Where `show-ref` looks: the branches, then the refs.
+                let current = self.branch.as_deref().unwrap_or_default();
                 let at = self
-                    .branch
-                    .as_deref()
-                    .and_then(|b| self.refs.get(&format!("refs/heads/{b}")).cloned())
+                    .branches
+                    .borrow()
+                    .iter()
+                    .find(|b| b.name == current)
+                    .map(|b| b.tip.clone())
+                    .or_else(|| self.refs.get(&format!("refs/heads/{current}")).cloned())
                     .unwrap_or_else(|| FAKE_HEAD.to_owned());
                 return Ok(GitOutput::success().with_stdout(format!("{at}\n")));
             }
@@ -509,6 +523,9 @@ impl GitCtx for FakeGit {
             ["status", "--porcelain", "--untracked-files=normal"]
             | ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
+            }
+            ["status", "--porcelain", "-z", "--untracked-files=no"] if self.status_cancelled => {
+                return Err(crate::Error::new(crate::ErrorKind::Cancelled));
             }
             ["status", "--porcelain", "-z", "--untracked-files=no"] if self.status_fails => {
                 return Ok(GitOutput::failure(128, "fatal: unable to read the index"));

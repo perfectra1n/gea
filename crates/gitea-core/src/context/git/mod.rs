@@ -868,7 +868,7 @@ pub fn could_not_reach(err: &Error) -> bool {
         "does not appear to be a git repository",
         "repository not found",
     ];
-    const UNREACHED: [&str; 10] = [
+    const UNREACHED: [&str; 14] = [
         "could not resolve host",
         "could not resolve hostname",
         "couldn't resolve host",
@@ -879,6 +879,10 @@ pub fn could_not_reach(err: &Error) -> bool {
         "network is unreachable",
         "could not read username",
         "could not read password",
+        "no route to host",
+        "unable to look up",
+        "name or service not known",
+        "temporary failure in name resolution",
     ];
     !ANSWERED.iter().any(|a| said.contains(a)) && UNREACHED.iter().any(|u| said.contains(u))
 }

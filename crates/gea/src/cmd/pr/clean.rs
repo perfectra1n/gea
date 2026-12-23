@@ -140,8 +140,8 @@ async fn tidy(
         Some(Pruned::Deleted { branch, switched_to }) => {
             if let Some(base) = switched_to {
                 let mut conflicts = None;
-                let level =
-                    remote.map_or(FastForward::Failed, |r| cleanup::fast_forward(git, base, r));
+                let level = remote
+                    .map_or(Ok(FastForward::Failed), |r| cleanup::fast_forward(git, base, r))?;
                 let said = match level {
                     FastForward::Done => format!("switched to {base} and fast-forwarded it"),
                     FastForward::Failed => format!(
@@ -854,7 +854,7 @@ mod tests {
         };
         let git = advertised().with_in_the_way(&["local.toml"]);
         assert_eq!(
-            cleanup::fast_forward(&git, "main", "origin"),
+            cleanup::fast_forward(&git, "main", "origin").unwrap(),
             cleanup::FastForward::InTheWay(Blocked {
                 overwrite: vec!["local.toml".to_owned()],
                 remove: vec![]
@@ -862,17 +862,17 @@ mod tests {
         );
         let diverged = advertised().with_diverged_branch();
         assert_eq!(
-            cleanup::fast_forward(&diverged, "main", "origin"),
+            cleanup::fast_forward(&diverged, "main", "origin").unwrap(),
             cleanup::FastForward::Failed
         );
         assert_eq!(
-            cleanup::fast_forward(&advertised(), "main", "origin"),
+            cleanup::fast_forward(&advertised(), "main", "origin").unwrap(),
             cleanup::FastForward::Done
         );
         // Untracked files the fast-forward would remove are named, as removed.
         let removes = advertised().with_removed_in_the_way(&["f"]);
         assert_eq!(
-            cleanup::fast_forward(&removes, "main", "origin"),
+            cleanup::fast_forward(&removes, "main", "origin").unwrap(),
             cleanup::FastForward::InTheWay(Blocked {
                 overwrite: vec![],
                 remove: vec!["f".to_owned()]
@@ -880,13 +880,13 @@ mod tests {
         );
         // The remote has no such branch any more: nothing to fast-forward to.
         assert_eq!(
-            cleanup::fast_forward(&FakeGit::repo(), "main", "origin"),
+            cleanup::fast_forward(&FakeGit::repo(), "main", "origin").unwrap(),
             cleanup::FastForward::Failed
         );
         // Bug this prevents: with `merge.autoStash`, a fast-forward whose stashed changes came
         // back as conflicts reported as done. It says so, naming them.
         let clashed = advertised().with_status("UU f.txt");
-        match cleanup::fast_forward(&clashed, "main", "origin") {
+        match cleanup::fast_forward(&clashed, "main", "origin").unwrap() {
             cleanup::FastForward::Conflicts(said) => {
                 assert!(said.contains("now conflicts in f.txt"), "{said}");
                 // Bug this prevents: the conflicts said only by the error at the very end, which
@@ -902,8 +902,12 @@ mod tests {
         // Bug this prevents: git failing to say whether anything is in conflict (an index it
         // cannot read) reported as conflicts, its error text for their names, or as a
         // fast-forward that failed, though the branch moved. It moved, unchecked.
+        // Bug this prevents: Ctrl-C during the check said as unchecked (exit 1, cleaning on).
+        let e = cleanup::fast_forward(&advertised().with_cancelled_status(), "main", "origin")
+            .expect_err("cancelled");
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "{e:?}");
         let unreadable = advertised().with_failing_status();
-        match cleanup::fast_forward(&unreadable, "main", "origin") {
+        match cleanup::fast_forward(&unreadable, "main", "origin").unwrap() {
             cleanup::FastForward::Unchecked(why) => {
                 assert!(why.contains("unable to read the index"), "{why}");
             }
