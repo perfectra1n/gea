@@ -1011,9 +1011,18 @@ pub(crate) async fn resolve_file(
     let named: Vec<(String, &ContentsResponse)> =
         files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
     if blunt {
-        return match named.iter().find(|(name, _)| name == given) {
-            Some((_, entry)) => Ok((*entry).clone()),
-            None => Err(unquoted_refusal().into()),
+        // Every exact hit: more than one is refused with their files, as any ambiguous name is,
+        // the name itself not quoted.
+        let hits: Vec<&ContentsResponse> =
+            named.iter().filter(|(name, _)| name == given).map(|(_, e)| *e).collect();
+        return match hits.as_slice() {
+            [entry] => Ok((*entry).clone()),
+            [] => Err(unquoted_refusal().into()),
+            _ => Err(support::usage(format!(
+                "{} workflows in {slug} have that name ({}); pass the file name instead",
+                hits.len(),
+                hits.iter().map(|e| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
+            ))),
         };
     }
     // A name that looks like an address with a password is the workflow of that name, when one
@@ -1863,6 +1872,43 @@ mod tests {
             );
             assert!(!e.contains("cret") && !e.contains("Winter") && !e.contains("acme"), "{e}");
         }
+    }
+
+    /// Two workflows with the same name holding an `@` and a `//` are refused, their files
+    /// listed, as any ambiguous name is: only the file tells them apart.
+    #[tokio::test]
+    async fn two_workflows_named_with_an_at_and_a_double_slash_are_refused_by_file() {
+        let get = || "GET".parse().unwrap();
+        let named = "Mirror to //forge.test/@acme.io";
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"a.yml","path":".gitea/workflows/a.yml","type":"file"},
+                            {"name":"b.yml","path":".gitea/workflows/b.yml","type":"file"}]"#,
+                    ),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/a.yml",
+                    Canned::text(200, format!("name: {named}\non: push\n")),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/b.yml",
+                    Canned::text(200, format!("name: {named}\non: push\n")),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        );
+        let e =
+            resolve_file(&api_for(fake), &RepoSlug::new("o", "r"), named, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let e = e.to_string();
+        assert!(e.contains("a.yml") && e.contains("b.yml") && e.contains("file name"), "{e}");
+        assert!(!e.contains("acme"), "{e}");
     }
 
     #[tokio::test]
