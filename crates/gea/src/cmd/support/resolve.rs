@@ -757,8 +757,21 @@ fn titled(all: &[Milestone], title: &str, slug: &RepoSlug) -> Result<Vec<String>
         return Ok(vec![title.to_owned()]);
     }
     // The milestones titled exactly so, when there are any; those of another case only without.
+    let one_exact = exact.len() == 1;
     let ids = if exact.is_empty() { cased } else { exact };
     if let Some(clash) = all.iter().find(|m| ids.contains(&m.title)) {
+        // One milestone titled exactly so: its title finds it, though MySQL, whose collation
+        // ignores case, may take its twin in case instead.
+        if one_exact {
+            // raw on purpose: names the repository holds, quoted
+            super::warn(&format!(
+                "warning: the id {} of the milestone {title:?} is another milestone's title, so \
+                 it is sent by title; on MySQL Gitea may take a milestone titled so in another \
+                 case instead",
+                ids.join(", ")
+            ));
+            return Ok(vec![title.to_owned()]);
+        }
         // raw on purpose: names the repository holds, quoted
         return Err(usage(format!(
             "{title:?} is the title of milestones {} of {slug}, which Gitea takes one of by \
@@ -2002,5 +2015,11 @@ mod tests {
         ]));
         let e = titled(&all, "v1", &slug).expect_err("an id is a title");
         assert_eq!(e.exit_code(), 2, "{e}");
+        // Bug this prevents: one milestone titled exactly so refused because its id is another's
+        // title, where its title, typed exactly, finds it (on MySQL, maybe its twin in case).
+        let one = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 8, "title": "V1"}, {"id": 12, "title": "7"},
+        ]));
+        assert_eq!(titled(&one, "v1", &slug).unwrap(), ["v1"]);
     }
 }
