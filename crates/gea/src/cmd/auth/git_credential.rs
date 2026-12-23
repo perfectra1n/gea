@@ -293,7 +293,7 @@ fn lookup(
     let url = entry.url.clone();
 
     // The user git names: only that login is answered for ([`named_user`]).
-    let Ok(named) = named_user(setup, &key, request, host, path, say) else {
+    let Ok(named) = named_user(setup, &key, request, say) else {
         return None;
     };
     let choice = globals.login_for(env, &setup.hosts, &key);
@@ -602,134 +602,45 @@ fn wanted_login(
 }
 
 /// The user git names, as the helper reads it ([`lookup`]): the saved login of that name, `None`
-/// for no name (none sent, one that stands for nobody, or `credential.username` passed over), or
-/// `Err` when git names somebody no login here is, which is answered with nothing. Each
-/// passing over and refusal is said.
+/// for no name (none sent, or one that stands for nobody), or `Err` when git names somebody no
+/// login here is, which is answered with nothing, and said.
 fn named_user(
     setup: &Setup,
     key: &gitea_core::config::HostKey,
     request: &Request,
-    host: &str,
-    path: &str,
     say: &mut dyn FnMut(String, Remedy),
 ) -> Result<Option<String>, ()> {
     // The user git names (`https://bob@host/…`, `credential.username`) is the only one answered
     // for: that login's token when it is saved for this host, nothing otherwise. Never another
-    // user's, which would push as someone else.
+    // user's, which would push as someone else. git sends the name alike whatever set it (the
+    // URL, `credential.username` for this site or for every site), and nothing the helper can
+    // read tells them apart for certain, so a name no login has is never passed over.
     // Gitea's logins are alike in any case: git's name is read as the login saved so. A name
     // that stands for nobody, where the token is what counts ([`PLACEHOLDERS`]), is no name,
     // unless a login is saved under it.
-    let named = request.get("username").filter(|u| !u.is_empty()).and_then(|asked| {
-        let saved = setup
-            .hosts
-            .get(key)
-            .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)));
-        match saved {
-            Some(l) => Some(l.user.clone()),
-            None if PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(asked)) => None,
-            None => Some(asked.to_owned()),
-        }
-    });
-    // git sends `username` alike whether the remote's URL named it (`bob@host`), which binds, or
-    // `credential.username` in its configuration did, which may be meant for another site. One
-    // that is no login here and equals git's own unscoped `credential.username`, and that
-    // neither a `credential.<url>.username` for this address nor a remote's URL in the checkout
-    // git runs in names, is the configuration's default: passed over, and said. Outside a
-    // checkout, where no remote can say, it is not. Any other
-    // name no login has gets nothing, said.
-    let saved_here = |n: &str| {
-        setup
-            .hosts
-            .get(key)
-            .is_some_and(|e| e.logins.iter().any(|l| l.user.eq_ignore_ascii_case(n)))
-    };
-    Ok(match named {
+    let Some(asked) = request.get("username").filter(|u| !u.is_empty()) else { return Ok(None) };
+    let saved = setup
+        .hosts
+        .get(key)
+        .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)));
+    match saved {
+        Some(l) => Ok(Some(l.user.clone())),
+        None if PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(asked)) => Ok(None),
         // Never echoed: a name no login here has may be a token (`https://$TOKEN@host/…`), and
         // the helper's stderr reaches CI logs.
-        Some(n) if !saved_here(&n) => {
-            let address = format!("{}://{host}/{path}", request.get("protocol").unwrap_or("https"));
-            if configured_username(&address).is_some_and(|c| c.eq_ignore_ascii_case(&n))
-                && !scoped_here(&address, &n)
-                && a_remote_names(key, &n) == Some(false)
-            {
-                say(
-                    format!(
-                        "git names a user from credential.username who is no login on {key}; \
-                         gea answers with {key}'s own login"
-                    ),
-                    Remedy::None,
-                );
-                None
-            } else {
-                say(
-                    format!(
-                        "git asks for the credential of a user who is no login on {key}; gea \
-                         answers nothing rather than push as another user"
-                    ),
-                    Remedy::None,
-                );
-                return Err(());
-            }
+        None => {
+            say(
+                format!(
+                    "git asks for the credential of a user who is no login on {key}; gea \
+                     answers nothing rather than push as another user. If a global \
+                     credential.username names it, unset it (`git config --global --unset \
+                     credential.username`) or set it for one site only"
+                ),
+                Remedy::None,
+            );
+            Err(())
         }
-        other => other,
-    })
-}
-
-/// Whether a remote of the checkout git runs in names `user` in its URL for the instance `key`
-/// (`http://user@host/…`, as `url` or `pushurl`): a name that binds, even where
-/// `credential.username` says it too. git sends the helper no URL, only the name. `None` when
-/// that cannot be told: git runs in no checkout, or its remotes cannot be read.
-fn a_remote_names(key: &gitea_core::config::HostKey, user: &str) -> Option<bool> {
-    let git = crate::runtime::work_dir_git();
-    git.git_dir().ok().flatten()?;
-    let remotes = git.config_get_regexp(r"^remote\..*\.(url|pushurl)$").ok()?;
-    Some(remotes.iter().filter_map(|(_, url)| url::Url::parse(url).ok()).any(|url| {
-        let authority = match (url.host_str(), url.port()) {
-            (Some(host), Some(port)) => format!("{host}:{port}"),
-            (Some(host), None) => host.to_owned(),
-            (None, _) => return false,
-        };
-        matches!(url.scheme(), "http" | "https")
-            && url.username().eq_ignore_ascii_case(user)
-            && key.same_host(&authority, gitea_core::config::HostPart::Authority)
-    }))
-}
-
-/// Whether a `credential.<url>.username` of `user` is set for a URL that matches `address`, as
-/// git matches it: a name configured for this very instance binds as one in the remote's URL
-/// does. Only the unscoped `credential.username`, a default for every site, is passed over.
-fn scoped_here(address: &str, user: &str) -> bool {
-    let git = crate::runtime::work_dir_git();
-    let Ok(set) = git.config_get_regexp(r"^credential\..+\.username$") else { return false };
-    set.iter().filter(|(_, v)| v.trim().eq_ignore_ascii_case(user)).any(|(key, _)| {
-        let Some(pattern) =
-            key.strip_prefix("credential.").and_then(|k| k.strip_suffix(".username"))
-        else {
-            return false;
-        };
-        // Asked of git itself, with this one pattern under a key nothing else sets, so the
-        // match is git's own.
-        let probe = format!("credential.{pattern}.gea-scope-probe=1");
-        git.try_run(&[
-            "-c",
-            &probe,
-            "config",
-            "--get-urlmatch",
-            "credential.gea-scope-probe",
-            address,
-        ])
-        .is_ok_and(|out| out.ok && out.stdout.trim() == "1")
-    })
-}
-
-/// git's own `credential.username` for `address`, as it reads its configuration; `None` when
-/// none is set or git cannot say.
-fn configured_username(address: &str) -> Option<String> {
-    let out = crate::runtime::work_dir_git()
-        .try_run(&["config", "--get-urlmatch", "credential.username", address])
-        .ok()?;
-    let name = out.stdout.trim();
-    (out.ok && !name.is_empty()).then(|| name.to_owned())
+    }
 }
 
 /// `kind` as the helper says a warning: its headline, on one line.

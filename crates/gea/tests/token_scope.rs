@@ -1447,7 +1447,7 @@ fn an_old_git_without_show_current_still_reads_the_branch() {
 fn the_callers_repository_is_left_alone() {
     gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
         "a_bare_name_with_host_is_pinned_with_the_host",
-        "a_configured_credential_username_is_no_binding_name",
+        "a_user_git_names_who_is_no_login_here_gets_nothing",
         "a_helper_set_under_a_pattern_git_matches_is_found",
         "a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there",
         "a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it",
@@ -1880,14 +1880,14 @@ fn a_pin_marks_the_remote_that_names_the_repository_on_its_host() {
     assert_eq!(git(&["config", "--get", "remote.origin.gea-resolved"]), "");
 }
 
-/// Bug this prevents: a `credential.username` set in git's configuration (for another site, or
-/// as a default) taken for a name the remote binds to, so the helper answered nothing for a host
-/// where it is no login, silently. git sends it alike whether the URL or the configuration named
-/// it; one equal to git's `credential.username` for the address is the configuration's: the
-/// host's login answers, and the helper says why the name was passed over. A name no login has,
-/// from the URL, is still answered with nothing, and that is said too.
+/// Bug this prevents: the helper answering with another login's token when git names a user
+/// no login here has, on a guess that the name came from a stray `credential.username` rather
+/// than the remote's URL: git sends the name alike from either, and every way to tell them apart
+/// (a percent-encoded URL, `insteadOf`, a URL on the command line, a submodule's) guessed wrong
+/// somewhere. A name no login here has is answered with nothing, whatever set it, and said
+/// without the name (it may be a token), with how to unset a global `credential.username`.
 #[test]
-fn a_configured_credential_username_is_no_binding_name() {
+fn a_user_git_names_who_is_no_login_here_gets_nothing() {
     let dir = tmp();
     write_hosts(
         dir.path(),
@@ -1902,12 +1902,11 @@ fn a_configured_credential_username_is_no_binding_name() {
         .expect("git runs")
         .success();
     assert!(ok);
-    // Asked as git asks, from a checkout whose remote names no user.
     let plain = tmp();
     let plain = checkout(plain.path(), "http://127.0.0.1:9/o/r.git");
-    let get_in = |at: &std::path::Path, request: &str| {
+    let get = |request: &str| {
         let out = cmd(dir.path())
-            .current_dir(at)
+            .current_dir(&plain)
             .env("HOME", dir.path())
             .args(["auth", "git-credential", "get"])
             .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
@@ -1918,60 +1917,19 @@ fn a_configured_credential_username_is_no_binding_name() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    let get = |request: &str| get_in(&plain, request);
+    // A global `credential.username` naming nobody saved here: nothing, and how to fix it.
     let (said, why) = get("username=jdoe\n");
-    assert!(said.contains("password=me-token\n") && said.contains("username=me\n"), "{said}{why}");
-    assert!(why.contains("credential.username"), "{why}");
-    // Bug this prevents: the default passed over where no checkout's remotes could say whether
-    // a URL names the user (git asked from outside one), answering as the host's login. Where
-    // that cannot be told, nothing is answered.
-    let (said, why) = get_in(dir.path(), "username=jdoe\n");
     assert_eq!(said, "", "{why}");
-    assert!(why.contains("no login"), "{why}");
-    let (said, why) = get("username=eve\n");
-    assert_eq!(said, "");
-    assert!(why.contains("no login"), "{why}");
-    // Bug this prevents: the name git sent echoed on stderr, where it may be a token
-    // (`https://$TOKEN@host/…`), into a CI log.
+    assert!(why.contains("no login") && !why.contains("jdoe"), "{why}");
+    assert!(why.contains("git config --global --unset credential.username"), "{why}");
+    // A token-shaped name is never echoed.
     let token = "9f8e7d6c5b4a39281706f5e4d3c2b1a0f9e8d7c6";
     let (said, why) = get(&format!("username={token}\n"));
     assert_eq!(said, "");
     assert!(!why.contains(token) && why.contains("no login"), "{why}");
-    // Bug this prevents: a name the remote's URL binds to (`http://jdoe@host/…`) passed over
-    // because `credential.username` happens to say it too, answering as another login. Named
-    // by the URL, it is refused.
-    let work = tmp();
-    let clone = checkout(work.path(), "http://jdoe@127.0.0.1:9/o/r.git");
-    let out = cmd(dir.path())
-        .current_dir(&clone)
-        .env("HOME", dir.path())
-        .args(["auth", "git-credential", "get"])
-        .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=jdoe\n\n")
-        .output()
-        .expect("runs");
-    let (said, why) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert_eq!(said, "", "{why}");
-    assert!(why.contains("no login") && !why.contains("jdoe"), "{why}");
-    // Bug this prevents: a `credential.<url>.username` scoped to this very instance passed over
-    // as a default would be, answering as the host's login. Set for this address, it binds;
-    // set for another site, it is no more than the default.
-    let set = |key: &str| {
-        let ok = gea_testenv::git()
-            .args(["config", "--file"])
-            .arg(dir.path().join("gitconfig"))
-            .args([key, "jdoe"])
-            .status()
-            .expect("git runs")
-            .success();
-        assert!(ok);
-    };
-    set("credential.https://other.example.username");
-    let (said, why) = get("username=jdoe\n");
+    // No name at all is the host's own login, as before.
+    let (said, why) = get("");
     assert!(said.contains("password=me-token\n"), "{said}{why}");
-    set("credential.http://127.0.0.1:9.username");
-    let (said, why) = get("username=jdoe\n");
-    assert_eq!(said, "", "{why}");
-    assert!(why.contains("no login") && !why.contains("jdoe"), "{why}");
 }
 
 /// Bug this prevents: `GEA_USER` selecting the login every command uses but not the one

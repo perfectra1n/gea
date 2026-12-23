@@ -53,6 +53,12 @@ git trusts that ca_file alone for the instance, where gea adds it to the
 system's CAs. Its insecure setting is not written: turning certificate checks
 off in git's own configuration would affect every program that uses it.
 
+The helper answers only for the user git names: the remote URL's user (bob@host)
+or credential.username. A name with no gea login on the host gets nothing, so a
+push never goes out as someone else. A global credential.username meant for
+another site has to go (git config --global --unset credential.username), or be
+set for one site only (credential.<url>.username), for gea to answer.
+
 Avoid tokens in remote URLs: they can appear in .git/config and git remote -v
 output.
 
