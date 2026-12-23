@@ -2265,3 +2265,19 @@ fn a_linked_worktrees_repository_does_not_follow_gea_into_another_directory() {
     assert_eq!(resolved(&a), (true, "base".to_owned()), "A, the worktree's, is untouched");
     assert!(!resolved(&b).0, "B, where gea was sent, is unset");
 }
+
+/// Bug this prevents: `gea doctor` with a `config.toml` that does not parse giving no report at
+/// all, only the parse error, because alias expansion read the configuration before any command
+/// ran. A command's own name needs no alias table: doctor runs, and says what is wrong with the
+/// configuration.
+#[test]
+fn doctor_reports_a_broken_config_instead_of_failing_before_it() {
+    let dir = tmp();
+    std::fs::write(dir.path().join("config.toml"), "this is = not [valid toml\n").unwrap();
+    let out = cmd(dir.path()).env("HOME", dir.path()).args(["doctor"]).output().expect("runs");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("config.toml") && said.contains("not valid TOML"), "{said}");
+    // The report's own lines: each check, then the git check doctor always runs.
+    assert!(said.contains("\tconfig\t") && said.contains("\tgit\t"), "a report: {said}");
+}

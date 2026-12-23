@@ -119,7 +119,7 @@ pub struct Kept(std::sync::Arc<std::sync::Mutex<Vec<Warned>>>);
 pub struct Warned {
     pub about: About,
     pub headline: String,
-    pub remedy: Option<String>,
+    pub remedy: Option<render::Remedy>,
 }
 
 /// What a kept warning is about, and so who reports it.
@@ -221,7 +221,7 @@ pub enum CredentialState {
     Signed { source: TokenSource, key: String },
     /// A credential was found and cannot be used (an SSH key that will not load): requests go
     /// out anonymous. `reason` is why, and `fix` the first remedy gea gives for it.
-    Unusable { source: TokenSource, reason: String, fix: Option<String> },
+    Unusable { source: TokenSource, reason: String, fix: Option<render::Remedy> },
 }
 
 impl CredentialState {
@@ -966,6 +966,17 @@ pub fn work_dir_git() -> Box<dyn GitCtx> {
     guarded(checkout_git(dir.as_ref()), dir)
 }
 
+/// How long one git process may run while completing, before completion goes on without it.
+pub const COMPLETION_GIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`work_dir_git`] for completion, on every TAB: each git process is stopped after
+/// [`COMPLETION_GIT_LIMIT`] (a checkout on a stalled network mount, a slow hook), so a
+/// completion never waits on git longer than that per call.
+pub fn completion_git() -> Box<dyn GitCtx> {
+    let dir = crate::session::checkout_path(None);
+    guarded(checkout_git(dir.as_ref()).with_time_limit(COMPLETION_GIT_LIMIT), dir)
+}
+
 /// The terminal a command without a [`Runtime`] draws for: detected, then `--color` or the stored
 /// preference for `host` on top, as a runtime's.
 pub fn term_without_runtime(
@@ -999,7 +1010,9 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
         Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
     };
-    cli.prompting_when(git_may_prompt)
+    let cli = cli.prompting_when(git_may_prompt);
+    // Answering a TAB, no git may hold the prompt up: see `session::begin_completion`.
+    if crate::session::completing() { cli.with_time_limit(COMPLETION_GIT_LIMIT) } else { cli }
 }
 
 /// Whether a git process may ask the person at the keyboard: unless prompting is refused outright
@@ -1917,6 +1930,19 @@ mod tests {
         let env = MapEnv::new().with("GITEA_INSTANCE_URL", "https://ci.example");
         let e = resolve_host(None, &mut hosts, &env).expect_err("refused");
         assert!(e.to_string().contains("for the same instance"), "{e}");
+    }
+
+    /// Bug this prevents: API completions waiting on git with no time limit, because only the
+    /// git contexts the sources build themselves had one; the runtime an API lookup builds
+    /// resolves the repository through git of its own. While completing, every git is limited.
+    #[test]
+    fn every_git_made_while_completing_has_the_time_limit() {
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(checkout_git(None).time_limit(), None);
+        crate::session::begin_completion();
+        assert_eq!(checkout_git(None).time_limit(), Some(COMPLETION_GIT_LIMIT));
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(checkout_git(None).time_limit(), None);
     }
 
     /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into

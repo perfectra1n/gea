@@ -357,12 +357,15 @@ fn doctor_offline_sends_nothing() {
 #[test]
 fn doctor_with_no_host_says_how_to_log_in() {
     let dir = tempfile::tempdir().unwrap();
-    let out = cmd(dir.path()).args(["doctor", "--json", "name,status,fix"]).output().unwrap();
+    let out =
+        cmd(dir.path()).args(["doctor", "--json", "name,status,detail,fix"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let host = v.as_array().unwrap().iter().find(|c| c["name"] == "host").unwrap();
     assert_eq!(host["status"], "failed");
-    assert!(host["fix"].as_str().unwrap().contains("gea auth login"), "{v}");
+    // The login command names an example host to fill in: advice, with the detail, not a fix.
+    assert!(host["detail"].as_str().unwrap().contains("gea auth login"), "{v}");
+    assert!(host["fix"].is_null(), "{v}");
     let git = v.as_array().unwrap().iter().find(|c| c["name"] == "git").unwrap();
     assert_ne!(git["status"], "skipped", "{v}");
 }
@@ -511,6 +514,88 @@ fn an_unknown_shell_is_refused() {
     // `0` and empty are "not completing": the command runs as usual.
     let out = cmd(dir.path()).env("GEA_COMPLETE", "0").arg("--version").output().unwrap();
     assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
+}
+
+/// Bug this prevents: `source <(GEA_COMPLETE=bash gea)`, the registration clap documents,
+/// running gea's usual no-command output instead of printing the script, once only the scripts'
+/// own `gea -- WORDS` call was taken for a completion request. A bare `gea`, or `gea --`, with
+/// the variable set prints the script; any other command line still runs as itself.
+#[test]
+fn a_bare_gea_with_the_variable_set_prints_the_script() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&[][..], &["--"][..]] {
+        let out = cmd(dir.path()).env("GEA_COMPLETE", "bash").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        let script = text(&out.stdout);
+        assert!(
+            script.contains("complete ") && script.contains("dynamic completion"),
+            "{args:?}: {script}"
+        );
+    }
+    let out = cmd(dir.path()).env("GEA_COMPLETE", "bash").arg("--version").output().unwrap();
+    assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
+    // Said where a user looks: a variable left set turns a bare `gea` into the script.
+    let help = cmd(dir.path()).args(["completion", "--help"]).output().unwrap();
+    let help = text(&help.stdout);
+    assert!(help.contains("GEA_COMPLETE") && help.contains("bare `gea`"), "{help}");
+    // And which gea the PowerShell script calls.
+    assert!(help.contains("PowerShell script calls the `gea` on PATH"), "{help}");
+}
+
+/// Bug this prevents: fish (and bash) completing nothing for a path the user started with `~/`,
+/// because every candidate starting with `~` was dropped so a server's `~wip` would not be read
+/// as a home directory. A `~` the user typed is theirs: what completes it is offered.
+#[test]
+fn a_path_typed_from_home_completes_in_fish_and_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Documents")).unwrap();
+    for (shell, index) in [("fish", None), ("bash", Some("5")), ("zsh", Some("5"))] {
+        let mut c = cmd(dir.path());
+        c.env("HOME", dir.path()).env("GEA_COMPLETE", shell);
+        if let Some(i) = index {
+            c.env("_CLAP_COMPLETE_INDEX", i);
+        }
+        let out =
+            c.args(["--", "gea", "issue", "attachment", "upload", "1", "~/Doc"]).output().unwrap();
+        assert!(text(&out.stdout).contains("~/Documents/"), "{shell}: {}", text(&out.stdout));
+    }
+}
+
+/// Bug this prevents: the release archives shipping a PowerShell script that calls a path
+/// on the machine that built them. The guard `mise run dist-completions` runs refuses a script
+/// that names any program but the bare `gea`, however the path is written into it.
+#[cfg(unix)]
+#[test]
+fn the_release_guard_refuses_a_powershell_script_that_names_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/check-dist-completions.sh");
+    let gea = assert_cmd::cargo::cargo_bin("gea");
+    let write = |program: &std::path::Path, path_var: &std::ffi::OsStr| {
+        let out = std::process::Command::new(program)
+            .args(["completion", "powershell"])
+            .env("PATH", path_var)
+            .env("GEA_CONFIG_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let file = dir.path().join("gea.powershell");
+        std::fs::write(&file, &out.stdout).unwrap();
+        file
+    };
+    let run_guard = |file: &std::path::Path| {
+        std::process::Command::new("sh").arg(&guard).arg(file).status().unwrap().success()
+    };
+    // Written where PATH has no gea: the script names this binary's path, and is refused.
+    let nowhere = std::ffi::OsString::from(dir.path().join("no-bin"));
+    assert!(!run_guard(&write(&gea, &nowhere)), "a script naming a path passed the guard");
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    // Written by a bare `gea` found on PATH, as the task writes them: it names none.
+    let bin = gea.parent().unwrap().to_path_buf();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&path_var));
+    let joined = std::env::join_paths(paths).unwrap();
+    assert!(run_guard(&write(std::path::Path::new("gea"), &joined)), "the release script failed");
 }
 
 /// A script `gea completion` writes (as an install or `gea upgrade` writes it) is one the doctor

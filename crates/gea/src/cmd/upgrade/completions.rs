@@ -66,6 +66,23 @@ fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
             .to_owned()
     })?;
     let kind = crate::cmd::completion::kind_of(&installed);
+    // A script changed by hand (a line added after gea's marker) is someone's own: left as it
+    // is, and said.
+    if crate::cmd::completion::edited(&installed) {
+        // The command doctor names, from the one helper: `gea` when PATH has one, else this
+        // binary by its path.
+        let on_path = crate::cmd::doctor::find_on_path(
+            std::env::var_os("PATH"),
+            std::env::var("PATHEXT").ok(),
+        );
+        let program = crate::cmd::doctor::script_program(Some(binary), on_path.as_deref());
+        let command =
+            crate::cmd::doctor::write_script(&program, file.shell, Some(&installed), &file.path);
+        return Err(format!(
+            "it was changed after gea wrote it, so it was left as it is; to bring it up to date, \
+             write it again with `{command}` and add your lines back"
+        ));
+    }
     let output = Command::new(binary)
         .args(crate::cmd::completion::regenerate_args(file.shell, kind))
         .stdin(Stdio::null())
@@ -179,6 +196,63 @@ mod tests {
         std::fs::write(&fish, "x\n# gea 0.0.1 dynamic completion\n").unwrap();
         refresh(&bin, &installed(&host(root), root));
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish\n");
+    }
+
+    /// Bug this prevents: a completion script someone added a line to (an alias's completion,
+    /// a `source` after it) taken for an old static one, because its marker was no longer the
+    /// last line, and overwritten on upgrade, losing the line. A script with gea's marker that
+    /// does not end with it was changed by hand: it is left as it is, and said.
+    #[test]
+    #[cfg(unix)]
+    fn a_script_someone_added_to_is_left_and_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fish = root.join(".config/fish/completions/gea.fish");
+        std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
+        let edited = "complete -c gea\n# gea 0.0.1 dynamic completion\ncomplete -c g -w gea\n";
+        std::fs::write(&fish, edited).unwrap();
+        let bin = fake_binary(root, r##"echo "# args: $*""##);
+        let results = refresh(&bin, &installed(&host(root), root));
+        assert!(results[0].1.as_ref().is_err_and(|e| e.contains("changed")), "{results:?}");
+        assert_eq!(std::fs::read_to_string(&fish).unwrap(), edited);
+    }
+
+    /// Bug this prevents: an edited `--static` script told to be written again with plain
+    /// `gea completion fish`, which writes the dynamic kind.
+    #[test]
+    fn an_edited_static_script_is_told_to_use_static() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fish = root.join(".config/fish/completions/gea.fish");
+        std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
+        let edited = "complete -c gea\n# gea 0.0.1 static completion\ncomplete -c g -w gea\n";
+        std::fs::write(&fish, edited).unwrap();
+        let bin = fake_binary(root, r##"echo "# args: $*""##);
+        let results = refresh(&bin, &installed(&host(root), root));
+        let said = results[0].1.as_ref().expect_err("left");
+        assert!(said.contains("gea completion fish --static"), "{said}");
+    }
+
+    /// Bug this prevents: the command gea upgrade names for writing an edited script again
+    /// differing from doctor's, a POSIX `> FILE` even for a PowerShell script (whose `>` writes
+    /// UTF-16 in PowerShell 5.1). Both are built by the one helper: PowerShell's own quoting and
+    /// `Set-Content` for a PowerShell script, the file named.
+    #[test]
+    fn an_edited_powershell_script_is_told_doctors_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ps1 = root.join("gea.completion.ps1");
+        std::fs::write(&ps1, "x\n# gea 0.0.1 dynamic completion\nmine\n").unwrap();
+        let bin = fake_binary(root, r##"echo "# args: $*""##);
+        let results = refresh(&bin, &installed(&host(root), root));
+        let said = results
+            .iter()
+            .find(|(f, _)| f.shell == "powershell")
+            .map(|(_, r)| r.clone().expect_err("left"))
+            .expect("the PowerShell script");
+        // -LiteralPath: a path with `[` or `*` in it names that file, not a pattern.
+        assert!(said.contains("completion powershell | Set-Content -LiteralPath '"), "{said}");
+        assert!(said.contains(&ps1.to_string_lossy().into_owned()), "{said}");
     }
 
     /// A script that cannot be read (not UTF-8 or UTF-16) is left as it is, and said: its kind

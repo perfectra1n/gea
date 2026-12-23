@@ -319,3 +319,22 @@ fn an_unknown_login_fails_the_account_and_still_probes_the_instance() {
     assert_eq!(repository.status, super::check::Status::Skipped);
     assert_eq!(t::calls(&fake, "GET", "/api/v1/version").len(), 1);
 }
+
+/// Bug this prevents: a token made without `read:user` failing the account check, and skipping
+/// the repository check after it, though it works for everything it was made for. Gitea's 403
+/// on `/user` for a missing scope says the account could not be read, not that the token is bad.
+#[test]
+fn a_token_without_read_user_is_not_checked_and_not_failed() {
+    let fake = t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION));
+    let scope = r#"{"message":"token does not have at least one of required scope(s), required=[read:user], token scope=read:repository"}"#;
+    let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(403, scope));
+    let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, REPO)));
+    let (result, out) =
+        run_captured(&["doctor", "--json", "name,status,detail"], fake.clone(), t::checkout);
+    result.unwrap();
+    let rows = statuses(&out);
+    assert_eq!(status_of(&rows, "account"), "skipped", "{out}");
+    assert!(out.contains("read:user"), "{out}");
+    assert_eq!(status_of(&rows, "repository"), "ok", "{out}");
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/o/r").len(), 1);
+}

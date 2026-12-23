@@ -164,6 +164,20 @@ pub fn absorb(checks: &mut [Check], warnings: &[Warned]) {
     }
 }
 
+/// The account check's detail for a token that cannot read its own account.
+fn not_checked(from: &str, kind: &str) -> String {
+    format!(
+        "not checked{} · {kind}: the token cannot read the account, which needs the read:user \
+         scope",
+        from_part(from)
+    )
+}
+
+/// ` (where the credential came from)`, or nothing when that has no label.
+fn from_part(from: &str) -> String {
+    if from.is_empty() { String::new() } else { format!(" ({from})") }
+}
+
 /// `fut`, or a timeout naming `host` once [`REQUEST_TIMEOUT`] has passed.
 async fn bounded<T>(host: &str, fut: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(REQUEST_TIMEOUT, fut).await.unwrap_or_else(|_| {
@@ -265,7 +279,7 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
     match bounded(&host, probe::account(rt.client())).await {
         Ok(found) => {
             let scopes = rt.recorded_scopes();
-            let mut detail = format!("{} ({from}) · {kind}", defang_line(&found.login));
+            let mut detail = format!("{}{} · {kind}", defang_line(&found.login), from_part(&from));
             if !scopes.is_empty() {
                 detail.push_str(&format!(" · scopes: {}", scopes.join(", ")));
             }
@@ -289,6 +303,11 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
                 Some(_) | None => Check::ok(CheckName::Account, detail),
             };
             (check, Usable::Yes)
+        }
+        // A token made without `read:user` cannot read its own account, and works for what it
+        // was made for: the account is not checked, and the repository check still runs.
+        Err(e) if matches!(e.kind(), ErrorKind::InsufficientScope { .. }) => {
+            (Check::skipped(CheckName::Account, not_checked(&from, &kind)), Usable::Yes)
         }
         Err(e) => {
             let mut check = Check::from_error(CheckName::Account, Some(&from), &e);
@@ -417,6 +436,16 @@ pub fn rerun(globals: &GlobalOpts, offline: bool) -> Command {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: `()` in the detail where the credential's source has no label.
+    #[test]
+    fn a_credential_with_no_source_label_gets_no_parentheses() {
+        let detail = super::not_checked("", "pat");
+        assert!(detail.starts_with("not checked · pat:"), "{detail}");
+        assert!(
+            super::not_checked("$GEA_TOKEN", "pat").starts_with("not checked ($GEA_TOKEN) · pat:")
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -1015,11 +1015,27 @@ mkdir -p "$out"
 # on every platform. This also keeps the build matrix from ever needing to RUN
 # the binary it just produced, which it could not do for x86_64-apple-darwin
 # (built on an arm64 runner) or for either musl target on a glibc runner.
+# Run with the built gea on PATH: the PowerShell script calls the `gea` on PATH whenever there is
+# one, and names a path (this machine's) only when there is none.
+# Where cargo put the binary, as cargo says (CARGO_TARGET_DIR, a profile's own directory).
+exe="$(cargo build --locked -q -p gea --message-format=json \
+  | grep '"reason":"compiler-artifact"' | grep '"kind":\["bin"\]' | grep '"name":"gea"' \
+  | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)"
+[ -x "$exe" ] || { echo "error: cargo named no gea binary" >&2; exit 1; }
+bin="$(dirname "$exe")"
 for shell in bash zsh fish powershell elvish; do
-  cargo run --locked -q -p gea -- completion "$shell" > "$out/gea.$shell"
+  PATH="$bin:$PATH" gea completion "$shell" > "$out/gea.$shell"
 done
+sh scripts/check-dist-completions.sh "$out/gea.powershell"
 ls -la "$out"
 '''
+
+[tasks.powershell-completion-check]
+description = "Drive gea's PowerShell completion through TabExpansion2 in a real pwsh (needs Docker)"
+# Not part of `mise run ci`, which needs no Docker: ci.yaml's integration job runs it beside
+# coverage-check. PowerShell's is the one registration script gea writes itself, and a wrong one
+# runs what is on the user's line when they press TAB. See scripts/powershell-completion.ps1.
+run = "sh scripts/test-powershell-completion.sh"
 
 [tasks.installer-check]
 description = "Run install.sh against real releases (needs the network)"

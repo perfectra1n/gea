@@ -24,6 +24,9 @@ pub struct GitCli {
     may_prompt: Option<fn() -> bool>,
     /// Variables set as if gea had been started with them: see [`GitCli::with_inherited_env`].
     inherited: Vec<(OsString, OsString)>,
+    /// How long one git process may run before it is stopped and its call fails: `None` is no
+    /// limit. See [`GitCli::with_time_limit`].
+    time_limit: Option<std::time::Duration>,
 }
 
 /// The configuration a git process that may not prompt runs with, beside its environment (see
@@ -112,6 +115,18 @@ impl GitCli {
     pub fn prompting_when(mut self, may_prompt: fn() -> bool) -> Self {
         self.may_prompt = Some(may_prompt);
         self
+    }
+
+    /// Stop any git process that runs longer than `limit`, failing its call: for work that must
+    /// not wait on git (completion, on every TAB), where an answer without git beats a late one.
+    pub fn with_time_limit(mut self, limit: std::time::Duration) -> Self {
+        self.time_limit = Some(limit);
+        self
+    }
+
+    /// The longest each git process may run, if limited. See [`GitCli::with_time_limit`].
+    pub fn time_limit(&self) -> Option<std::time::Duration> {
+        self.time_limit
     }
 
     /// Run every command under `trusted`: each git process carries `-c http.<root>.…` for each
@@ -211,7 +226,9 @@ impl GitCli {
     /// be explained, or announced, as a network command itself.
     fn stdout_of(&self, args: &[&str]) -> Option<String> {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let out = self.command(&argv).env("LC_ALL", "C").output().ok()?;
+        let mut cmd = self.command(&argv);
+        cmd.env("LC_ALL", "C");
+        let out = output_within(cmd, self.time_limit).ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         (out.status.success() && !text.is_empty()).then_some(text)
     }
@@ -335,7 +352,8 @@ impl GitCtx for GitCli {
                 // simply does not exist. Inherited output goes straight to the user, so it
                 // stays in the user's own language; see the other arm.
                 cmd.env("LC_ALL", "C");
-                let out = cmd.output().map_err(spawn_error)?;
+                let out =
+                    output_within(cmd, self.time_limit).map_err(|e| stopped_error(argv, e))?;
                 Ok(self.with_redirect_hint(
                     argv,
                     GitIo::Capture,
@@ -504,9 +522,232 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
     by_name.into_values().collect()
 }
 
+/// `cmd`'s output, as [`Command::output`] gives it, but stopped (and an error of kind
+/// `TimedOut`) once it has run longer than `limit`. Its stdout and stderr are read as it runs,
+/// so a process that writes a lot cannot block on a full pipe.
+///
+/// git stays in gea's own process group, so Ctrl-C reaches it as usual. At the limit only git
+/// itself is stopped, by its own handle while it is still this run's unreaped child. Once git has
+/// exited, whatever it wrote is kept: a pipe that something it started still holds open is given
+/// [`DRAIN_GRACE`], then left to its reader thread, which ends when that process closes it.
+/// Nothing is signalled after git has been reaped.
+fn output_within(
+    mut cmd: Command,
+    limit: Option<std::time::Duration>,
+) -> std::io::Result<std::process::Output> {
+    let Some(limit) = limit else { return cmd.output() };
+    let mut child =
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Each pipe is read into a buffer shared with this thread, chunk by chunk, so what has been
+    // read is there whenever it is taken; the channel says the pipe has closed.
+    type Shared = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let buf: Shared = std::sync::Arc::default();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let filled = std::sync::Arc::clone(&buf);
+        std::thread::spawn(move || {
+            if let Some(pipe) = pipe {
+                read_into(pipe, &filled);
+            }
+            let _ = tx.send(());
+        });
+        (buf, rx)
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let deadline = std::time::Instant::now() + limit;
+    // Stopped by its own handle, and reaped on a thread of its own: a git in an uninterruptible
+    // wait (a stalled network filesystem) dies only once that returns, and the TAB that is
+    // waiting must not wait for that.
+    let stop = |mut child: std::process::Child| {
+        let _ = child.kill();
+        let _ = std::thread::Builder::new().name("git-reap".into()).spawn(move || {
+            let _ = child.wait();
+        });
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                stop(child);
+                return Err(e);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            stop(child);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("stopped after it ran longer than {}ms", limit.as_millis()),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // Each pipe on its own: one still held open is waited for until the grace ends, and then
+    // whatever was read from it by then is kept.
+    let grace_ends = std::time::Instant::now() + DRAIN_GRACE;
+    let take = |(buf, closed): &(Shared, std::sync::mpsc::Receiver<()>)| {
+        let _ =
+            closed.recv_timeout(grace_ends.saturating_duration_since(std::time::Instant::now()));
+        buf.lock().map(|b| b.clone()).unwrap_or_default()
+    };
+    let stdout = take(&stdout);
+    let stderr = take(&stderr);
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+/// Read `pipe` to its end into `buf`, chunk by chunk, so what has arrived is there whenever it is
+/// taken; a read a signal interrupted is tried again.
+fn read_into(mut pipe: impl std::io::Read, buf: &std::sync::Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                if let Ok(mut b) = buf.lock() {
+                    b.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// How long the output of a git that has exited is waited for, once it has: what is left in
+/// the pipes is read at once, unless something git started holds them open.
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A git that ran past its time limit and was stopped ([`output_within`]): a git failure naming
+/// the command, rather than git not starting.
+fn stopped_error(argv: &[OsString], e: std::io::Error) -> Error {
+    if e.kind() != std::io::ErrorKind::TimedOut {
+        return spawn_error(e);
+    }
+    Error::new(ErrorKind::GitFailed {
+        command: format!("git {}", super::scrub::argv(argv)),
+        stderr: e.to_string(),
+        status: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: completion waiting as long as git took (a checkout on a stalled
+    /// network filesystem, a slow `fsmonitor` hook) before offering anything. A git given a time
+    /// limit is stopped at it, and the call fails, so completion goes on without it.
+    #[cfg(unix)]
+    #[test]
+    fn a_time_limit_stops_a_slow_process() {
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 5"]);
+        let started = std::time::Instant::now();
+        let e = output_within(slow, Some(std::time::Duration::from_millis(200))).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        let mut quick = std::process::Command::new("sh");
+        quick.args(["-c", "echo ok"]);
+        let out = output_within(quick, Some(std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+    }
+
+    /// Bug this prevents: a git that exits while something it started (a hook's background
+    /// job) still holds its stdout keeping completion waiting until that ends, past the limit,
+    /// since the output was read until every writer had closed it.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_left_holding_the_output_does_not_outlast_the_limit() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5 & echo ok"]);
+        let started = std::time::Instant::now();
+        let _ = output_within(cmd, Some(std::time::Duration::from_millis(500)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    /// Bug this prevents: a git stopped at its time limit reported as git not starting (an I/O
+    /// error), with nothing to say which command or why. It is a git failure that names the
+    /// command and says it was stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_git_is_a_git_failure_naming_the_command() {
+        let git = GitCli::new().with_time_limit(std::time::Duration::from_millis(200));
+        let argv: Vec<OsString> =
+            ["-c", "alias.slow=!sleep 5", "slow"].iter().map(OsString::from).collect();
+        let e = git.exec(&argv, GitIo::Capture).expect_err("stopped");
+        let ErrorKind::GitFailed { command, stderr, status } = e.kind() else {
+            panic!("{e:?}");
+        };
+        assert!(command.contains("slow"), "{command}");
+        assert!(stderr.contains("stopped"), "{stderr}");
+        assert_eq!(*status, None);
+    }
+
+    /// Bug this prevents: git's output cut short at a read a signal interrupted, which is not
+    /// the end of it: such a read is tried again.
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        struct Flaky(Vec<std::io::Result<&'static [u8]>>);
+        impl std::io::Read for Flaky {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.pop() {
+                    None => Ok(0),
+                    Some(Err(e)) => Err(e),
+                    Some(Ok(bytes)) => {
+                        out[..bytes.len()].copy_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                }
+            }
+        }
+        let interrupted = || std::io::Error::from(std::io::ErrorKind::Interrupted);
+        let pipe = Flaky(vec![Ok(b"rest"), Err(interrupted()), Ok(b"start ")]);
+        let buf = std::sync::Mutex::new(Vec::new());
+        read_into(pipe, &buf);
+        assert_eq!(buf.into_inner().unwrap(), b"start rest");
+    }
+
+    /// Bug this prevents: what git wrote lost because something it started still held the pipe
+    /// at the end of the grace: the reader had read it, but its buffer was dropped with the wait.
+    #[cfg(unix)]
+    #[test]
+    fn output_read_before_the_grace_ends_is_kept() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5 & echo ok"]);
+        let out = output_within(cmd, Some(std::time::Duration::from_secs(4))).expect("its output");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+    }
+
+    /// Bug this prevents: a git that exited 0 with its output in hand reported as timed out,
+    /// because something it started still held the other pipe: the output that had arrived was
+    /// dropped with the wait for the rest.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_process_keeps_the_output_that_arrived() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo ok; (sleep 5 >/dev/null &)"]);
+        let started = std::time::Instant::now();
+        let out = output_within(cmd, Some(std::time::Duration::from_secs(4))).expect("its output");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// Bug this prevents: a git that has exited, while something it started holds its output,
+    /// keeping completion waiting for the rest of the limit. Once git has exited, its output is
+    /// waited for only a moment.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_process_is_not_waited_on_for_the_rest_of_the_limit() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5 & echo ok"]);
+        let started = std::time::Instant::now();
+        let _ = output_within(cmd, Some(std::time::Duration::from_secs(4)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
     use crate::context::git::{Checkout, in_the_way};
 
     /// The arguments of `git fetch origin` as `git` builds them, without [`QUIET_SIGNATURES`],

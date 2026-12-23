@@ -398,8 +398,8 @@ fn server_text_with_escapes_is_defanged_in_help_and_dropped_as_a_value() {
 /// Writes `found` as `shell`'s script reads it.
 fn written(shell: Shell, found: &[CompletionCandidate]) -> String {
     let mut out = Vec::new();
-    let protocol = Protocol { index: None, ifs: Some("\n".into()), bash: None };
-    write(shell, found, &protocol, &mut out).unwrap();
+    let protocol = Protocol { index: None, ifs: Some("\n".into()), bash: None, powershell: None };
+    write(shell, found, &protocol, false, &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -426,8 +426,8 @@ fn bash_drops_only_what_it_would_split_or_expand() {
         ["größe", "feature/café", "kind:bug", "v1.2.3", "a=b", "x@y", "feature#2", "a~b", "50%"]
     {
         assert!(!splits_or_expands(safe), "{safe} was dropped");
-        assert_eq!(for_shell(Shell::Bash, safe).as_deref(), Some(safe));
-        assert_eq!(for_shell(Shell::Elvish, safe).as_deref(), Some(safe));
+        assert_eq!(for_shell(Shell::Bash, safe, false).as_deref(), Some(safe));
+        assert_eq!(for_shell(Shell::Elvish, safe, false).as_deref(), Some(safe));
     }
     for broken in [
         "good first",
@@ -453,7 +453,7 @@ fn bash_drops_only_what_it_would_split_or_expand() {
         "",
     ] {
         assert!(splits_or_expands(broken), "{broken:?} was kept");
-        assert!(for_shell(Shell::Bash, broken).is_none(), "{broken:?}");
+        assert!(for_shell(Shell::Bash, broken, false).is_none(), "{broken:?}");
     }
 }
 
@@ -481,6 +481,10 @@ fn powershell_gets_splat_and_array_values_single_quoted() {
     assert_eq!(powershell_word("@me"), "'@me'");
     assert_eq!(powershell_word("number,title"), "'number,title'");
     assert_eq!(powershell_word("it's"), "'it''s'");
+    // PowerShell ends a single-quoted string at a curly quote too (U+2018 to U+201B): each is
+    // doubled, or `x’;Remove-Item -r ~;’` would run when inserted.
+    assert_eq!(powershell_word("x’;Remove-Item -r ~;’"), "'x’’;Remove-Item -r ~;’’'");
+    assert_eq!(powershell_word("a‘b‚c‛d"), "'a‘‘b‚‚c‛‛d'");
     assert_eq!(powershell_word("$HOME"), "'$HOME'");
     assert_eq!(powershell_word("--help"), "--help");
 }
@@ -493,11 +497,68 @@ fn with_no_words_the_registration_script_is_printed() {
     assert!(text.contains(VAR) && super::super::is_current(&text), "{text}");
 }
 
+/// Bug this prevents: an empty word to complete lost on PowerShell 5.1, which drops an empty
+/// argument to a native command. gea's PowerShell script names the word under the cursor
+/// instead, and the engine adds the empty word.
+#[test]
+fn powershell_reads_the_cursor_from_the_protocol() {
+    seam::install(seam::Seam { transport: silent(), git: t::checkout });
+    let mut out = Vec::new();
+    let protocol = Protocol { index: Some(2), ifs: None, bash: None, powershell: None };
+    respond(Shell::PowerShell, &words(&["gea", "--", "gea", "issue"]), &protocol, None, &mut out)
+        .unwrap();
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    let text = String::from_utf8(out).unwrap();
+    let found: Vec<&str> = text.lines().map(|l| l.split('\t').next().unwrap()).collect();
+    assert!(found.contains(&"view") && found.contains(&"list"), "{found:?}");
+}
+
+/// Bug this prevents: PowerShell 5.1 (and 7 with Legacy argument passing) dropping an empty
+/// argument to a native command, so an empty word on the line (`--search ''`) moved every later
+/// word and the wrong one was completed. gea's PowerShell script passes the words in one
+/// variable, joined by U+001F, the word under the cursor last, however empty.
+#[test]
+fn powershell_reads_its_words_from_the_variable() {
+    seam::install(seam::Seam { transport: silent(), git: t::checkout });
+    let mut out = Vec::new();
+    let line = ["gea", "issue", "list", "--search", "", "--sta"].join("\u{1f}");
+    let protocol = Protocol {
+        index: None,
+        ifs: None,
+        bash: None,
+        powershell: Protocol::powershell_words(Some(line)),
+    };
+    respond(Shell::PowerShell, &words(&["gea", "--", "gea"]), &protocol, None, &mut out).unwrap();
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    let text = String::from_utf8(out).unwrap();
+    let found: Vec<&str> = text.lines().map(|l| l.split('\t').next().unwrap()).collect();
+    assert!(found.contains(&"--state") && !found.contains(&"--web"), "{found:?}");
+}
+
+/// **Security.** Bug this prevents: `GEA_COMPLETE` left set in a shell (a completion that threw
+/// before putting it back) making every later `gea issue list` print the completion script and
+/// exit 0, doing nothing. Only the scripts' own call, `gea -- WORDS`, is a completion request;
+/// any other command line runs as itself.
+#[test]
+fn only_the_scripts_call_is_a_completion_request() {
+    let set = Some(OsString::from("bash"));
+    assert_eq!(request_from(set.clone(), &words(&["gea", "--", "gea", "is"])), set);
+    assert_eq!(request_from(set.clone(), &words(&["gea", "issue", "list"])), None);
+    assert_eq!(request_from(set.clone(), &words(&["gea", "--version"])), None);
+    // A bare `gea` asks for the registration script, as clap's documented setup runs it.
+    assert_eq!(request_from(set.clone(), &words(&["gea"])), set);
+    assert_eq!(request_from(set.clone(), &words(&["gea", "--"])), set);
+    assert_eq!(request_from(None, &words(&["gea", "--", "gea"])), None);
+}
+
 #[test]
 fn bash_reads_the_cursor_from_the_protocol() {
     seam::install(seam::Seam { transport: silent(), git: t::checkout });
     let mut out = Vec::new();
-    let protocol = Protocol { index: Some(2), ifs: Some("\u{b}".into()), bash: None };
+    let protocol =
+        Protocol { index: Some(2), ifs: Some("\u{b}".into()), bash: None, powershell: None };
     respond(Shell::Bash, &words(&["gea", "--", "gea", "issue", ""]), &protocol, None, &mut out)
         .unwrap();
     seam::clear();
@@ -518,7 +579,7 @@ fn an_unknown_shell_is_a_usage_error() {
 #[test]
 fn no_request_without_the_variable() {
     if std::env::var_os(VAR).is_none() {
-        assert!(requested().is_none());
+        assert!(requested(&words(&["gea", "--", "gea"])).is_none());
     }
 }
 
@@ -666,6 +727,7 @@ fn bash_completes_after_a_break_character_as_readline_inserts_it() {
         index: Some(4),
         ifs: Some("\n".into()),
         bash: Some(bash("gea issue list --json=numb")),
+        powershell: None,
     };
     let mut out = Vec::new();
     let argv = words(&["gea", "--", "gea", "issue", "list", "--json", "=", "numb"]);
@@ -674,6 +736,7 @@ fn bash_completes_after_a_break_character_as_readline_inserts_it() {
         index: Some(3),
         ifs: Some("\n".into()),
         bash: Some(bash("gea --repo=forge.test:o")),
+        powershell: None,
     };
     let mut out2 = Vec::new();
     respond(Shell::Bash, &words(&["gea", "--", "gea"]), &protocol, None, &mut out2).unwrap();
@@ -865,4 +928,108 @@ fn typed_text_is_sent_where_the_server_filters() {
     // Nothing typed, nothing sent.
     tab(&["gea", "branch", "view", ""], &fake);
     assert_eq!(last("/api/v1/repos/o/r/branches", "q"), None);
+}
+
+/// Bug this prevents: `gea issue view --repo=o<TAB>` completing the issue-number argument too,
+/// with `--repo=o` as what was typed: the issues were fetched for nothing (twice the time), and a
+/// searching source sent `--repo=o` to the server as its query. A word that starts with `-` is a
+/// flag, so no positional argument is completed for it.
+#[test]
+fn a_flag_with_its_value_completes_only_the_flag() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/issues",
+        Canned::json(200, ISSUES),
+    ));
+    let found = tab(&["gea", "issue", "view", "--repo=o"], &fake);
+    assert!(found.iter().all(|f| f.starts_with("--repo=")), "{found:?}");
+    let calls = fake.calls();
+    assert!(calls.iter().all(|c| !c.path.ends_with("/issues")), "{calls:?}");
+    assert!(calls.iter().all(|c| !c.query.contains("--repo")), "{calls:?}");
+}
+
+/// Bug this prevents: a value that starts with `-` after `--` (`label delete -- -w<TAB>` for a
+/// label named `-wip`) completing nothing, as though it were a flag. After `--` every word is a
+/// value, so the positional is completed for it.
+#[test]
+fn after_a_double_dash_a_dashed_word_is_a_value() {
+    let body = r#"[{"name":"-wip","description":"x"},{"name":"bug","description":"y"}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
+    let found = tab(&["gea", "label", "delete", "--", "-w"], &fake);
+    assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
+}
+
+/// Bug this prevents: a `--` that is a flag's value (`--jq --`) taken for the end of the flags,
+/// so a later `-w` was completed as a value (`-wip`) though the command reads it as a flag.
+#[test]
+fn a_double_dash_given_as_a_flags_value_does_not_end_the_flags() {
+    let body = r#"[{"name":"-wip","description":"x"},{"name":"bug","description":"y"}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
+    let found = tab(&["gea", "label", "delete", "--jq", "--", "-w"], &fake);
+    assert!(!found.iter().any(|f| f == "-wip"), "{found:?}");
+    // A real `--` still does.
+    let found = tab(&["gea", "label", "delete", "--jq", ".", "--", "-w"], &fake);
+    assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
+}
+
+/// Bug this prevents: a label named `~root` inserted bare once the user typed `~r`, so the
+/// shell read it as root's home directory. Only a path's own `~` (`~/…`) is the user's.
+#[test]
+fn a_server_value_starting_with_a_tilde_is_not_offered_bare() {
+    let body = r#"[{"name":"~root","description":"x"},{"name":"bug","description":"y"}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
+    let line = ["gea", "--", "gea", "issue", "edit", "7", "--add-label", "~r"];
+    for shell in [Shell::Fish, Shell::Bash, Shell::Elvish] {
+        seam::install(seam::Seam { transport: fake.clone(), git: t::checkout });
+        let protocol =
+            Protocol { index: Some(6), ifs: Some("\n".into()), bash: None, powershell: None };
+        let mut out = Vec::new();
+        respond(shell, &words(&line), &protocol, None, &mut out).unwrap();
+        seam::clear();
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.lines().any(|l| l.starts_with("~root")), "{shell:?}: {text}");
+    }
+}
+
+/// Bug this prevents: fish inserting a candidate that starts with `~` (a branch or a label named
+/// `~wip`) as it is, so the shell read it as a home directory and the command got another word.
+/// fish escapes what it inserts, but not a leading `~`, so such a candidate is not offered to
+/// fish, as bash's and elvish's are not when the shell would read them as something else.
+#[test]
+fn fish_is_not_offered_a_leading_tilde() {
+    assert_eq!(for_shell(Shell::Fish, "~wip", false), None);
+    assert_eq!(for_shell(Shell::Fish, "w~ip", false).as_deref(), Some("w~ip"));
+    assert_eq!(for_shell(Shell::Zsh, "~wip", false).as_deref(), Some("~wip"));
+    // A `~` the user typed is theirs: `~/Documents/` completes `~/Doc`.
+    assert_eq!(for_shell(Shell::Fish, "~/Documents/", true).as_deref(), Some("~/Documents/"));
+    assert_eq!(for_shell(Shell::Bash, "~/Documents/", true).as_deref(), Some("~/Documents/"));
+    assert_eq!(for_shell(Shell::Bash, "~/My Docs/", true), None);
+    // Only a `~` the path starts with (`~`, `~/…`) is the user's: `~root` from a server would be
+    // read as root's home, whatever the user typed.
+    assert_eq!(for_shell(Shell::Fish, "~root", true), None);
+    assert_eq!(for_shell(Shell::Bash, "~root", true), None);
+    assert_eq!(for_shell(Shell::Elvish, "~root", true), None);
+    assert_eq!(for_shell(Shell::PowerShell, "~root", true).as_deref(), Some("'~root'"));
+    assert_eq!(for_shell(Shell::Fish, "~/", true).as_deref(), Some("~/"));
+    // `~` alone is the user's home, in every shell.
+    for shell in [Shell::Bash, Shell::Elvish, Shell::PowerShell, Shell::Fish] {
+        assert_eq!(for_shell(shell, "~", true).as_deref(), Some("~"), "{shell:?}");
+    }
+    // A non-ASCII name needs no quoting in PowerShell, so a path from home with one stays bare.
+    // PowerShell globs `*?[]` in a bare word: such a path is left out, like one with a space.
+    for glob in ["~/a*b/", "~/a?b/", "~/a[1]/"] {
+        assert_eq!(for_shell(Shell::PowerShell, glob, true), None, "{glob}");
+    }
+    let umlaut = "~/Dokumente/größe/";
+    assert_eq!(for_shell(Shell::PowerShell, umlaut, true).as_deref(), Some(umlaut));
+    // PowerShell expands a bare `~/…` for a native command, never a quoted one: the `~` and
+    // what follows are left bare, and a path it could only quote is not offered.
+    assert_eq!(for_shell(Shell::PowerShell, "~/Documents/", true).as_deref(), Some("~/Documents/"));
+    assert_eq!(for_shell(Shell::PowerShell, "~/My Docs/", true), None);
+    assert_eq!(for_shell(Shell::PowerShell, "~wip", false).as_deref(), Some("'~wip'"));
 }

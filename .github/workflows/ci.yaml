@@ -177,3 +177,6 @@ jobs:
       # drove. The integration suite is therefore run once, not twice, and the run ends
       # with a number instead of only a tick.
       - run: mise run coverage-check
+      # PowerShell completion in a real pwsh: a TAB must run nothing on the line and leave the
+      # session's environment as it was. Docker, like the step above.
+      - run: mise run powershell-completion-check

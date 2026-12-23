@@ -36,11 +36,21 @@ use clap_complete::engine::{CompletionCandidate, SubcommandCandidates};
 use super::context::{self, Context};
 use super::{Shell, VAR, sources};
 
-/// The shell a completion request names, when [`VAR`] makes one: `None` (one `var_os`, at
-/// once) when it is unset, empty or `0`, which is every run that is not a TAB.
-pub fn requested() -> Option<std::ffi::OsString> {
-    let name = std::env::var_os(VAR)?;
-    (!name.is_empty() && name != "0").then_some(name)
+/// The shell a completion request names, when [`VAR`] makes one and `argv` is the scripts' own
+/// call, `gea -- WORDS`, or a bare `gea` (or `gea --`) asking for the script: `None` (one `var_os`, at once) when the variable is unset, empty or
+/// `0`, which is every run that is not a TAB, and for any other command line, so a variable a
+/// failed completion left set does not turn `gea issue list` into a completion request.
+pub fn requested(argv: &[OsString]) -> Option<std::ffi::OsString> {
+    request_from(std::env::var_os(VAR), argv)
+}
+
+/// [`requested`] with the variable's value passed in.
+pub fn request_from(var: Option<OsString>, argv: &[OsString]) -> Option<OsString> {
+    let name = var?;
+    // `gea -- WORDS` completes; a bare `gea` or `gea --` prints the registration script, as
+    // `source <(GEA_COMPLETE=bash gea)` expects.
+    let scripts_call = argv.len() == 1 || argv.get(1).is_some_and(|a| a == "--");
+    (!name.is_empty() && name != "0" && scripts_call).then_some(name)
 }
 
 /// Answer the completion request for the shell named `name` (what [`requested`] returned), on
@@ -75,6 +85,8 @@ pub struct Protocol {
     pub ifs: Option<String>,
     /// bash's line, as gea's bash script passes it.
     pub bash: Option<BashLine>,
+    /// `_GEA_COMP_WORDS`: PowerShell's words, as gea's PowerShell script passes them.
+    pub powershell: Option<Vec<String>>,
 }
 
 /// What bash knows about the line that its words lose: `COMP_LINE`, `COMP_POINT` (a count of
@@ -162,10 +174,18 @@ impl BashLine {
 }
 
 impl Protocol {
+    /// The words in `_GEA_COMP_WORDS`'s value, joined by U+001F, the word under the cursor last
+    /// (empty after a space). One variable rather than arguments, which PowerShell 5.1 (and 7 with
+    /// Legacy argument passing) passes without the empty ones.
+    pub fn powershell_words(joined: Option<String>) -> Option<Vec<String>> {
+        joined.map(|j| j.split('\u{1f}').map(str::to_owned).collect())
+    }
+
     fn from_env() -> Self {
         Self {
             index: std::env::var("_CLAP_COMPLETE_INDEX").ok().and_then(|i| i.parse().ok()),
             ifs: std::env::var("_CLAP_IFS").ok(),
+            powershell: Self::powershell_words(std::env::var("_GEA_COMP_WORDS").ok()),
             bash: BashLine::from_env(),
         }
     }
@@ -193,11 +213,21 @@ pub fn respond(
     if words.is_empty() {
         return super::write_dynamic(shell, out);
     }
+    if let (Shell::PowerShell, Some(line)) = (shell, &protocol.powershell)
+        && line.len() > 1
+    {
+        let words: Vec<OsString> = line.iter().map(OsString::from).collect();
+        let index = words.len() - 1;
+        let tilde = typed_tilde(&words[index]);
+        let found = complete(shell, words, index, cwd);
+        return write(shell, &found, protocol, tilde, out);
+    }
     if let (Shell::Bash, Some(line)) = (shell, &protocol.bash) {
         let Read { words, kept } = line.read();
         let index = words.len() - 1;
         let current = words.last().map_or("", String::as_str);
         let typed = current.get(..kept).unwrap_or("").to_owned();
+        let tilde = current.starts_with('~');
         let words = words.into_iter().map(OsString::from).collect();
         let found = complete(shell, words, index, cwd)
             .into_iter()
@@ -206,18 +236,28 @@ pub fn respond(
                 Some(CompletionCandidate::new(value).help(c.get_help().cloned()))
             })
             .collect::<Vec<_>>();
-        return write(shell, &found, protocol, out);
+        return write(shell, &found, protocol, tilde, out);
     }
     let index = match shell {
         Shell::Bash | Shell::Zsh | Shell::Elvish => protocol.index.unwrap_or_default(),
-        Shell::Fish | Shell::PowerShell => words.len() - 1,
+        // gea's PowerShell script passes its words in `_GEA_COMP_WORDS` (above); this is for a
+        // script from before that, which named the cursor's word in `_CLAP_COMPLETE_INDEX`.
+        Shell::PowerShell => protocol.index.unwrap_or(words.len() - 1),
+        Shell::Fish => words.len() - 1,
     };
     // zsh leaves the empty word under the cursor out of the line.
     while words.len() <= index {
         words.push(OsString::new());
     }
+    let tilde = typed_tilde(&words[index]);
     let found = complete(shell, words, index, cwd);
-    write(shell, &found, protocol, out)
+    write(shell, &found, protocol, tilde, out)
+}
+
+/// Whether the word being completed starts with a `~` the user typed (`~/Doc`): a candidate
+/// that keeps it is theirs to have expanded, not a value the shell would misread.
+fn typed_tilde(word: &OsString) -> bool {
+    word.to_str().is_some_and(|w| w.starts_with('~'))
 }
 
 /// The candidates for `words[index]`, shell-agnostic, before any shell drops what it cannot
@@ -235,6 +275,7 @@ pub fn complete(
     // `--cwd` on the line, and from here on nothing may write or ask.
     crate::session::begin(&ctx.globals);
     crate::session::begin_inspect();
+    crate::session::begin_completion();
     let mut tree = sources::annotate(tree, &ctx).add(SubcommandCandidates::new(aliases));
     // Files a command reads or writes stay relative to the shell's directory, `--cwd` or not
     // (`docs/porcelain-conventions.md`); only a path naming a checkout follows `--cwd`, which
@@ -272,12 +313,35 @@ fn aliases() -> Vec<CompletionCandidate> {
 /// inserts the completion text verbatim too, but reads a word in single quotes literally, so
 /// anything it would not read as one plain word — a space, a `,` (an array), a leading `@`
 /// (splatting), a `$`, a quote — is offered single-quoted, a `'` inside doubled. zsh's and
-/// fish's scripts quote what they insert.
-fn for_shell(shell: Shell, value: &str) -> Option<std::borrow::Cow<'_, str>> {
+/// fish's scripts quote what they insert, fish all but a leading `~`, which is dropped.
+///
+/// `typed_tilde` is whether the user began the word with `~` themselves (a path from home,
+/// `~/Doc`): then a candidate that keeps that `~` is offered, since expanding it is what they
+/// asked for. A `~` gea would add (a server's label `~wip`) is still not.
+fn for_shell(shell: Shell, value: &str, typed_tilde: bool) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
+    // Only a path's own `~` (`~`, `~/…`): `~root` from a server is root's home, typed or not.
+    let theirs = typed_tilde && (value == "~" || value.starts_with("~/"));
     match shell {
-        Shell::Zsh | Shell::Fish => Some(Cow::Borrowed(value)),
-        Shell::Bash | Shell::Elvish => (!splits_or_expands(value)).then_some(Cow::Borrowed(value)),
+        // fish escapes what it inserts, but not a leading `~`, which it would then read as a
+        // home directory: such a candidate is not offered, unless the user typed that `~`.
+        Shell::Fish => (theirs || !value.starts_with('~')).then_some(Cow::Borrowed(value)),
+        Shell::Zsh => Some(Cow::Borrowed(value)),
+        Shell::Bash | Shell::Elvish => {
+            // `~` alone is the user's home, and needs no more than that.
+            let ok = if theirs {
+                value == "~" || !splits_or_expands(&value[1..])
+            } else {
+                !splits_or_expands(value)
+            };
+            ok.then_some(Cow::Borrowed(value))
+        }
+        // PowerShell expands a bare `~/…` for a native command (not on Windows, where it leaves
+        // it as typed), and never a quoted one: a path the user started with `~` is offered bare,
+        // or not at all when what follows would need quoting.
+        Shell::PowerShell if theirs => {
+            (!value[1..].chars().any(powershell_special)).then_some(Cow::Borrowed(value))
+        }
         Shell::PowerShell => Some(powershell_word(value)),
     }
 }
@@ -294,6 +358,17 @@ fn splits_or_expands(value: &str) -> bool {
         || value.chars().any(|c| c.is_whitespace() || c.is_control() || SPECIAL.contains(c))
 }
 
+/// Whether PowerShell reads `c` in a bare word as anything but itself: whitespace, a quote of
+/// any kind it takes for one, a variable or splat, an array's `,`, a subexpression, a statement's
+/// end, a pipe or redirect, a comment, its escape, or a wildcard (`*?[]`, which it globs in a
+/// bare argument). Letters of any script are themselves.
+fn powershell_special(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || "'\"`$@,;(){}|&<>#*?[]".contains(c)
+        || ('\u{2018}'..='\u{201E}').contains(&c)
+}
+
 /// `value` as one PowerShell word: bare when PowerShell reads it as itself, else single-quoted.
 fn powershell_word(value: &str) -> std::borrow::Cow<'_, str> {
     let plain = !value.is_empty()
@@ -301,8 +376,23 @@ fn powershell_word(value: &str) -> std::borrow::Cow<'_, str> {
         && value.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=+%@".contains(c));
     match plain {
         true => std::borrow::Cow::Borrowed(value),
-        false => std::borrow::Cow::Owned(format!("'{}'", value.replace('\'', "''"))),
+        false => std::borrow::Cow::Owned(powershell_single_quoted(value)),
     }
+}
+
+/// `value` in a PowerShell single-quoted string. PowerShell ends one at any single quote mark,
+/// the curly ones (U+2018 to U+201B) as well as `'`, so each of them is doubled.
+pub fn powershell_single_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// The candidates as `shell`'s script reads them: what clap's writer for that shell writes.
@@ -310,11 +400,12 @@ fn write(
     shell: Shell,
     found: &[CompletionCandidate],
     protocol: &Protocol,
+    typed_tilde: bool,
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
     let ifs = protocol.ifs.as_deref().unwrap_or("\n");
     let kept = found.iter().filter_map(|c| {
-        let value = for_shell(shell, c.get_value().to_str()?)?;
+        let value = for_shell(shell, c.get_value().to_str()?, typed_tilde)?;
         let help =
             c.get_help().map(|h| h.to_string().lines().next().unwrap_or_default().to_owned());
         Some((value, help))

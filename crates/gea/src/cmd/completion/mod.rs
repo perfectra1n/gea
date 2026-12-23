@@ -64,7 +64,16 @@ or instance. Individual raw operations are not included in it. Find them with
   gea completion bash > ~/.local/share/bash-completion/completions/gea
   gea completion zsh  > \"${fpath[1]}/_gea\"
   gea completion fish > ~/.config/fish/completions/gea.fish
-  gea completion bash --static > /etc/bash_completion.d/gea";
+  gea completion bash --static > /etc/bash_completion.d/gea
+
+The scripts call `gea -- <words>` with GEA_COMPLETE set; only that call is a
+completion request. A bare `gea` with GEA_COMPLETE set prints the script, as
+`source <(GEA_COMPLETE=bash gea)` expects, so a GEA_COMPLETE left set in a shell
+changes only what a bare `gea` does; any other command runs as usual.
+
+The PowerShell script calls the `gea` on PATH, so it follows what `gea` means in
+that shell (a version manager's shim included); only when PATH has no gea as it
+is written does it name this gea by its path.";
 
 /// The shells gea writes scripts for.
 ///
@@ -155,16 +164,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// The script that calls back into `gea` by name (found on `PATH`, so a script generated once
 /// and shipped in a release archive works wherever gea is installed), ending with [`marker`].
 pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    write_dynamic_for(shell, &completer_program(), out)
+}
+
+/// [`write_dynamic`], with the PowerShell script calling `program` (see [`powershell_script`]).
+pub(crate) fn write_dynamic_for(
+    shell: Shell,
+    program: &str,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
     let mut script = Vec::new();
     shell.env_completer().write_registration(VAR, "gea", "gea", "gea", &mut script)?;
     let script = String::from_utf8_lossy(&script);
+    let mut body: Vec<u8> = Vec::new();
     match shell {
         // bash splits `COMP_WORDS` at `COMP_WORDBREAKS` (`:`, `=`, `@`), so `-R h:3000/o/r` reaches
         // gea as four words: the line itself, the cursor and the break characters go along too,
         // and the engine reads the words from them (`engine::BashLine`).
-        Shell::Bash => out.write_all(script.replace(BASH_ANCHOR, BASH_LINE).as_bytes())?,
-        Shell::Zsh | Shell::Fish | Shell::PowerShell | Shell::Elvish => {
-            out.write_all(script.as_bytes())?;
+        Shell::Bash => body.write_all(script.replace(BASH_ANCHOR, BASH_LINE).as_bytes())?,
+        // clap's PowerShell script runs `Invoke-Expression` over the line, which runs what is
+        // on it; gea's takes the words as text instead (see [`POWERSHELL`]).
+        Shell::PowerShell => body.write_all(powershell_script(program).as_bytes())?,
+        Shell::Zsh | Shell::Fish | Shell::Elvish => {
+            body.write_all(script.as_bytes())?;
         }
     }
     if shell == Shell::Zsh {
@@ -172,10 +195,215 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
         // first TAB, and running it only defines and registers the completer: without this the
         // first TAB of every shell would complete nothing. Sourced instead, `funcstack[1]` is not
         // `_gea` and nothing runs.
-        writeln!(out, "{ZSH_AUTOLOAD}")?;
+        writeln!(body, "{ZSH_AUTOLOAD}")?;
     }
-    writeln!(out, "{}", marker(Kind::Dynamic))
+    finish(&body, Kind::Dynamic, out)
 }
+
+/// `body`, then the [`marker`] for it.
+fn finish(body: &[u8], kind: Kind, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    out.write_all(body)?;
+    let text = String::from_utf8_lossy(body);
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    writeln!(out, "{}", marker_for(kind, &text))
+}
+
+/// The program the PowerShell script calls to complete; see [`program_for`]. The release
+/// archives' scripts are written by a `gea` found on `PATH`, so they name no path.
+fn completer_program() -> String {
+    let exe = std::env::current_exe().ok();
+    let on_path =
+        crate::cmd::doctor::find_on_path(std::env::var_os("PATH"), std::env::var("PATHEXT").ok());
+    program_for(exe.as_deref(), on_path.as_deref())
+}
+
+/// The program a PowerShell completion script calls, from the running binary (`exe`, as the
+/// system reports it) and the `gea` `PATH` finds: plain `gea` whenever `PATH` finds one, whatever
+/// file it is (a version manager's shim, another install), so completion follows what `gea`
+/// means in that shell; this binary's path only when `PATH` has no `gea` at all.
+pub fn program_for(exe: Option<&std::path::Path>, on_path: Option<&std::path::Path>) -> String {
+    match (on_path, exe) {
+        (None, Some(exe)) => exe.to_string_lossy().into_owned(),
+        _ => "gea".to_owned(),
+    }
+}
+
+/// The program a PowerShell completion script names, decoded from its base64; `None` for one
+/// that calls the `gea` on `PATH` (or is not gea's).
+pub fn embedded_program(script: &str) -> Option<String> {
+    let start = script.find("FromBase64String('")? + "FromBase64String('".len();
+    let encoded = &script[start..start + script[start..].find('\'')?];
+    String::from_utf8(unbase64(encoded)?).ok()
+}
+
+/// Standard base64, with padding, decoded; `None` when it is not.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let bytes = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (i, c) in chunk.iter().enumerate() {
+            n |= u32::from(value(*c)?) << (18 - 6 * i);
+        }
+        for i in 0..chunk.len().saturating_sub(1) {
+            out.push((n >> (16 - 8 * i) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// [`POWERSHELL`] calling `program`. A path that is gone by the time of a TAB (gea moved, or
+/// upgraded elsewhere) falls back to the `gea` on `PATH`.
+///
+/// The path goes in base64, decoded when the script runs, so nothing in it (a quote of any of
+/// the kinds PowerShell ends a string at, a `$`) can be read as code.
+pub fn powershell_script(program: &str) -> String {
+    let named = if program == "gea" {
+        "'gea'".to_owned()
+    } else {
+        format!(
+            "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))",
+            base64(program.as_bytes())
+        )
+    };
+    // The one line that names it, by its own placeholder: the fallback to `gea` is left alone.
+    POWERSHELL.replace("$program = @PROGRAM@", &format!("$program = {named}"))
+}
+
+/// `bytes` in standard base64, with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// gea's PowerShell registration, in place of clap's, which ran `Invoke-Expression` over the
+/// line typed so far: a TAB then ran what was on the line (a redirection truncated its file, a
+/// `$(…)` was evaluated), and a TAB inside an open quote threw before `GEA_COMPLETE` was put back,
+/// so every later `gea` in the session answered as the completion engine.
+///
+/// This one evaluates nothing. The words are the parsed command's elements up to the cursor,
+/// each as its text (a quoted string's value, never expanded); a redirection is not an element.
+/// They reach gea in one variable, `_GEA_COMP_WORDS`, joined by U+001F with the word under the
+/// cursor last, rather than as arguments, which PowerShell 5.1 (and 7 with Legacy argument
+/// passing) passes without the empty ones. The variables and `$LASTEXITCODE` are put back in
+/// `finally`, whatever happens.
+const POWERSHELL: &str = r#"
+Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    # The words up to the cursor, read from the parsed line and never run: the word under the
+    # cursor last, as typed up to the cursor; an empty one after a space.
+    # The quotes PowerShell reads: ' and ", and the curly ones it takes for them (U+2018 to U+201E).
+    $quotes = [char[]]@(39, 34, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E)
+    $singles = [char[]]@(39, 0x2018, 0x2019, 0x201A, 0x201B)
+    $words = [System.Collections.Generic.List[string]]::new()
+    $current = $false
+    foreach ($element in $commandAst.CommandElements) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -gt $cursorPosition) { break }
+        $constant = $element -is [System.Management.Automation.Language.StringConstantExpressionAst]
+        if ($extent.EndOffset -ge $cursorPosition) {
+            # A string with a variable in it PowerShell replaces whole, variable and all, and what
+            # the variable holds is not gea's to look up: nothing is offered there.
+            if ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return }
+            if ($constant -and $extent.EndOffset -eq $cursorPosition) {
+                # The cursor at its end: its value, quotes and escapes read as PowerShell reads
+                # them (`'b.test'`, `--repo='o`, `'it''s'`).
+                $text = $element.Value
+            } else {
+                $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+                $single = $text.Length -gt 0 -and $singles -contains $text[0]
+                $text = $text.TrimStart($quotes)
+                # `--repo='o`: the quote opened after `=` is not part of the value.
+                $eq = $text.LastIndexOf('=')
+                if ($eq -ge 0 -and $eq + 1 -lt $text.Length -and $quotes -contains $text[$eq + 1]) {
+                    $single = $single -or $singles -contains $text[$eq + 1]
+                    $text = $text.Remove($eq + 1, 1)
+                }
+                # Inside single quotes a doubled quote is one, as PowerShell reads it.
+                if ($single) { $text = [regex]::Replace($text, '[\x27\u2018-\u201B]{2}', "'") }
+            }
+            $words.Add($text)
+            $current = $true
+            break
+        }
+        if ($constant -or
+            $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+            $words.Add($element.Value)
+        } else {
+            $words.Add($extent.Text)
+        }
+    }
+    if (-not $current) { $words.Add('') }
+    # The words travel joined by U+001F: one holding it would split, so complete nothing.
+    foreach ($word in $words) { if ($word.Contains([char]31)) { return } }
+
+    # Passed in one variable, joined by U+001F, not as arguments: PowerShell 5.1 (and 7 with
+    # Legacy argument passing) drops an empty argument to a native command. Running gea sets
+    # $LASTEXITCODE, which is put back as it was, or removed if there was none (read so that
+    # strict mode does not throw on one that is not there).
+    # The gea that wrote this script, or the one on PATH once that is gone.
+    $program = @PROGRAM@
+    if ($program -ne 'gea' -and -not (Test-Path -LiteralPath $program -PathType Leaf)) { $program = 'gea' }
+    $hadCode = Test-Path Variable:global:LASTEXITCODE
+    $code = if ($hadCode) { (Get-Variable -Scope Global -Name LASTEXITCODE).Value }
+    $before = $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS
+    # gea writes UTF-8, and PowerShell reads a native command's output in this encoding: set
+    # while gea runs, when it is not UTF-8 already. Where there is no console (PowerShell ISE)
+    # reading or setting it can throw, which must not stop the completion or the restore.
+    $encoding = $null
+    try { $encoding = [Console]::OutputEncoding } catch { }
+    $recode = $null -ne $encoding -and $encoding.WebName -ne 'utf-8'
+    try {
+        $env:GEA_COMPLETE = 'powershell'
+        $env:_GEA_COMP_WORDS = $words -join [char]31
+        if ($recode) {
+            try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { $recode = $false }
+        }
+        # The marker quoted: a bare -- is PowerShell's own when gea is a script (a .ps1 shim).
+        $results = @(& $program '--' gea 2>$null)
+        foreach ($line in $results) {
+            $value, $help = "$line" -split "`t", 2
+            if (-not $value) { continue }
+            if (-not $help) { $help = $value }
+            [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $help)
+        }
+    } catch {
+    } finally {
+        # The variables first: nothing after them can keep them from being put back.
+        $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before
+        if ($hadCode) {
+            Set-Variable -Scope Global -Name LASTEXITCODE -Value $code
+        } else {
+            Remove-Variable -Scope Global -Name LASTEXITCODE -ErrorAction Ignore
+        }
+        if ($recode) {
+            try { [Console]::OutputEncoding = $encoding } catch { }
+        }
+    }
+}
+"#;
 
 /// The line of clap's bash script after which [`BASH_LINE`] goes.
 const BASH_ANCHOR: &str = "        _CLAP_COMPLETE_SPACE=\"$_CLAP_COMPLETE_SPACE\" \\\n";
@@ -193,8 +421,31 @@ const ZSH_AUTOLOAD: &str =
 /// clap's self-contained script over [`root`], ending with [`marker`].
 fn write_static(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
     let mut cmd = root();
-    clap_complete::generate(clap_complete::Shell::from(shell), &mut cmd, "gea", out);
-    writeln!(out, "{}", marker(Kind::Static))
+    let mut body = Vec::new();
+    clap_complete::generate(clap_complete::Shell::from(shell), &mut cmd, "gea", &mut body);
+    if shell == Shell::PowerShell {
+        body = ascii(&String::from_utf8_lossy(&body)).into_bytes();
+    }
+    finish(&body, Kind::Static, out)
+}
+
+/// `text` in plain ASCII, for a PowerShell script: PowerShell 5.1 reads gea's output in an OEM
+/// code page, and a script saved through it (`| Set-Content`) would carry its non-ASCII help
+/// text re-encoded, and no longer match its checksum. The punctuation help text uses (`…`, `—`,
+/// `→`) becomes its ASCII spelling, and anything else `?`, never a quote mark.
+fn ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            c if c.is_ascii() => out.push(c),
+            '\u{2026}' => out.push_str("..."),
+            '\u{2014}' | '\u{2013}' => out.push('-'),
+            '\u{2192}' => out.push_str("->"),
+            // Never a quote: in the script's strings one would end the string.
+            _ => out.push('?'),
+        }
+    }
+    out
 }
 
 /// Which kind of script `gea completion` wrote.
@@ -217,16 +468,88 @@ impl Kind {
 
 /// The comment every script ends with, `# gea <version> <kind> completion`: how `gea doctor`
 /// tells a script this version wrote from one an older version left behind. `#` starts a
-/// comment in every shell gea writes for.
+/// comment in every shell gea writes for. It is the script's last line, in exactly the form a
+/// released gea reads; the [`checksum`] of the lines above goes on its own line just before it
+/// ([`marker_for`]).
 pub fn marker(kind: Kind) -> String {
     format!("# gea {} {} completion", env!("CARGO_PKG_VERSION"), kind.as_str())
 }
 
-/// Whether `script` was written by this version of gea: its last non-empty line is a marker of
-/// either kind.
+/// The checksum line for `body`, the script above it, then [`marker`]: the two lines that end
+/// every script gea writes.
+fn marker_for(kind: Kind, body: &str) -> String {
+    format!("{CHECKSUM_LINE} {}\n{}", checksum(body.lines()), marker(kind))
+}
+
+/// What the line holding a script's checksum starts with.
+const CHECKSUM_LINE: &str = "# gea checksum";
+
+/// The SHA-256 of `lines`, each without its line ending, joined with `\n`: the same for a
+/// script saved with CRLF (PowerShell's `Set-Content`) or with a UTF-8 BOM read away.
+fn checksum<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    for (i, line) in lines.enumerate() {
+        if i > 0 {
+            hasher.update(b"\n");
+        }
+        hasher.update(line.trim_end_matches('\r').as_bytes());
+    }
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// gea's marker line, read: its version, its kind, and the checksum on the line above it when
+/// there is one (a gea from before checksums wrote none; one from before this form put it at
+/// the end of the marker line).
+struct Marker<'a> {
+    version: &'a str,
+    kind: Kind,
+    checksum: Option<&'a str>,
+}
+
+fn parse_marker(line: &str) -> Option<Marker<'_>> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (version, kind, checksum) = match words.as_slice() {
+        ["#", "gea", version, kind, "completion"] => (*version, *kind, None),
+        ["#", "gea", version, kind, "completion", sum] => (*version, *kind, Some(*sum)),
+        _ => return None,
+    };
+    let kind = match kind {
+        "dynamic" => Kind::Dynamic,
+        "static" => Kind::Static,
+        _ => return None,
+    };
+    Some(Marker { version, kind, checksum })
+}
+
+/// The last marker line in `script`, read, and the index of the first line the checksum does
+/// not cover: the checksum line above the marker, when there is one, or the marker itself.
+fn find_marker(script: &str) -> Option<(usize, Marker<'_>)> {
+    let lines: Vec<&str> = script.lines().collect();
+    let (at, mut marker) =
+        lines.iter().enumerate().rev().find_map(|(i, l)| parse_marker(l.trim()).map(|m| (i, m)))?;
+    let above = at.checked_sub(1).and_then(|i| {
+        let sum = lines[i].trim().strip_prefix(CHECKSUM_LINE)?.trim();
+        (!sum.is_empty() && !sum.contains(' ')).then_some((i, sum))
+    });
+    match above {
+        Some((i, sum)) => {
+            marker.checksum = Some(sum);
+            Some((i, marker))
+        }
+        None => Some((at, marker)),
+    }
+}
+
+/// Whether `script` was written by this version of gea: its marker, of either kind, names this
+/// version. A script changed after gea wrote it ([`edited`]) is still current: it is up to date.
 pub fn is_current(script: &str) -> bool {
-    let last = last_line(script);
-    last.is_some_and(|l| l == marker(Kind::Dynamic) || l == marker(Kind::Static))
+    find_marker(script).is_some_and(|(_, m)| m.version == env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether `line` (trimmed) is gea's marker, of either kind, from any version.
+fn is_marker(line: &str) -> bool {
+    parse_marker(line).is_some()
 }
 
 /// Which kind of script `script` is, by its marker, whichever version wrote it: so a `--static`
@@ -238,11 +561,19 @@ pub fn is_current(script: &str) -> bool {
 /// dynamic script: that one upgrade moves a script to the dynamic kind, and
 /// `gea completion <shell> --static` puts the static one back.
 pub fn kind_of(script: &str) -> Kind {
-    let last = last_line(script).unwrap_or_default();
-    match last.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["#", "gea", _, "dynamic", "completion"] => Kind::Dynamic,
-        _ => Kind::Static,
-    }
+    // The marker wherever it is: lines the user added after it ([`edited`]) do not change what
+    // gea wrote. One with none is from before markers, when gea wrote only static scripts.
+    find_marker(script).map_or(Kind::Static, |(_, m)| m.kind)
+}
+
+/// Whether `script` was changed by hand after gea wrote it: a line added after its marker, or,
+/// where the marker carries a [`checksum`], any difference in the lines above it. Such a script
+/// is never overwritten. One with no marker at all is an old gea's, from before markers.
+pub fn edited(script: &str) -> bool {
+    let Some((at, marker)) = find_marker(script) else { return false };
+    let added = !last_line(script).is_some_and(is_marker);
+    let changed = marker.checksum.is_some_and(|sum| checksum(script.lines().take(at)) != sum);
+    added || changed
 }
 
 /// The arguments that regenerate a script of `kind` for `shell`: `completion <shell>`, with
@@ -338,7 +669,8 @@ mod tests {
     fn script(shell: Shell, dynamic: bool) -> String {
         let mut buf = Vec::new();
         match dynamic {
-            true => write_dynamic(shell, &mut buf).unwrap(),
+            // As the release archives' scripts are written: by a `gea` found on PATH.
+            true => write_dynamic_for(shell, "gea", &mut buf).unwrap(),
             false => write_static(shell, &mut buf).unwrap(),
         }
         String::from_utf8(buf).expect("scripts are UTF-8")
@@ -416,7 +748,8 @@ mod tests {
             let others = text.replace(VAR, "").replace("_CLAP_COMPLETE_", "");
             assert!(!others.contains("COMPLETE="), "clap's shared variable: {text}");
             assert!(!text.contains("/gea"), "{shell:?} names a path: {text}");
-            assert_eq!(text.lines().last(), Some(marker(Kind::Dynamic).as_str()), "{shell:?}");
+            let last = text.lines().last().unwrap_or_default();
+            assert_eq!(last, marker(Kind::Dynamic), "{shell:?}");
             assert!(is_current(&text));
             assert!(seen.insert(text), "{shell:?}'s script is another shell's");
         }
@@ -439,6 +772,164 @@ mod tests {
         assert!(script(Shell::Zsh, true).contains("_CLAP_COMPLETE_INDEX"));
     }
 
+    /// The program the PowerShell script calls ([`program_for`] decides which): `gea`, or a path
+    /// in base64 so no quote in it ends a string, with the fallback to the `gea` on `PATH` kept
+    /// for when that path is gone. Bug this prevents: a path with a curly quote ending the
+    /// string and running the rest as code, and the fallback rewritten to the same path.
+    #[test]
+    fn the_powershell_script_names_its_program_safely() {
+        let ps = powershell_script("/opt/my gea’s/gea");
+        // In base64, so no quote in the path (here a curly one) ends a string.
+        let encoded = base64("/opt/my gea’s/gea".as_bytes());
+        assert!(ps.contains(&format!("FromBase64String('{encoded}')")), "{ps}");
+        assert!(!ps.contains("gea’s"), "{ps}");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(base64(b"abcd"), "YWJjZA==");
+        assert!(ps.contains("& $program '--' gea"), "{ps}");
+        assert!(ps.contains("-CommandName gea "), "{ps}");
+        // Written by a `gea` found on PATH (the release archives' scripts), it names no path.
+        assert!(powershell_script("gea").contains("$program = 'gea'"));
+        // Bug this prevents: the fallback, for when that path is gone, rewritten to the same
+        // path, so a moved gea completed nothing instead of using the one on PATH.
+        assert!(ps.contains("-PathType Leaf)) { $program = 'gea' }"), "{ps}");
+    }
+
+    /// Bug this prevents: a script pinned to one binary's path while a `gea` was on `PATH` (a
+    /// version manager's shim, or another install), so completion stayed on that version after
+    /// an upgrade; and on Windows, `argv[0]` without its `.exe` named a file that never existed.
+    /// With any `gea` on `PATH` the script calls `gea`; only with none does it name this binary,
+    /// as the system reports it, never as it was typed.
+    #[test]
+    fn the_program_is_named_only_when_path_has_no_gea() {
+        let exe = std::path::Path::new("/opt/gea/1.2.3/bin/gea");
+        let shim = std::path::Path::new("/home/u/.local/share/mise/shims/gea");
+        assert_eq!(program_for(Some(exe), Some(shim)), "gea");
+        assert_eq!(program_for(Some(exe), Some(exe)), "gea");
+        assert_eq!(program_for(Some(exe), None), "/opt/gea/1.2.3/bin/gea");
+        assert_eq!(program_for(None, None), "gea");
+    }
+
+    /// The program a PowerShell script names, read back, for doctor to compare with the `gea`
+    /// on `PATH`.
+    #[test]
+    fn the_named_program_reads_back() {
+        let ps = powershell_script("/opt/my gea’s/gea");
+        assert_eq!(embedded_program(&ps).as_deref(), Some("/opt/my gea’s/gea"));
+        assert_eq!(embedded_program(&powershell_script("gea")), None);
+    }
+
+    /// Bug this prevents: a PowerShell script saved through PowerShell (doctor's own
+    /// `| Set-Content` fix among them) counting as edited for ever, because PowerShell 5.1 reads
+    /// gea's output in an OEM code page and re-encodes its non-ASCII help text (`…`, `—`). Both
+    /// PowerShell scripts are plain ASCII, so there is nothing to re-encode.
+    #[test]
+    fn the_powershell_scripts_are_ascii() {
+        for dynamic in [true, false] {
+            let text = script(Shell::PowerShell, dynamic);
+            let odd: String = text.chars().filter(|c| !c.is_ascii()).collect();
+            assert!(odd.is_empty(), "dynamic {dynamic}: {odd}");
+        }
+    }
+
+    /// Bug this prevents: a released gea, which reads a script's kind and version from its last
+    /// line as exactly `# gea <version> <kind> completion`, taking a script with a checksum on
+    /// that line for a static one from another version. The last line keeps that form, byte for
+    /// byte; the checksum is on its own line just above it.
+    #[test]
+    fn the_marker_line_keeps_the_form_older_gea_reads() {
+        for dynamic in [true, false] {
+            let text = script(Shell::Bash, dynamic);
+            let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
+            let kind = if dynamic { "dynamic" } else { "static" };
+            let last = lines.next().unwrap();
+            assert_eq!(last, format!("# gea {} {kind} completion", env!("CARGO_PKG_VERSION")));
+            let sum = lines.next().unwrap();
+            assert!(sum.starts_with("# gea checksum ") && sum.len() == 15 + 64, "{sum}");
+        }
+    }
+
+    /// Bug this prevents: a line the user changed inside a script, rather than added after its
+    /// marker, going unnoticed, so `gea upgrade` overwrote it. The marker carries a checksum of
+    /// everything above it, and any difference counts as edited; a script saved with other line
+    /// endings (PowerShell's `Set-Content` writes CRLF) is not one.
+    #[test]
+    fn a_change_anywhere_in_a_script_counts_as_edited() {
+        for shell in <Shell as ValueEnum>::value_variants() {
+            for dynamic in [true, false] {
+                let text = script(*shell, dynamic);
+                assert!(!edited(&text), "{shell:?} {dynamic}: fresh");
+                assert!(!edited(&text.replace('\n', "\r\n")), "{shell:?} {dynamic}: CRLF");
+                let changed = text.replacen("gea", "gea2", 1);
+                assert!(edited(&changed), "{shell:?} {dynamic}: changed inside");
+                assert!(is_current(&changed), "{shell:?} {dynamic}: still this version's");
+            }
+        }
+    }
+
+    /// Bug this prevents: a value opened with a curly quote (`--host ‘b`, `--host=“b`), which
+    /// PowerShell takes for a quote, sent to gea with that quote as part of what was typed, so
+    /// it completed nothing. The script strips them as it does ' and ".
+    #[test]
+    fn the_powershell_script_knows_the_curly_quotes() {
+        let ps = script(Shell::PowerShell, true);
+        for c in ["0x2018", "0x2019", "0x201A", "0x201B", "0x201C", "0x201D", "0x201E"] {
+            assert!(ps.contains(c), "{c}: {ps}");
+        }
+    }
+
+    /// Bug this prevents: a word with U+001F in it, the separator the words travel to gea
+    /// joined by, split into two, so the wrong word was completed. Such a line completes nothing.
+    #[test]
+    fn the_powershell_script_refuses_a_word_holding_its_separator() {
+        assert!(script(Shell::PowerShell, true).contains("Contains([char]31)"));
+    }
+
+    /// Bug this prevents: setting `[Console]::OutputEncoding` throwing where there is no console
+    /// (PowerShell ISE), in the `finally`, before the variables were put back, so
+    /// `GEA_COMPLETE` stayed set and every later `gea` in the session answered as the completion
+    /// engine. The variables and `$LASTEXITCODE` are put back first, and each change of the
+    /// encoding is tried on its own, only when it is not UTF-8 already.
+    #[test]
+    fn the_powershell_script_restores_its_variables_before_the_encoding() {
+        let ps = script(Shell::PowerShell, true);
+        let finally = &ps[ps.find("} finally {").expect("a finally")..];
+        let restore = finally.find("$env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before").unwrap();
+        let code = finally.find("LASTEXITCODE").unwrap();
+        let encoding = finally.find("[Console]::OutputEncoding =").unwrap();
+        assert!(restore < encoding && code < encoding, "{finally}");
+        // Every change of the encoding, setting it and putting it back, in a try of its own.
+        let changes = ps.matches("[Console]::OutputEncoding =").count();
+        let guarded = ps.matches("try { [Console]::OutputEncoding =").count();
+        assert!(changes >= 2 && changes == guarded, "{ps}");
+        assert!(ps.contains("WebName -ne 'utf-8'"), "only when it is not UTF-8: {ps}");
+    }
+
+    /// **Security.** Bug this prevents: clap's PowerShell script running `Invoke-Expression`
+    /// over the line typed so far, so a TAB ran what was on it (`… > keep.txt --we<TAB>`
+    /// truncated keep.txt, a `$(…)` was evaluated), and a TAB inside an open quote threw before
+    /// `GEA_COMPLETE` was put back, leaving every later `gea` in that session printing the
+    /// script. gea's own script takes the words from the parsed command's elements as text,
+    /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
+    /// evaluates the line.
+    #[test]
+    fn no_completion_script_evaluates_the_line() {
+        let ps = script(Shell::PowerShell, true);
+        assert!(!ps.contains("Invoke-Expression") && !ps.contains("iex "), "{ps}");
+        assert!(ps.contains("CommandElements"), "{ps}");
+        let finally = ps.find("finally").expect("a finally");
+        let restore =
+            ps.rfind("$env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before").expect("the restore");
+        assert!(restore > finally, "{ps}");
+        assert!(!ps.contains("Extent.Text\n"), "the whole line is never taken: {ps}");
+        for shell in <Shell as ValueEnum>::value_variants() {
+            let text = script(*shell, true);
+            for evaluating in ["Invoke-Expression", "eval ", "eval\t", "--tokens-expanded"] {
+                assert!(!text.contains(evaluating), "{shell:?} evaluates the line: {text}");
+            }
+        }
+    }
+
     /// `--static` keeps the ahead-of-time script, which mentions the groups, ends with its own
     /// marker, and says what it leaves out.
     #[test]
@@ -447,7 +938,8 @@ mod tests {
             let text = script(*shell, false);
             assert!(text.contains("auth"), "{shell:?} script has no auth");
             assert!(!text.contains(VAR), "{shell:?}");
-            assert_eq!(text.lines().last(), Some(marker(Kind::Static).as_str()));
+            let last = text.lines().last().unwrap_or_default();
+            assert_eq!(last, marker(Kind::Static));
         }
         assert!(LONG_HELP.contains("Individual raw operations are not included"), "{LONG_HELP}");
         assert!(LONG_HELP.contains("gea raw search"), "{LONG_HELP}");

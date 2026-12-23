@@ -42,6 +42,8 @@ struct Session {
     instance: Option<String>,
     /// Set by [`begin_inspect`]: this process only looks. See there.
     inspect: Option<Arc<DryRunLog>>,
+    /// Set by [`begin_completion`]: this process answers a TAB. See there.
+    completing: bool,
 }
 
 /// An active dry run: where its withheld writes go, and how they are reported.
@@ -102,8 +104,21 @@ pub fn begin(globals: &GlobalOpts) {
             output_written: false,
             instance: None,
             inspect: None,
+            completing: false,
         }
     });
+}
+
+/// Make this invocation the answer to a TAB: every git context built from now on stops each git
+/// process after `runtime::COMPLETION_GIT_LIMIT`, the runtime an API lookup builds included, so
+/// completion never waits long on git (a checkout on a stalled mount, a slow hook).
+pub fn begin_completion() {
+    CURRENT.with(|s| s.borrow_mut().completing = true);
+}
+
+/// Whether [`begin_completion`] made this an invocation that answers a TAB.
+pub fn completing() -> bool {
+    CURRENT.with(|s| s.borrow().completing)
 }
 
 /// Make this invocation one that only looks: `gea doctor`, and the shell completion engine.

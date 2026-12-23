@@ -179,7 +179,12 @@ pub fn config(local: &Local<'_>) -> Check {
     };
     let broken = |e: &Error| {
         let mut c = Check::from_error(CheckName::Config, None, e);
-        c.fix = c.fix.or_else(|| Some(Fix::gea(Command::new("config path"))));
+        // A command to run: the remedy's, or, when it has only advice, where the files are,
+        // beside that advice.
+        if c.fix.as_ref().and_then(Fix::command_text).is_none() {
+            let path = Fix::gea(Command::new("config path"));
+            c.fix = Fix::all(c.fix.take().into_iter().chain([path]));
+        }
         c
     };
     if let Err(e) = &local.config {
@@ -586,9 +591,22 @@ fn same_site(endpoint: &str, host: &str) -> bool {
 
 // --------------------------------------------------------------------------------- completion
 
-/// The installed completion scripts, each judged by the marker on its last line: one this
-/// version wrote is current, anything else describes another command tree.
+/// `completion_with` with no `gea` on `PATH`, for the tests that do not care.
+#[cfg(test)]
 pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) -> Check {
+    completion_with(files, program, None, None)
+}
+
+/// The installed completion scripts, each judged by its marker: one this version wrote is
+/// current, anything else describes another command tree. A PowerShell script that names a gea
+/// by its path is also said when that file is gone; `exe` (this binary) and `on_path` (the `gea`
+/// on `PATH`) decide what writing it again would name instead.
+pub fn completion_with(
+    files: &[(String, PathBuf, Option<String>)],
+    program: &str,
+    exe: Option<&Path>,
+    on_path: Option<&Path>,
+) -> Check {
     if files.is_empty() {
         return Check::skipped(
             CheckName::Completion,
@@ -600,23 +618,82 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
     let mut problems: Vec<String> = Vec::new();
     let mut fixes: Vec<Fix> = Vec::new();
     for (shell, path, text) in files {
-        let problem = match text.as_deref() {
-            None => format!("cannot read {}", path.display()),
-            Some(t) if crate::cmd::completion::is_current(t) => continue,
-            Some(_) => format!("{} was written by another version of gea", path.display()),
+        // Someone's own lines are in it: whatever else is said, no command that writes over it.
+        let edited = text.as_deref().is_some_and(crate::cmd::completion::edited);
+        // A PowerShell script naming a gea that is gone, and what writing it again would name
+        // instead: said, with a fix only when that is something else.
+        let gone = text
+            .as_deref()
+            .filter(|_| shell == "powershell")
+            .and_then(crate::cmd::completion::embedded_program)
+            .filter(|named| !Path::new(named).is_file());
+        let (problem, write_again) = match (text.as_deref(), gone) {
+            (_, Some(named)) => {
+                let instead = crate::cmd::completion::program_for(exe, on_path);
+                (
+                    format!("{} calls {named}, which is not there any more", path.display()),
+                    instead != named,
+                )
+            }
+            (None, None) => (format!("cannot read {}", path.display()), true),
+            (Some(t), None) if crate::cmd::completion::is_current(t) => continue,
+            (Some(_), None) if edited => {
+                (format!("{} was changed after gea wrote it", path.display()), false)
+            }
+            (Some(_), None) => {
+                (format!("{} was written by another version of gea", path.display()), true)
+            }
         };
-        problems.push(problem);
-        let command = Fix::shell(&regenerate(program, shell, text.as_deref()));
-        fixes.push(match shell.as_str() {
-            "powershell" => command.to_file_powershell(path),
-            _ => command.to_file(path),
-        });
+        let command = write_script(program, shell, text.as_deref(), path);
+        // The one place a fix is offered, and never for an edited script: the command that
+        // writes it again is said, for the reader to run and add their lines back.
+        match (write_again, edited) {
+            (true, false) => {
+                problems.push(problem);
+                fixes.push(command);
+            }
+            (write_again, true) => {
+                // Only the edit to say (it would not be written again otherwise): said once.
+                let lead = if write_again {
+                    format!("{problem}; it was changed after gea wrote it, so")
+                } else {
+                    format!("{problem};")
+                };
+                problems.push(format!(
+                    "{lead} write it again with `{command}` and add your lines back to bring it \
+                     up to date"
+                ));
+            }
+            (false, false) => problems.push(problem),
+        }
     }
     if !problems.is_empty() {
         return Check::warning(CheckName::Completion, problems.join("; "), Fix::all(fixes));
     }
     let listed: Vec<String> = files.iter().map(|(_, p, _)| p.display().to_string()).collect();
     Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
+}
+
+/// The command that writes the completion script at `path` again for `shell`, as its installed
+/// text says it was written (`--static` kept): run with `program`, in that shell's own quoting,
+/// and saved as that shell needs (`| Set-Content -LiteralPath … -Encoding utf8` for PowerShell, whose `>` writes
+/// UTF-16 in 5.1). The one place it is built, for doctor and `gea upgrade` alike.
+pub fn write_script(program: &str, shell: &str, installed: Option<&str>, path: &Path) -> Fix {
+    let command = regenerate_fix(program, shell, installed);
+    match shell {
+        "powershell" => command.to_file_powershell(path),
+        _ => command.to_file(path),
+    }
+}
+
+/// [`regenerate`] as a command for the shell the script is for: PowerShell's own quoting, with
+/// `&` for a program named by a path, for a PowerShell script; a POSIX shell's otherwise.
+fn regenerate_fix(program: &str, shell: &str, installed: Option<&str>) -> Fix {
+    let words = regenerate(program, shell, installed);
+    match shell {
+        "powershell" => Fix::powershell(&words),
+        _ => Fix::shell(&words),
+    }
 }
 
 /// `<program> completion <shell>`, with `--static` when the installed script is a static one (or
@@ -693,6 +770,28 @@ mod tests {
         assert_eq!(host(&l).status, super::super::check::Status::Skipped);
     }
 
+    /// Bug this prevents: a configuration that will not load, whose remedy is advice to fill in,
+    /// left with no command at all: `gea config path` is offered beside the advice.
+    #[test]
+    fn a_broken_config_with_only_advice_still_offers_config_path() {
+        let env = MapEnv::new();
+        let l = Local {
+            env: &env,
+            dir: Ok((PathBuf::from("/c"), ConfigDirSource::GeaConfigDir)),
+            // An error whose remedy is only a template, as some configuration errors' are.
+            config: Err(Error::new(gitea_core::error::ErrorKind::NotAGitRepo)),
+            hosts: None,
+            hosts_warnings: Vec::new(),
+            selection: None,
+            git: Box::new(FakeGit::repo()),
+            unresolved_remote: None,
+        };
+        let c = config(&l);
+        let fix = c.fix.expect("a fix");
+        assert_eq!(fix.command_text(), Some("gea config path"));
+        assert!(fix.advice_text().is_some(), "{fix:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn hosts_toml_readable_by_others_is_a_warning_with_chmod_fix() {
@@ -764,7 +863,7 @@ mod tests {
         let l = local(&env, hosts, git, &GlobalOpts::default());
         let h = host(&l);
         assert_eq!(h.status, super::super::check::Status::Failed);
-        assert!(h.fix.unwrap().to_string().contains("gea auth login"));
+        assert!(h.shown_detail().contains("gea auth login"), "{}", h.shown_detail());
         assert_eq!(
             connection(&GlobalOpts::default(), &l).status,
             super::super::check::Status::Skipped
@@ -920,6 +1019,117 @@ mod tests {
         assert!(ssh(l.git.as_ref(), &l).is_none());
     }
 
+    /// Bug this prevents: doctor's fix for a completion script someone added a line to
+    /// overwriting it with a fresh one, losing their line. Such a script is said to be changed
+    /// by hand, with no command that writes over it.
+    #[test]
+    fn a_completion_script_changed_by_hand_gets_no_overwrite() {
+        let path = PathBuf::from("/c/gea.fish");
+        let edited = Some("complete -c gea\n# gea 0.0.1 dynamic completion\nmine\n".to_owned());
+        let c = completion(&[("fish".to_owned(), path, edited)], "gea");
+        assert!(c.detail.contains("changed"), "{}", c.detail);
+        assert!(c.fix.is_none(), "{:?}", c.fix);
+    }
+
+    /// Bug this prevents: an edited `--static` script told to be written again with plain
+    /// `gea completion zsh`, which writes the dynamic kind.
+    #[test]
+    fn an_edited_static_script_is_told_to_use_static() {
+        let path = PathBuf::from("/c/_gea");
+        let edited = Some("#compdef gea\n# gea 0.0.1 static completion\nmine\n".to_owned());
+        let c = completion(&[("zsh".to_owned(), path, edited)], "gea");
+        assert!(c.detail.contains("gea completion zsh --static"), "{}", c.detail);
+        // A program on a path with a space in it is quoted, as every command doctor names is.
+        let path = PathBuf::from("/c/_gea");
+        let edited = Some("#compdef gea\n# gea 0.0.1 static completion\nmine\n".to_owned());
+        let c = completion(&[("zsh".to_owned(), path, edited)], "/opt/my gea/gea");
+        let said = "`'/opt/my gea/gea' completion zsh --static > /c/_gea`";
+        assert!(c.detail.contains(said), "{}", c.detail);
+    }
+
+    /// A current PowerShell script, as `gea completion powershell` writes it naming `program`.
+    fn powershell_naming(program: &str) -> Option<String> {
+        let mut text = Vec::new();
+        crate::cmd::completion::write_dynamic_for(
+            crate::cmd::completion::Shell::PowerShell,
+            program,
+            &mut text,
+        )
+        .unwrap();
+        Some(String::from_utf8(text).unwrap())
+    }
+
+    /// Bug this prevents: doctor warning about a PowerShell script that names a gea's path for
+    /// as long as `PATH` held another gea (a shim) or none, with a fix that wrote the same script
+    /// back, so the warning never cleared. A script naming a file that is there is fine,
+    /// whatever `PATH` holds.
+    #[test]
+    fn a_powershell_script_naming_a_gea_that_is_there_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("gea");
+        let shim = dir.path().join("shim-gea");
+        std::fs::write(&named, "").unwrap();
+        std::fs::write(&shim, "").unwrap();
+        let text = powershell_naming(&named.to_string_lossy());
+        let path = PathBuf::from("/c/gea.ps1");
+        for on_path in [Some(shim.as_path()), None] {
+            let files = [("powershell".to_owned(), path.clone(), text.clone())];
+            let c = completion_with(&files, "gea", Some(&named), on_path);
+            assert_eq!(c.status, super::super::check::Status::Ok, "{on_path:?}: {}", c.detail);
+        }
+    }
+
+    /// Bug this prevents: a PowerShell script naming a gea that has since gone (moved, or an old
+    /// version removed) going unremarked, though its TAB falls back to whatever `PATH` finds.
+    /// Doctor says so, and its fix writes a different script: `gea` when `PATH` has one, this
+    /// binary's path when it has none.
+    #[test]
+    fn a_powershell_script_naming_a_gea_that_is_gone_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("current-gea");
+        let on_path = dir.path().join("gea");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(&on_path, "").unwrap();
+        let text = powershell_naming("/old/1.0/gea");
+        let path = PathBuf::from("/c/gea.ps1");
+        let files = [("powershell".to_owned(), path, text)];
+        let c = completion_with(&files, "gea", Some(&exe), Some(&on_path));
+        assert_eq!(c.status, super::super::check::Status::Warning, "{}", c.detail);
+        assert!(c.detail.contains("/old/1.0/gea"), "{}", c.detail);
+        let fix = c.fix.expect("a fix").to_string();
+        assert!(fix.starts_with("gea completion powershell"), "{fix}");
+        let exe_s = exe.to_string_lossy().into_owned();
+        let c = completion_with(&files, &exe_s, Some(&exe), None);
+        let fix = c.fix.expect("a fix").to_string();
+        let words = [exe_s.as_str(), "completion", "powershell"];
+        assert!(fix.starts_with(&super::super::check::powershell_line(&words)), "{fix}");
+        assert!(fix.starts_with("& "), "{fix}");
+    }
+
+    /// Bug this prevents: a PowerShell script that names a gea that has gone, and that the user
+    /// has added lines to, offered a fix that wrote over it, losing those lines. Gone or not, an
+    /// edited script is never offered a command that writes over it.
+    #[test]
+    fn an_edited_script_naming_a_gea_that_is_gone_gets_no_overwrite() {
+        let text = powershell_naming("/old/1.0/gea").map(|t| format!("{t}my own line\n"));
+        let files = [("powershell".to_owned(), PathBuf::from("/c/gea.ps1"), text)];
+        let c = completion_with(&files, "gea", None, Some(Path::new("/usr/bin/gea")));
+        assert_eq!(c.status, super::super::check::Status::Warning, "{}", c.detail);
+        assert!(c.detail.contains("/old/1.0/gea"), "{}", c.detail);
+        assert!(c.fix.is_none(), "{:?}", c.fix);
+    }
+
+    /// Bug this prevents: a script this version wrote, with the user's own line added after it,
+    /// reported as needing attention though it is up to date.
+    #[test]
+    fn a_current_script_someone_added_to_is_current() {
+        let path = PathBuf::from("/c/gea.fish");
+        let marker = crate::cmd::completion::marker(crate::cmd::completion::Kind::Dynamic);
+        let edited = Some(format!("complete -c gea\n{marker}\ncomplete -c g -w gea\n"));
+        let c = completion(&[("fish".to_owned(), path, edited)], "gea");
+        assert_eq!(c.status, super::super::check::Status::Ok, "{}", c.detail);
+    }
+
     #[test]
     fn a_completion_file_from_an_older_version_warns_with_the_regenerate_command() {
         let path = PathBuf::from("/home/u/.local/share/bash-completion/completions/gea");
@@ -961,7 +1171,28 @@ mod tests {
         );
         assert_eq!(
             ps.fix.unwrap().to_string(),
-            "gea completion powershell | Set-Content -Encoding utf8 'C:/gea/gea.completion.ps1'"
+            "gea completion powershell | Set-Content -LiteralPath 'C:/gea/gea.completion.ps1' -Encoding utf8"
+        );
+        // Bug this prevents: a gea on a path with a space named in POSIX quoting, which
+        // PowerShell reads as a string, not a command to run: it is run with `&`, in
+        // PowerShell's own quoting, in the fix and in the advice for an edited script.
+        let exe = r"C:\Program Files\gea's\gea.exe";
+        let ps = completion(
+            &[("powershell".to_owned(), PathBuf::from("C:/gea/gea.completion.ps1"), old())],
+            exe,
+        );
+        assert_eq!(
+            ps.fix.unwrap().to_string(),
+            r"& 'C:\Program Files\gea''s\gea.exe' completion powershell | Set-Content -LiteralPath 'C:/gea/gea.completion.ps1' -Encoding utf8"
+        );
+        let edited = Some("x\n# gea 0.0.1 dynamic completion\nmine\n".to_owned());
+        let ps = completion(&[("powershell".to_owned(), PathBuf::from("C:/p.ps1"), edited)], exe);
+        assert!(
+            ps.detail.contains(
+                r"`& 'C:\Program Files\gea''s\gea.exe' completion powershell | Set-Content"
+            ),
+            "{}",
+            ps.detail
         );
         // No marker: written by a gea that wrote only static scripts, regenerated as one.
         let unmarked = completion(
