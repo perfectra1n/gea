@@ -531,9 +531,11 @@ async fn from_branch(
 }
 
 /// `known`, what [`pulls_from`] found a while ago, with the parents' open pull requests read
-/// again: where a pull request from the branch is likely to have been opened meanwhile. The
-/// siblings are taken as they were. When a parent, or `slug` itself, could not be read then,
-/// the walk is made again: what it would have found is not known.
+/// again (where a pull request from the branch is likely to have been opened meanwhile), and
+/// those of each other repository a pull request from it was found in (which may have been
+/// closed since). A sibling that cannot be read again keeps what was found there. When a
+/// parent, or `slug` itself, could not be read then, the walk is made again: what it would have
+/// found is not known.
 pub(super) async fn refresh_parents(
     api: &Api,
     slug: &RepoSlug,
@@ -544,21 +546,29 @@ pub(super) async fn refresh_parents(
         return pulls_from(api, slug, branch).await;
     }
     let parents = known.parents.clone();
-    known.from.retain(|found| parents.iter().all(|p| !p.same_repo(&found.repo)));
+    let was = std::mem::take(&mut known.from);
+    let mut places = parents.clone();
+    for found in &was {
+        if places.iter().all(|p| !p.same_repo(&found.repo)) {
+            places.push(found.repo.clone());
+        }
+    }
     use futures::StreamExt;
     let this = &known.this;
-    let read: Vec<(&RepoSlug, Result<_>)> = futures::stream::iter(&parents)
-        .map(|parent| async move { (parent, from_branch(api, this, branch, parent).await) })
+    let read: Vec<(&RepoSlug, Result<_>)> = futures::stream::iter(&places)
+        .map(|place| async move { (place, from_branch(api, this, branch, place).await) })
         .buffered(PARALLEL_READS)
         .collect()
         .await;
-    for (parent, found) in read {
+    for (place, found) in read {
         match found {
             Ok(found) => known.from.extend(found),
-            Err(e) => {
-                let what = format!("the open pull requests of {parent} could not be read");
+            Err(e) if parents.iter().any(|p| p.same_repo(place)) => {
+                let what = format!("the open pull requests of {place} could not be read");
                 known.unread_parent.get_or_insert((what, e));
             }
+            // A sibling unread: what was found there still keeps the branch.
+            Err(_) => known.from.extend(was.iter().filter(|f| f.repo.same_repo(place)).cloned()),
         }
     }
     known
@@ -1822,6 +1832,42 @@ mod tests {
         assert_eq!((why, elsewhere.note.clone()), (None, None));
         let debug = elsewhere.debug_note.expect("for --debug");
         assert!(debug.contains(&format!("the more than {NETWORK_REPOS} forks of o/r")), "{debug}");
+    }
+
+    /// Bug this prevents: a sibling's pull request from the branch, found by the first walk and
+    /// closed since, still keeping the branch for every later pull request from it in the run:
+    /// only the parents were read again. The sibling is read again too; one that cannot be
+    /// read again keeps what was found there.
+    #[test]
+    fn a_siblings_pull_request_closed_since_no_longer_keeps_the_branch() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let known = || Elsewhere {
+            from: vec![PullElsewhere {
+                repo: RepoSlug::new("o2", "r"),
+                number: gitea_core::types::ids::IssueIndex::new(5),
+                id: gitea_core::types::ids::PullRequestId::new(50),
+            }],
+            parents: vec![RepoSlug::new("up", "r")],
+            this: gitea_model::Repository { full_name: "o/r".into(), ..Default::default() },
+            ..Elsewhere::default()
+        };
+        let refreshed = |o2: Canned| {
+            let fake =
+                testing::on(testing::transport(), "GET", "/api/v1/repos/up/r/pulls", none_open());
+            let fake = testing::on(fake, "GET", "/api/v1/repos/o2/r/pulls", o2);
+            let api = testing::api(std::sync::Arc::new(fake));
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(refresh_parents(&api, &RepoSlug::new("o", "r"), "b9", known()))
+        };
+        let now = refreshed(none_open());
+        assert!(now.from.is_empty(), "{:?}", now.from);
+        assert!(now.unread_parent.is_none());
+        let unread = refreshed(Canned::json(500, r#"{"message":"x"}"#));
+        assert_eq!(unread.from, known().from, "kept as it was");
+        assert!(unread.unread_parent.is_none(), "a sibling is no parent");
     }
 
     /// Two pull requests from one branch, closed with `-d` in one run, walk its network once:
