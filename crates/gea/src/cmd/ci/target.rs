@@ -364,9 +364,8 @@ async fn resolve_branch(
     let branch = own.unwrap_or(branch);
     let fork = fork.filter(|_| own.is_none());
     let sha = match resolve::branch_tip(api, slug, branch).await {
-        // An answer that says there is no such branch: Gitea's is a 404 (`GetBranch` looks the
-        // name up and finds none); a 400 or 422, or a 500 saying the name is invalid, says as
-        // much. Any other failure (a 403, a 503, a 500 from a broken database) is itself.
+        // An answer that says there is no such branch ([`no_such_branch`]); any other failure (a
+        // 403, a 503, a 500 from a broken database) is itself.
         Err(e) if fork.is_some() && no_such_branch(&e) => {
             return Err(no_fork_pull_request(slug, branch, scan.capped, &ownerless.borrow()));
         }
@@ -385,18 +384,26 @@ async fn resolve_branch(
     Ok(Found { slug: slug.clone(), label, sha, selector, note })
 }
 
-/// Whether `e`, the branch lookup's failure, says only that there is no such branch.
+/// Whether `e`, the branch lookup's failure, says only that there is no such branch: a 404,
+/// which is Gitea's and Forgejo's answer (`GetBranch` looks the name up and finds none), or a
+/// 400, 422 or 500 whose message calls the branch invalid. Gitea's `GetBranch` answers none of
+/// those three for a name, so one that does not say so (a proxy's 400, a broken database's 500)
+/// is reported as itself.
 fn no_such_branch(e: &gitea_core::Error) -> bool {
+    use gitea_core::ErrorKind;
     let invalid = |m: &str| {
         let m = m.to_ascii_lowercase();
         m.contains("invalid") && m.contains("branch")
     };
     e.answered_not_found()
-        || matches!(e.ctx.status, Some(400 | 422))
-        || matches!(
-            e.kind(),
-            gitea_core::ErrorKind::ServerError { status: 500, server_message } if invalid(server_message)
-        )
+        || match e.kind() {
+            ErrorKind::ServerError { status: 500, server_message } => invalid(server_message),
+            ErrorKind::Validation { server_message, .. } => {
+                matches!(e.ctx.status, Some(400 | 422))
+                    && server_message.as_deref().is_some_and(invalid)
+            }
+            _ => false,
+        }
 }
 
 /// Whether `pr`'s head is what `OWNER:BRANCH` names, in either form a server may give it: a
@@ -1118,8 +1125,12 @@ mod tests {
                 r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
                 true,
             ),
-            ("b", 400, r#"{"message":"bad branch"}"#, true),
-            ("c", 422, r#"{"message":"bad branch"}"#, true),
+            ("b", 400, r#"{"message":"invalid branch name"}"#, true),
+            ("c", 422, r#"{"message":"Invalid branch"}"#, true),
+            // A 400 or 422 that says something else (a proxy's) is itself: Gitea's GetBranch
+            // answers neither, so only one naming the branch invalid says there is none.
+            ("h", 400, r#"{"message":"request header too large"}"#, false),
+            ("i", 422, r#"{"message":"unprocessable"}"#, false),
             ("d", 500, r#"{"message":"invalid branch name"}"#, true),
             ("e", 500, r#"{"message":"database is locked"}"#, false),
             (
