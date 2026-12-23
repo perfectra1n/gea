@@ -692,20 +692,16 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
     let (shown_from, shown_to) =
         (gitea_core::http::redact::url(from), gitea_core::http::redact::url(to));
     let helper = format!("credential.{from}.helper");
-    // Every gea helper for `from`, in every file git reads (includes too), with where it is.
-    let Ok(out) = git.try_run(&["config", "--show-scope", "--show-origin", "--get-all", &helper])
-    else {
+    let setup_git = format!("gea auth setup-git --host {key}");
+    // Every gea helper for `from`, in every file git reads (includes too), with where it is:
+    // its scope too where git can say (`--show-scope` is git 2.26's), its file in any case.
+    let Some(found) = helpers_with_origin(git, &helper) else {
+        support::warn(&format!(
+            "warning: git could not say where its credential helper for {shown_from} is set, so \
+             gea's was not moved to {shown_to}; run `{setup_git}`"
+        ));
         return;
     };
-    let found: Vec<(String, String)> = out
-        .stdout
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let (scope, origin, value) = (parts.next()?, parts.next()?, parts.next()?);
-            gea_helper_path(value.trim()).map(|_| (scope.to_owned(), origin.to_owned()))
-        })
-        .collect();
     let mut moved: Vec<(String, String)> = Vec::new();
     for (scope, flag) in [("global", "--global"), ("local", "--local")] {
         // The file `setup-git` writes for the scope: what `--global`/`--local` reads, no include.
@@ -715,7 +711,7 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
         let origins: Vec<&str> = own.stdout.lines().filter_map(|l| l.split('\t').next()).collect();
         let here: Vec<(String, String)> = found
             .iter()
-            .filter(|(s, o)| s == scope && origins.contains(&o.as_str()))
+            .filter(|(s, o)| (s == scope || s == "unknown") && origins.contains(&o.as_str()))
             .cloned()
             .collect();
         if here.is_empty() {
@@ -757,10 +753,48 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
     for (scope, origin) in found.iter().filter(|f| !moved.contains(f)) {
         support::warn(&format!(
             "warning: gea's credential helper for {shown_from} is set in {origin} (the {scope} \
-             git configuration), which gea does not change there; run `gea auth setup-git \
-             --host {key}` to set git up for {shown_to}"
+             git configuration), which gea does not change there; run `{setup_git}` to set git \
+             up for {shown_to}"
         ));
     }
+}
+
+/// Every gea helper `git` reads for `helper` (a `credential.<url>.helper` key), as its scope
+/// (`unknown` for a git older than 2.26, which has no `--show-scope`) and the file it is set in
+/// (`--show-origin`, git 2.8's). `None` when git can say neither; none set is an empty list.
+fn helpers_with_origin(git: &dyn GitCtx, helper: &str) -> Option<Vec<(String, String)>> {
+    let read = |args: &[&str]| -> Option<Vec<String>> {
+        let out = git.try_run(args).ok()?;
+        // `--get-all` exits 1, saying nothing, when the key is not set anywhere.
+        match (out.ok, out.code) {
+            (true, _) => Some(out.stdout.lines().map(str::to_owned).collect()),
+            (false, Some(1)) if out.stderr.trim().is_empty() => Some(Vec::new()),
+            _ => None,
+        }
+    };
+    let gea = |value: &str| gea_helper_path(value.trim()).is_some();
+    if let Some(lines) = read(&["config", "--show-scope", "--show-origin", "--get-all", helper]) {
+        return Some(
+            lines
+                .iter()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(3, '\t');
+                    let (scope, origin, value) = (parts.next()?, parts.next()?, parts.next()?);
+                    gea(value).then(|| (scope.to_owned(), origin.to_owned()))
+                })
+                .collect(),
+        );
+    }
+    let lines = read(&["config", "--show-origin", "--get-all", helper])?;
+    Some(
+        lines
+            .iter()
+            .filter_map(|line| {
+                let (origin, value) = line.split_once('\t')?;
+                gea(value).then(|| ("unknown".to_owned(), origin.to_owned()))
+            })
+            .collect(),
+    )
 }
 
 /// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings;
@@ -1412,5 +1446,41 @@ mod tests {
                 .starts_with("config --local --add credential.https://forge.test.helper !"),
             "{commands:?}"
         );
+    }
+
+    /// What `move_helpers` ran and said, for `git`.
+    fn moved_with(git: &gitea_core::context::git::FakeGit) -> (Vec<Vec<String>>, Vec<String>) {
+        let to = entry("https://git.example");
+        let said = crate::cmd::support::testing::warnings(|| {
+            move_helpers(git, &to, "http://git.example");
+        });
+        let ran = git.actions().into_iter().map(|a| a.argv).collect();
+        (ran, said)
+    }
+
+    const GEA_HELPER: &str = "!/usr/bin/gea auth git-credential";
+
+    /// Bug this prevents: a git older than 2.26, which refuses `--show-scope` (exit 129), taken
+    /// for one with no helper set, so a moved host's helper entries stayed behind unsaid.
+    #[test]
+    fn a_git_without_show_scope_still_has_the_helper_moved() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let global = "file:/home/u/.gitconfig";
+        let git = FakeGit::repo()
+            .with_response(GitOutput::failure(129, "error: unknown option `show-scope'"))
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            .with_response(GitOutput::success())
+            .with_response(GitOutput::failure(1, ""));
+        let (ran, said) = moved_with(&git);
+        let renamed = ran.iter().any(|a| a.iter().any(|w| w == "--rename-section"));
+        assert!(renamed, "{ran:?}\n{said:?}");
+        assert!(said.iter().any(|w| w.contains("moved")), "{said:?}");
+        // And a git that can say nothing of where its helpers are: the command is said.
+        let git = FakeGit::repo()
+            .with_response(GitOutput::failure(129, "error: unknown option `show-scope'"))
+            .with_response(GitOutput::failure(129, "error: unknown option `show-origin'"));
+        let (_, said) = moved_with(&git);
+        assert!(said.iter().any(|w| w.contains("gea auth setup-git --host")), "{said:?}");
     }
 }
