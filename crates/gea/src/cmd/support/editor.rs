@@ -209,10 +209,11 @@ pub struct BodySource<'a> {
 }
 
 impl BodySource<'_> {
-    /// Refuse both flags at once, as [`BodySource::read`] does, and a file that is plainly not
-    /// readable, without opening it: for a command that reads the text only once what it is for
-    /// is checked. Standard input (`-`), a FIFO (`-F <(…)`) and a character device are left for
-    /// the read, as opening one waits for a writer or takes what it gives.
+    /// Refuse both flags at once, as [`BodySource::read`] does, and a path that is not there or
+    /// is a directory, without opening it: for a command that reads the text only once what it
+    /// is for is checked. Anything else (standard input, a FIFO from `-F <(…)`, a socket, a
+    /// device, a file whatever its mode) is left for the read, as opening a FIFO waits for a
+    /// writer and takes what it gives.
     pub fn check(&self) -> Result<()> {
         let file = self.names.file;
         match (self.text, self.file) {
@@ -220,19 +221,10 @@ impl BodySource<'_> {
             (None, Some(path)) if path != "-" => {
                 let refused = |why: String| usage(format!("{file} {path}: {why}"));
                 let meta = std::fs::metadata(path).map_err(|e| refused(e.to_string()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-                    let kind = meta.file_type();
-                    if kind.is_fifo() || kind.is_char_device() {
-                        return Ok(());
-                    }
-                    if meta.is_file() && meta.permissions().mode() & 0o444 == 0 {
-                        return Err(refused("it is readable by no one".to_owned()));
-                    }
-                }
-                if !meta.is_file() {
-                    return Err(refused("not a file".to_owned()));
+                // Whether it reads is the read's to say: a FIFO, a socket or a device is left
+                // to it, and so is a file only the mode bits seem to refuse.
+                if meta.is_dir() {
+                    return Err(refused("a directory, not a file".to_owned()));
                 }
                 Ok(())
             }
@@ -280,6 +272,22 @@ mod tests {
         });
         let checked = rx.recv_timeout(std::time::Duration::from_secs(3));
         assert_eq!(checked, Ok(true), "the check opened the FIFO");
+        // Bug this prevents: a file the check took for unreadable by its mode bits (which say
+        // nothing of root, or of an ACL) refused, and a socket refused as not a file. Whether
+        // it reads is the read's to say.
+        let names = BodyNames { text: "-n/--notes", file: "-F/--notes-file", what: "notes" };
+        let locked = dir.path().join("locked.md");
+        std::fs::write(&locked, "notes").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let sock = dir.path().join("notes.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        for ok in [&locked, &sock] {
+            let path = ok.to_str().unwrap();
+            BodySource { text: None, file: Some(path), names }.check().expect(path);
+        }
         // What cannot be read is still refused, without opening it.
         let names = BodyNames { text: "-n/--notes", file: "-F/--notes-file", what: "notes" };
         let dir_path = dir.path().to_str().unwrap();
