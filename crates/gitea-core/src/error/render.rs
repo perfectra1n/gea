@@ -2622,7 +2622,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
         // Found by gea itself, with no request behind it (an autostash's conflicts, a branch
-        // that moved): its own words, which say what to do; no server read, no scope note.
+        // that moved): its own words, which say what to do, and the work tree to look at. No
+        // server read, no scope note, and no "run it again" for a command that may be done.
         StateConflict { resource, state, server_message }
             if ctx.method.is_none() && ctx.status.is_none() && !server_message.is_empty() =>
         {
@@ -2630,8 +2631,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .fact("state", state.as_deref().unwrap_or_default())
                 .fact("found", quoted(server_message))
                 .todo(Line::text("what it found is said above, with what to do about it."))
-                .todo(Line::step(1, api_command(ctx)).and_text("  (what the command acted on)"))
-                .todo(Line::text("2. do as said above, then run the command again").hang(3))
+                .todo(Line::step(1, "git status").and_text("  (in the work tree: what is there now)"))
         }
         StateConflict { resource, state, server_message } => a
             .fact("resource", resource.as_deref().unwrap_or_default())
@@ -5263,6 +5263,10 @@ mod tests {
             local.contains("main was moved, but the changes are now conflicts in f"),
             "{local}"
         );
+        // Bug this prevents: a state found in the work tree answered with `gea repo view` and
+        // "run the command again", for a command that is done. The work tree is where to look.
+        assert!(local.contains("git status"), "{local}");
+        assert!(!local.contains("repo view") && !local.contains("command again"), "{local}");
         let mut c = ctx();
         c.status = Some(405);
         let remote = render(&Error::new(kind()).with_ctx(c), Color::Never);
