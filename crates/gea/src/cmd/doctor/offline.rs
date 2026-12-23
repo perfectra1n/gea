@@ -179,7 +179,12 @@ pub fn config(local: &Local<'_>) -> Check {
     };
     let broken = |e: &Error| {
         let mut c = Check::from_error(CheckName::Config, None, e);
-        c.fix = c.fix.or_else(|| Some(Fix::gea(Command::new("config path"))));
+        // A command to run: the remedy's, or, when it has only advice, where the files are,
+        // beside that advice.
+        if c.fix.as_ref().and_then(Fix::command_text).is_none() {
+            let path = Fix::gea(Command::new("config path"));
+            c.fix = Fix::all(c.fix.take().into_iter().chain([path]));
+        }
         c
     };
     if let Err(e) = &local.config {
@@ -754,6 +759,28 @@ mod tests {
         assert!(c.fix.is_some(), "{c:?}");
         // The checks after it still run: the host one says why it has nothing to say.
         assert_eq!(host(&l).status, super::super::check::Status::Skipped);
+    }
+
+    /// Bug this prevents: a configuration that will not load, whose remedy is advice to fill in,
+    /// left with no command at all: `gea config path` is offered beside the advice.
+    #[test]
+    fn a_broken_config_with_only_advice_still_offers_config_path() {
+        let env = MapEnv::new();
+        let l = Local {
+            env: &env,
+            dir: Ok((PathBuf::from("/c"), ConfigDirSource::GeaConfigDir)),
+            // An error whose remedy is only a template, as some configuration errors' are.
+            config: Err(Error::new(gitea_core::error::ErrorKind::NotAGitRepo)),
+            hosts: None,
+            hosts_warnings: Vec::new(),
+            selection: None,
+            git: Box::new(FakeGit::repo()),
+            unresolved_remote: None,
+        };
+        let c = config(&l);
+        let fix = c.fix.expect("a fix");
+        assert_eq!(fix.command_text(), Some("gea config path"));
+        assert!(fix.advice_text().is_some(), "{fix:?}");
     }
 
     #[cfg(unix)]
