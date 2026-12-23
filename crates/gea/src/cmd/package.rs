@@ -720,8 +720,8 @@ fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
     let name = match given.split_once('/') {
         Some((repo_owner, name)) if repo_owner.is_empty() || name.is_empty() => {
             return Err(usage(format!(
-                "{:?} is not a repository; pass NAME or OWNER/NAME",
-                gitea_core::types::shown(given, gitea_core::types::masked)
+                "{} is not a repository; pass NAME or OWNER/NAME",
+                gitea_core::types::shown_quoted(given, gitea_core::types::masked)
             )));
         }
         None => given,
@@ -729,15 +729,15 @@ fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
         Some(_) => {
             return Err(usage(format!(
                 "a package can only be linked to a repository of its own owner ({owner}), and \
-                 {:?} is not one of its; pass the repository as NAME or {owner}/NAME",
-                gitea_core::types::shown(given, gitea_core::types::masked)
+                 {} is not one of its; pass the repository as NAME or {owner}/NAME",
+                gitea_core::types::shown_quoted(given, gitea_core::types::masked)
             )));
         }
     };
     if name.is_empty() || name.contains('/') {
         return Err(usage(format!(
-            "{:?} is not a repository; pass NAME or OWNER/NAME",
-            gitea_core::types::shown(given, gitea_core::types::masked)
+            "{} is not a repository; pass NAME or OWNER/NAME",
+            gitea_core::types::shown_quoted(given, gitea_core::types::masked)
         )));
     }
     Ok(name)
@@ -1836,6 +1836,11 @@ mod tests {
         for given in ["x=//ada:my p/ss@h/o", "//ada:my p/ss@h/o/r/x"] {
             let said = link_target("acme", given).unwrap_err().to_string();
             assert!(!said.contains("my p") && !said.contains("ss@"), "{given}: {said}");
+            // The placeholder is no value, and is not quoted as one.
+            assert!(
+                said.contains(gitea_core::types::WITHHELD_VALUE) && !said.contains('"'),
+                "{given}: {said}"
+            );
         }
     }
 

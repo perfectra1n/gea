@@ -607,10 +607,13 @@ fn repo_name_arg(typed: &str) -> std::result::Result<RepoArg, crate::args::Refus
     };
     // A clone URL's `.git` is dropped from a name, as the repository argument drops it.
     if name.is_some_and(|n| !crate::args::url::gitea_repo_name(n.trim_end_matches(".git"))) {
-        return Err(crate::args::Refusal::new(format!(
-            "{typed:?} is not a name Gitea takes for a repository: ASCII letters, digits, `-`, \
-             `_` and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom"
-        )));
+        return Err(crate::args::Refusal::quoting(typed, |shown| {
+            format!(
+                "{} is not a name Gitea takes for a repository: ASCII letters, digits, `-`, `_` \
+                 and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom",
+                shown.quoted(str::to_owned)
+            )
+        }));
     }
     typed.parse::<RepoArg>()
 }

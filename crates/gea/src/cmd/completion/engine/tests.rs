@@ -961,16 +961,16 @@ fn after_a_double_dash_a_dashed_word_is_a_value() {
     assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
 }
 
-/// Bug this prevents: a `--` that is a flag's value (`--jq --`) taken for the end of the flags,
-/// so a later `-w` was completed as a value (`-wip`) though the command reads it as a flag.
+/// Bug this prevents: a `--` right after a flag that takes a value (`--jq --`) taken for that
+/// flag's value, so a later `-w` was offered flags, though clap ends the flags there (`--jq`
+/// does not allow hyphen values) and reads `-w` as the label.
 #[test]
-fn a_double_dash_given_as_a_flags_value_does_not_end_the_flags() {
+fn a_double_dash_after_a_flag_that_takes_a_value_still_ends_the_flags() {
     let body = r#"[{"name":"-wip","description":"x"},{"name":"bug","description":"y"}]"#;
     let fake =
         Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
     let found = tab(&["gea", "label", "delete", "--jq", "--", "-w"], &fake);
-    assert!(!found.iter().any(|f| f == "-wip"), "{found:?}");
-    // A real `--` still does.
+    assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
     let found = tab(&["gea", "label", "delete", "--jq", ".", "--", "-w"], &fake);
     assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
 }

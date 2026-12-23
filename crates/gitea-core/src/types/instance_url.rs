@@ -147,6 +147,12 @@ pub fn shown(raw: &str, show: impl FnOnce(&str) -> String) -> String {
     if holds_unreadable_url(raw) { WITHHELD_VALUE.to_owned() } else { show(raw) }
 }
 
+/// [`shown`] in quotes: `show(raw)` quoted as `{:?}` quotes it, or [`WITHHELD_VALUE`] bare,
+/// which is no value to quote.
+pub fn shown_quoted(raw: &str, show: impl FnOnce(&str) -> String) -> String {
+    shown(raw, |raw| format!("{:?}", show(raw)))
+}
+
 /// Whether `raw` holds a `//` and, anywhere after the first, an `@`: an address that may hide a
 /// password, which every argument parser refuses and no refusal quotes. Blunt on purpose, and
 /// read off the whole value, with no scheme, start or query in it: such an address may hide a
@@ -310,15 +316,25 @@ fn spanning_userinfo_masked(text: &str) -> String {
         // `@` of the prose around (`a literal @ in a path`, `… is down; ping @alice`).
         let host_follows =
             |at: usize| span[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
-        // Not a port's `:` (digits, then whitespace, a `/` or the end): `host:3000 is down`.
+        // Not a port's `:`: digits, then a `/`, the end, or whitespace and prose
+        // (`gitea:3000 is down`). Digits then whitespace begin a password instead when the next
+        // word runs to this `@`, completing a userinfo (`ada:12 34@host`), after a name that may
+        // be a user's: one that is surely a host (dotted, an address, `localhost`) has a port.
         let user_colon = |at: usize| {
             span[..at].find(':').is_some_and(|colon| {
-                let after = &span[colon + 1..];
+                let before = &span[..colon];
+                let after = &span[colon + 1..at];
                 let digits =
                     after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let rest = &after[digits..];
+                let user = !before.contains('.') && !before.eq_ignore_ascii_case("localhost");
+                let userinfo = user
+                    && rest.starts_with(char::is_whitespace)
+                    && !rest.trim_start().contains(char::is_whitespace);
                 let port = digits > 0
-                    && after[digits..].chars().next().is_none_or(|c| c.is_whitespace() || c == '/');
-                !span[..colon].contains(char::is_whitespace) && !port
+                    && !userinfo
+                    && rest.chars().next().is_none_or(|c| c.is_whitespace() || c == '/');
+                !before.contains(char::is_whitespace) && !port
             })
         };
         let end = span.rmatch_indices('@').map(|(at, _)| at).find(|&at| {
@@ -897,6 +913,48 @@ mod tests {
             masked_text("see https://forge.test/o/r/@x and a@b"),
             "see https://<redacted>@x and a@b"
         );
+    }
+
+    /// Bug this prevents: a password starting with digits then a space (`ada:12 34@host`) read
+    /// as a port, so it was shown. Digits then a space are a port unless the next word ends in
+    /// the `@` before a host, completing a userinfo, and what comes before the `:` may be a
+    /// user's name; a name that is surely a host (dotted, an address, `localhost`) has a port
+    /// there, so `proxy https://forge.test:3000 admin@corp.org` is prose. A one-word host
+    /// cannot be told from a user's name, so `http://gitea:3000 admin@corp.org` is masked:
+    /// over-masking, the safe direction. Best-effort beyond that, as every masking is: a dotted
+    /// user name (`ada.lovelace:12 34@host`) or a second word of digits (`ada:12 34 56@host`)
+    /// still reads as a port, which is why no refusal relies on masking
+    /// ([`holds_unreadable_url`]).
+    #[test]
+    fn a_password_starting_with_digits_then_a_space_is_no_port() {
+        for typed in [
+            "see https://ada:12 34@forge.test/o/r please",
+            "see https://ada:1 s3cret@forge.test/o/r please",
+        ] {
+            assert_eq!(masked_text(typed), "see https://<redacted>@forge.test/o/r please");
+        }
+        for port in [
+            "https://forge.test:3000 is down; ping ops@corp.org",
+            "http://gitea:3000 is down; ping ops@corp.org",
+            "https://localhost:3000 is down; ping ops@corp.org",
+            "https://10.0.0.1:3000 is down; ping ops@corp.org",
+            "proxy https://forge.test:3000 admin@corp.org",
+            "proxy http://localhost:3000 admin@corp.org",
+            "proxy http://10.0.0.1:3000 admin@corp.org",
+        ] {
+            assert_eq!(masked_text(port), port);
+        }
+        assert_eq!(
+            masked_text("proxy http://gitea:3000 admin@corp.org"),
+            "proxy http://<redacted>@corp.org"
+        );
+        for best_effort in [
+            "see https://ada.lovelace:12 34@forge.test/o/r",
+            "see https://ada:12 34 56@forge.test/o/r",
+        ] {
+            assert!(masked_text(best_effort).contains("12"), "{best_effort}: read as a port");
+            assert!(holds_unreadable_url(best_effort));
+        }
     }
 
     /// What a message shows of a typed value: the value as `show` makes it, or nothing of one

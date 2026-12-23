@@ -184,17 +184,15 @@ impl Fix {
         (!self.text.is_empty()).then_some(self.text.as_str())
     }
 
-    /// Each command step changed by `f`; advice is left as it is.
-    fn map_commands(self, f: impl Fn(&str) -> String) -> Self {
-        let steps = self
-            .steps
-            .into_iter()
-            .map(|s| match s {
-                Step::Command(c) => Step::Command(f(&c)),
-                advice @ Step::Advice(_) => advice,
-            })
-            .collect();
-        Self::of(steps)
+    /// The last command step changed by `f`; the commands before it and advice are left as they
+    /// are, so a redirection gets the output of the command that writes it alone.
+    fn map_last_command(mut self, f: impl FnOnce(&str) -> String) -> Self {
+        if let Some(Step::Command(c)) =
+            self.steps.iter_mut().rev().find(|s| matches!(s, Step::Command(_)))
+        {
+            *c = f(c);
+        }
+        Self::of(self.steps)
     }
 
     /// A `gea` command, as every hint gea prints builds one.
@@ -229,11 +227,12 @@ impl Fix {
         }
     }
 
-    /// This command with its output written to `path`: `gea completion bash > path`.
+    /// This command with its output written to `path`: `gea completion bash > path`. Of a fix
+    /// of several, the last command's output.
     #[must_use]
     pub fn to_file(self, path: &std::path::Path) -> Self {
         let path = gitea_core::dry_run::shell_word(&path.to_string_lossy());
-        self.map_commands(|c| format!("{c} > {path}"))
+        self.map_last_command(|c| format!("{c} > {path}"))
     }
 
     /// Several fixes as one: their commands run in turn, and their advice after all of them.
@@ -244,13 +243,14 @@ impl Fix {
     }
 
     /// This PowerShell pipeline's output saved to `path` as UTF-8, which is what the script must
-    /// be: `… | Set-Content -LiteralPath 'path' -Encoding utf8`. PowerShell 5.1's `>` writes UTF-16,
-    /// and `-LiteralPath` takes a path with `[` or `*` in it as that file, not a pattern.
+    /// be: `… | Set-Content -LiteralPath 'path' -Encoding utf8`. Of a fix of several, the last
+    /// command's output. PowerShell 5.1's `>` writes UTF-16, and `-LiteralPath` takes a path with
+    /// `[` or `*` in it as that file, not a pattern.
     #[must_use]
     pub fn to_file_powershell(self, path: &std::path::Path) -> Self {
         let path =
             crate::cmd::completion::engine::powershell_single_quoted(&path.to_string_lossy());
-        self.map_commands(|c| format!("{c} | Set-Content -LiteralPath {path} -Encoding utf8"))
+        self.map_last_command(|c| format!("{c} | Set-Content -LiteralPath {path} -Encoding utf8"))
     }
 
     /// The first command of a remedy gea's error renderer wrote ([`render::first_remedy`]): a
@@ -461,6 +461,20 @@ mod tests {
             ),
             Check::skipped(CheckName::Repository, "the account check failed"),
         ]
+    }
+
+    /// Bug this prevents: every command of a fix of several redirected into the file, so the
+    /// first truncated it and the last overwrote what it wrote. Only the last one's output is
+    /// the file's.
+    #[test]
+    fn only_the_last_command_of_a_fix_is_written_to_the_file() {
+        let two = || Fix::all([Fix::shell(&["mkdir", "-p", "d"]), Fix::shell(&["gea", "x"])]);
+        let path = std::path::Path::new("d/out");
+        assert_eq!(two().unwrap().to_file(path).command_text(), Some("mkdir -p d; gea x > d/out"));
+        assert_eq!(
+            two().unwrap().to_file_powershell(path).command_text(),
+            Some("mkdir -p d; gea x | Set-Content -LiteralPath 'd/out' -Encoding utf8")
+        );
     }
 
     #[test]

@@ -1451,12 +1451,14 @@ pub async fn scan_for_branch_where(
     Ok(BranchScan { pr: newest_open_first(candidates), capped })
 }
 
-/// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
+/// Whether a pull request's head is `branch`, by its `ref` or its `label`. Gitea and Forgejo
+/// label a head, a fork's too, with the branch alone (`services/convert/pull.go` sets it to
+/// `pr.HeadBranch`); a label of the GitHub-style `owner:branch` form is read too.
 pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
     let Some(head) = &pr.head else { return false };
     head.r#ref == branch
         || head.label == branch
-        // `owner:branch`, which is how a fork's head is labelled.
+        // `owner:branch`, the GitHub-style label of a fork's head.
         || head.label.rsplit_once(':').is_some_and(|(_, b)| b == branch)
 }
 
@@ -1538,7 +1540,7 @@ pub fn head_from(pr: &PullRequest, repo: &gitea_model::Repository) -> Option<boo
 /// proxy that sends `repo_id` alone. [`head_is_base`] takes a head without a repository for a
 /// deleted fork's, which is right for what it guards (a push, a delete) but would hide such a
 /// pull request from the branch scan.
-fn head_id_is_base(pr: &PullRequest) -> bool {
+pub fn head_id_is_base(pr: &PullRequest) -> bool {
     let (Some(head), Some(base)) = (pr.head.as_ref(), pr.base.as_ref()) else { return false };
     !is_agit(pr) && head.repo.is_none() && head.repo_id > 0 && same_repo(head, base) == Some(true)
 }

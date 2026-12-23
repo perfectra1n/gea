@@ -258,7 +258,9 @@ $server = Start-ThreadJob -ScriptBlock {
             '*/labels' {
                 '[{"id":1,"name":"a go","description":""},{"id":2,"name":"bug","description":""},' +
                 '{"id":3,"name":"x\u2019;Remove-Item -r ~;\u2019","description":""},' +
-                '{"id":4,"name":"gr\u00f6\u00dfe","description":""}]'
+                '{"id":4,"name":"gr\u00f6\u00dfe","description":""},' +
+                '{"id":5,"name":"x=y","description":""},{"id":6,"name":"''tick","description":""},' +
+                '{"id":7,"name":"x=''y","description":""}]'
             }
             default { '[]' }
         }
@@ -270,6 +272,13 @@ $server = Start-ThreadJob -ScriptBlock {
     }
 }
 Start-Sleep -Milliseconds 500
+# A check that throws must not leave the listener waiting in GetContext, which keeps pwsh from
+# exiting: the run would hang, not fail. A last request ends it, and the run fails.
+trap {
+    Write-Output "FAILED  the checks stopped on an error: $_"
+    try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:18080/stop' -TimeoutSec 5 } catch { }
+    exit 1
+}
 $on = '--host 127.0.0.1:18080'
 $repoCases = @(
     @("gea issue list $on --repo='o/", 'o/r'),
@@ -298,6 +307,44 @@ foreach ($line in $labelCases) {
     $got = Complete $line
     $hit = @($got | Where-Object { $_ -match 'a go' }).Count -gt 0
     Check "a label with a space completes: $line" $hit "$got"
+}
+# The quote opened after the first `=` is the one left out, though the value has a `=` of its own.
+# With the cursor inside the word, which is cut at the cursor rather than read as a value.
+$line = "gea issue edit 1 $on -R o/r --add-label='x=y' --web"
+$got = Complete $line ("gea issue edit 1 $on -R o/r --add-label='x=".Length)
+Check 'a quote opened after the first = is not part of the value' (@($got | Where-Object { $_ -match 'x=y' }).Count -gt 0) "$got"
+# Only the quote that opens the word is left out: in `'''t` the doubled quote after it is one
+# quote of the value, which starts with it.
+$line = "gea issue edit 1 $on -R o/r --add-label '''tick' --web"
+$got = Complete $line ("gea issue edit 1 $on -R o/r --add-label '''t".Length)
+Check 'a quote doubled after the opening quote is part of the value' (@($got | Where-Object { $_ -match 'tick' }).Count -gt 0) "$got"
+# A word that opened with a quote is a value, not a flag: a quote after its `=` is the value's.
+$line = "gea issue edit 1 $on -R o/r --add-label ""x='y"" --web"
+$got = Complete $line ("gea issue edit 1 $on -R o/r --add-label ""x='".Length)
+$hit = @($got | Where-Object { $_.Replace("''", "'") -match "x='y" }).Count -gt 0
+$miss = @($got | Where-Object { $_ -match '^[''"]?x=y[''"]?$' }).Count -eq 0
+Check 'a quote after = in a quoted value is part of it' ($hit -and $miss) "$got"
+# The quote a flag's value opens follows the first `=` a quote follows, not only the first `=`:
+# `--add-label=x='y` is the value `x=y`, as PowerShell reads it.
+$at = "gea issue edit 1 $on -R o/r --add-label=x='y"
+$got = Complete "$at' --web" $at.Length
+$vals = @($got | ForEach-Object { $_.Replace("''", "'").Trim("'", '"') })
+Check 'a quote after a later = in a flag is not part of the value' (($vals -contains '--add-label=x=y') -and -not ($vals -match "x='y")) "$got"
+# A double quote opened after the flag's `=` keeps a single quote inside it.
+$at = "gea issue edit 1 $on -R o/r --add-label=""x='"
+$got = Complete ($at + 'y" --web') $at.Length
+$vals = @($got | ForEach-Object { $_.Replace("''", "'").Trim("'", '"') })
+Check 'a quote inside a value opened after = is part of it' (($vals -match "x='y").Count -gt 0 -and -not ($vals -contains '--add-label=x=y')) "$got"
+# Not only in a flag: in any word that did not open with a quote, the quote after the first `=` a
+# quote follows opens the rest, so `x='y` is the value `x=y` wherever it stands.
+foreach ($case in @(
+    @("gea label delete $on -R o/r x='y", 'x=y'),
+    @("gea issue edit 1 $on -R o/r --add-label x='y", 'x=y')
+)) {
+    $at, $want = $case
+    $got = Complete ($at + "' --web") $at.Length
+    $vals = @($got | ForEach-Object { $_.Replace("''", "'").Trim("'", '"') })
+    Check "a quote after = in a bare word opens its value: $at" (($vals -contains $want) -and -not ($vals -match "x='y")) "$got"
 }
 # A label with curly quotes in it is inserted as one literal word: PowerShell would end a
 # single-quoted string at either, and run what follows.

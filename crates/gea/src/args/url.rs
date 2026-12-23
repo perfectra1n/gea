@@ -166,16 +166,24 @@ impl CloneUrl {
         // A scheme is named back only when it is one (RFC 3986): the text before a `://` that
         // comes later (`user:TOKEN@host/…?next=https://…`) is the address's own, unmasked.
         let scheme = s.split_once("://").map(|(scheme, _)| scheme);
+        // Refused knowing the value, so the advice stands at the clap boundary however it reads,
+        // the value left out when it may hide a password.
         let Some(scheme) = scheme.filter(|scheme| redact::is_scheme(scheme)) else {
-            return Err(Refusal::new(format!(
-                "{shown} is not an address Gitea can clone; write it as \
-                 https://host/owner/name.git ({SERVER_PATHS})"
-            )));
+            return Err(Refusal::quoting(s, |shown| {
+                format!(
+                    "{} is not an address Gitea can clone; write it as \
+                     https://host/owner/name.git ({SERVER_PATHS})",
+                    shown.text(|raw| redact::url(raw).into_owned())
+                )
+            }));
         };
         if !CLONE_SCHEMES.iter().any(|known| scheme.eq_ignore_ascii_case(known)) {
-            return Err(Refusal::new(format!(
-                "Gitea clones from http, https or git addresses, not {scheme}:// ({SERVER_PATHS})"
-            )));
+            return Err(Refusal::quoting(s, |_| {
+                format!(
+                    "Gitea clones from http, https or git addresses, not {scheme}:// \
+                     ({SERVER_PATHS})"
+                )
+            }));
         }
         if s.contains('@') {
             // Where the standard reads a userinfo, the flag's own way of giving credentials is
@@ -251,6 +259,18 @@ impl fmt::Display for CloneUrl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: an address with no scheme, or another scheme, that may hide a
+    /// password refused with the generic "does not take that value" at the clap boundary, so
+    /// the way to write the address was lost. The advice stands, the value left out.
+    #[test]
+    fn a_refusal_of_an_address_that_may_hide_a_password_keeps_its_advice() {
+        let parse = |s: &str| s.parse::<CloneUrl>();
+        let said = crate::args::refusal::said_at_clap(parse, "//u:s3cret@h/o/r");
+        assert!(said.contains("https://host/owner/name.git") && !said.contains("s3cret"), "{said}");
+        let said = crate::args::refusal::said_at_clap(parse, "ssh://u:s3cret@h/o/r");
+        assert!(said.contains("not ssh://") && !said.contains("s3cret"), "{said}");
+    }
 
     /// Bug this prevents: a password typed into the address being accepted, then stored by
     /// Gitea beside the repository it cloned.
