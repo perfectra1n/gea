@@ -2081,3 +2081,34 @@ fn a_host_moved_to_https_by_name_takes_its_git_entries_along() {
         assert!(moved.contains("auth git-credential"), "{how}: {moved}\n{stderr}");
     }
 }
+
+/// Bug this prevents: an `HTTP://` address (the scheme in capitals) not asked whether the
+/// instance moved to https, so the token crossed plain http.
+#[test]
+fn a_login_at_an_http_address_in_capitals_sends_no_token_over_http() {
+    let (addr, rx) = moved_to_https();
+    let dir = tmp();
+    // As typed, and as hosts.toml may save it, written by hand.
+    let _ = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("HTTP://{addr}"), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    write_hosts_toml(
+        dir.path(),
+        &format!(
+            "[[hosts]]\nname = \"{addr}\"\nurl = \"HTTP://{addr}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"old\"\n"
+        ),
+    );
+    let _ = cmd(dir.path())
+        .args(["auth", "login", "--host", &addr.to_string(), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    let heads: Vec<String> = rx.try_iter().collect();
+    assert!(!heads.is_empty(), "the instance was never asked");
+    for head in &heads {
+        assert!(!head.contains("sekrit-token"), "the token crossed plain http:\n{head}");
+    }
+}

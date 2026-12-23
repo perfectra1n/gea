@@ -213,9 +213,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // A saved host's address before it moved to https, for git's helper entries: named so
     // here, or found moved below.
     let mut moved_from: Option<String> = named_at
-        .filter(|was| was.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")))
+        .filter(|was| is_http(was))
         .filter(|_| url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")));
-    if url.starts_with("http://") {
+    if is_http(&url) {
         let moved = crate::runtime::block_on_value(gitea_core::http::https_address(
             &url,
             &crate::runtime::user_agent(),
@@ -478,6 +478,12 @@ struct Verified<'a> {
 struct Minted<'a> {
     name: &'a TokenName,
     signed_in_as: &'a str,
+}
+
+/// Whether `url` is an `http://` address, the scheme in any case (`HTTP://`, as hosts.toml may
+/// save it by hand).
+fn is_http(url: &str) -> bool {
+    url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
 }
 
 /// Move the login's host `key` to `https`, the address its http one moves to, and say which
