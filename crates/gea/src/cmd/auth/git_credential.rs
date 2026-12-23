@@ -630,8 +630,9 @@ fn named_user(
     });
     // git sends `username` alike whether the remote's URL named it (`bob@host`), which binds, or
     // `credential.username` in its configuration did, which may be meant for another site. One
-    // that is no login here and equals git's own `credential.username` for this address, and
-    // that no remote's URL here names, is the configuration's: passed over, and said. Any other
+    // that is no login here and equals git's own unscoped `credential.username`, and that
+    // neither a `credential.<url>.username` for this address nor a remote's URL here names, is
+    // the configuration's default: passed over, and said. Any other
     // name no login has gets nothing, said.
     let saved_here = |n: &str| {
         setup
@@ -644,6 +645,7 @@ fn named_user(
             let shown = crate::output::table::defang_line(&n);
             let address = format!("{}://{host}/{path}", request.get("protocol").unwrap_or("https"));
             if configured_username(&address).is_some_and(|c| c.eq_ignore_ascii_case(&n))
+                && !scoped_here(&address, &n)
                 && !a_remote_names(key, &n)
             {
                 say(
@@ -687,6 +689,33 @@ fn a_remote_names(key: &gitea_core::config::HostKey, user: &str) -> bool {
         matches!(url.scheme(), "http" | "https")
             && url.username().eq_ignore_ascii_case(user)
             && key.same_host(&authority, gitea_core::config::HostPart::Authority)
+    })
+}
+
+/// Whether a `credential.<url>.username` of `user` is set for a URL that matches `address`, as
+/// git matches it: a name configured for this very instance binds as one in the remote's URL
+/// does. Only the unscoped `credential.username`, a default for every site, is passed over.
+fn scoped_here(address: &str, user: &str) -> bool {
+    let git = crate::runtime::work_dir_git();
+    let Ok(set) = git.config_get_regexp(r"^credential\..+\.username$") else { return false };
+    set.iter().filter(|(_, v)| v.trim().eq_ignore_ascii_case(user)).any(|(key, _)| {
+        let Some(pattern) =
+            key.strip_prefix("credential.").and_then(|k| k.strip_suffix(".username"))
+        else {
+            return false;
+        };
+        // Asked of git itself, with this one pattern under a key nothing else sets, so the
+        // match is git's own.
+        let probe = format!("credential.{pattern}.gea-scope-probe=1");
+        git.try_run(&[
+            "-c",
+            &probe,
+            "config",
+            "--get-urlmatch",
+            "credential.gea-scope-probe",
+            address,
+        ])
+        .is_ok_and(|out| out.ok && out.stdout.trim() == "1")
     })
 }
 

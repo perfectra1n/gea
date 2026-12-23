@@ -1913,6 +1913,26 @@ fn a_configured_credential_username_is_no_binding_name() {
     let (said, why) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(said, "", "{why}");
     assert!(why.contains("jdoe"), "{why}");
+    // Bug this prevents: a `credential.<url>.username` scoped to this very instance passed over
+    // as a default would be, answering as the host's login. Set for this address, it binds;
+    // set for another site, it is no more than the default.
+    let set = |key: &str| {
+        let ok = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(dir.path().join("gitconfig"))
+            .args([key, "jdoe"])
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok);
+    };
+    set("credential.https://other.example.username");
+    let (said, why) = get("username=jdoe\n");
+    assert!(said.contains("password=me-token\n"), "{said}{why}");
+    set("credential.http://127.0.0.1:9.username");
+    let (said, why) = get("username=jdoe\n");
+    assert_eq!(said, "", "{why}");
+    assert!(why.contains("jdoe"), "{why}");
 }
 
 /// Bug this prevents: `GEA_USER`, set in a shell for one instance, failing every command on
