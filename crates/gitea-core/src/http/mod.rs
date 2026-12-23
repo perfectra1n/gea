@@ -1328,9 +1328,9 @@ impl Client {
 
     /// What the `Date` in `headers` says of an answer of `status` with `bytes`, not a success, a
     /// `5xx` or a `429`, to `req` signed at `created`: read only in Gitea's own answer, a `401`,
-    /// an error in its JSON, or a `403` with a `message` alone, which its API's sign-in and
-    /// account checks answer without the `url` of its docs (`verifyAuthWithOptionsAPI`,
-    /// routers/api/v1/api.go). `None` when it says nothing against it.
+    /// an error in its JSON, or the `403` of one of its API's sign-in and account checks, which
+    /// carries no `url` of its docs ([`is_giteas_sign_in_check`]). `None` when it says nothing
+    /// against it.
     async fn clock_refusal(
         &self,
         req: &Request,
@@ -1339,11 +1339,7 @@ impl Client {
         bytes: &[u8],
         created: jiff::Timestamp,
     ) -> Option<Error> {
-        let sign_in_check = status == 403
-            && matches!(
-                serde_json::from_slice::<serde_json::Value>(bytes.trim_ascii()),
-                Ok(serde_json::Value::Object(map)) if map.len() == 1 && map.contains_key("message")
-            );
+        let sign_in_check = status == 403 && is_giteas_sign_in_check(bytes);
         if status != 401 && !sign_in_check && !crate::error::classify::is_giteas_own_error(bytes) {
             return None;
         }
@@ -2538,6 +2534,32 @@ async fn moved(client: reqwest::ClientBuilder, base: &url::Url) -> Option<String
     Some(https.as_str().trim_end_matches('/').to_owned())
 }
 
+/// Whether `body` is the `403` of one of Gitea's API sign-in and account checks, which answer
+/// with a `message` alone, no `url` of its docs, so only their exact words tell them from a
+/// gateway's own: `verifyAuthWithOptionsAPI` ("Only signed in user is allowed to call APIs.",
+/// what a signed request whose signature did not count gets on an instance that requires
+/// signing in; "This account is not activated."; "This account is prohibited from signing in,
+/// please contact your site administrator."; "You must change your password. Change it at: …";
+/// "You have no permission to request for this.") and `sudo` ("Only administrators allowed to
+/// sudo."), routers/api/v1/api.go.
+fn is_giteas_sign_in_check(body: &[u8]) -> bool {
+    const EXACT: &[&str] = &[
+        "Only signed in user is allowed to call APIs.",
+        "This account is not activated.",
+        "This account is prohibited from signing in, please contact your site administrator.",
+        "You have no permission to request for this.",
+        "Only administrators allowed to sudo.",
+    ];
+    const CHANGE_PASSWORD: &str = "You must change your password. Change it at: ";
+    let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_slice::<serde_json::Value>(body.trim_ascii())
+    else {
+        return false;
+    };
+    let message = map.get("message").and_then(serde_json::Value::as_str);
+    map.len() == 1 && message.is_some_and(|m| EXACT.contains(&m) || m.starts_with(CHANGE_PASSWORD))
+}
+
 /// The page number in a `Link`: all of it that a signed request takes, since a server that chose
 /// the path and query of one could use the signature on another instance that has the key.
 fn page_of(link: &str) -> Option<u32> {
@@ -3176,13 +3198,23 @@ mod tests {
             let at = jiff::Timestamp::from_second(at).unwrap();
             jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
         };
-        let body = r#"{"message":"Only signed in user is allowed to call APIs."}"#;
-        let reply = Canned::json(403, body).with_header("date", date(3600));
-        let t = Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/user", reply));
-        let c = Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
-        let e = c.value(Request::get("/user")).await.unwrap_err();
-        assert!(e.to_string().contains("clock"), "{e}");
-        assert_eq!(e.ctx.status, Some(403));
+        for (body, clock) in [
+            (r#"{"message":"Only signed in user is allowed to call APIs."}"#, true),
+            (
+                r#"{"message":"You must change your password. Change it at: https://h/user/settings/change_password"}"#,
+                true,
+            ),
+            // Bug this prevents: a gateway's own 403 in front of Gitea read for the clock.
+            (r#"{"message":"Forbidden"}"#, false),
+        ] {
+            let reply = Canned::json(403, body).with_header("date", date(3600));
+            let t = Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/user", reply));
+            let c =
+                Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
+            let e = c.value(Request::get("/user")).await.unwrap_err();
+            assert_eq!(e.to_string().contains("clock"), clock, "{body}: {e}");
+            assert_eq!(e.ctx.status, Some(403));
+        }
     }
 
     /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired
