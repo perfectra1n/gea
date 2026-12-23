@@ -292,6 +292,14 @@ async fn resolve_branch(
     // name, if any, and otherwise a refusal saying a fork's branch is reached through its pull
     // request.
     let fork = branch.split_once(':');
+    // Both sides or neither: `:feature` and `alice:` name no fork's branch, and no branch has a
+    // `:`, so nothing is asked for them.
+    if fork.is_some_and(|(owner, name)| owner.is_empty() || name.is_empty()) {
+        return Err(support::usage(format!(
+            "{} is not a branch: a fork's branch is written OWNER:BRANCH, both of them named",
+            gitea_core::types::shown_quoted(branch, gitea_core::types::echoed)
+        )));
+    }
     let how = PrForBranch {
         states: StateFilter::Open,
         base_repo_only: fork.is_none(),
@@ -904,6 +912,21 @@ mod tests {
         let api = testing::api(Arc::new(fake));
         let r = resolve_branch(&api, &slug(), "O:main", Some("O:main".into())).await.unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
+    }
+
+    /// Bug this prevents: `:feature` or `alice:` read as OWNER:BRANCH with one side empty, and
+    /// looked up as such. Neither names a fork's branch, and no branch has a `:`: refused as
+    /// malformed before any request.
+    #[tokio::test]
+    async fn an_owner_colon_branch_with_an_empty_side_is_refused_before_any_request() {
+        let fake = Arc::new(with_settings(testing::transport()));
+        let api = testing::api(fake.clone());
+        for typed in [":feature", "alice:", ":"] {
+            let e = resolve_branch(&api, &slug(), typed, None).await.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{typed}: {e}");
+            assert!(e.to_string().contains("OWNER:BRANCH"), "{typed}: {e}");
+        }
+        assert!(testing::requests(&fake).is_empty(), "{:?}", testing::requests(&fake));
     }
 
     /// Bug this prevents: `gea ci o:feature` in `o/r` missing the repository's own pull request
