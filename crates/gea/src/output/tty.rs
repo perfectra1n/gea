@@ -454,23 +454,9 @@ mod tests {
             assert!(read.is_empty());
             return;
         }
-        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
         // A sandbox without pseudo-terminals cannot run this; that is no failure of gea's.
-        let opened = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).and_then(|master| {
-            grantpt(&master)?;
-            unlockpt(&master)?;
-            let name = ptsname(&master, Vec::new())?;
-            Ok((master, name))
-        });
-        let Ok((master, name)) = opened else {
-            eprintln!("skipped: no pseudo-terminal could be opened here");
-            return;
-        };
-        let Ok(path) = name.into_string() else {
-            eprintln!("skipped: the pseudo-terminal's name is not UTF-8");
-            return;
-        };
-        let open = || std::fs::OpenOptions::new().read(true).write(true).open(&path);
+        let Some((master, path)) = pseudo_terminal() else { return };
+        let open = || terminal_side(&path);
         let (Ok(stdin), Ok(stdout), Ok(stderr)) = (open(), open(), open()) else {
             eprintln!("skipped: the terminal side of the pseudo-terminal could not be opened");
             return;
@@ -516,6 +502,68 @@ mod tests {
         // The child's terminal sides are closed with it, so the master reads end of file (or
         // EIO, as Linux answers a pty with no other side) and the thread is done.
         let said = drain.join().unwrap_or_default();
+        // The child ran this test, not none: an `--exact` name that matched nothing would pass.
+        assert!(said.contains("1 passed"), "the child ran no test: {said}");
+    }
+
+    /// A new pseudo-terminal's master and the path of its terminal side, or `None` (said on
+    /// stderr) where none can be opened.
+    #[cfg(target_os = "linux")]
+    fn pseudo_terminal() -> Option<(std::os::fd::OwnedFd, String)> {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let opened = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).and_then(|master| {
+            grantpt(&master)?;
+            unlockpt(&master)?;
+            let name = ptsname(&master, Vec::new())?;
+            Ok((master, name))
+        });
+        let Ok((master, name)) = opened else {
+            eprintln!("skipped: no pseudo-terminal could be opened here");
+            return None;
+        };
+        let Ok(path) = name.into_string() else {
+            eprintln!("skipped: the pseudo-terminal's name is not UTF-8");
+            return None;
+        };
+        Some((master, path))
+    }
+
+    /// The terminal side of a pseudo-terminal, opened for reading and writing, with `O_NOCTTY`:
+    /// never the controlling terminal of the process that opens it.
+    #[cfg(target_os = "linux")]
+    fn terminal_side(path: &str) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(path)
+    }
+
+    /// Bug this prevents: the pty test opening its terminal side as any `open` does, which in a
+    /// process that leads a session with no controlling terminal makes that side its
+    /// controlling terminal. The test runs itself again as such a process (`setsid`), opens a
+    /// terminal side as the pty test does, and asserts it has no controlling terminal after.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_a_terminal_side_never_takes_it_for_the_controlling_terminal() {
+        const CHILD: &str = "GEA_TEST_NO_CONTROLLING_TERMINAL";
+        const NAME: &str = "output::tty::tests::\
+                            opening_a_terminal_side_never_takes_it_for_the_controlling_terminal";
+        if std::env::var_os(CHILD).is_some() {
+            rustix::process::setsid().expect("a session of its own");
+            let Some((_master, path)) = pseudo_terminal() else { return };
+            let _side = terminal_side(&path).expect("the terminal side opens");
+            let controlling = std::fs::OpenOptions::new().read(true).open("/dev/tty");
+            assert!(controlling.is_err(), "opening {path} made it the controlling terminal");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", NAME, "--test-threads=1", "--quiet"])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the child test ran");
+        let said = String::from_utf8_lossy(&out.stdout);
+        // A child that took the terminal is hung up on when its master closes: `SIGHUP`.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {said}{stderr}", out.status);
         // The child ran this test, not none: an `--exact` name that matched nothing would pass.
         assert!(said.contains("1 passed"), "the child ran no test: {said}");
     }

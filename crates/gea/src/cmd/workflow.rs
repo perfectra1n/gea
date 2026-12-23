@@ -992,19 +992,39 @@ pub(crate) async fn resolve_file(
             kind: Resource::Workflow,
             // As typed, masked only if it surely carries credentials: a display name may be
             // anything, and one that cannot be told from a name is shown as it is.
-            id: gitea_core::types::echoed(given),
+            id: gitea_core::types::shown(given, gitea_core::types::echoed),
             slug: Some(slug.clone()),
             org: None,
             // Discovered locally: there was no server reply to quote.
             server_message: None,
         })
     };
+    // A file is decided by its name alone, before any file is read: not found here, and sent
+    // as typed where a file may be, whatever it holds.
     if looks_like_file(given) {
         return Err(not_found());
     }
+    // A display name with an `@` after a `//` in it is refused, bluntly, unless a workflow has
+    // that name: an address with an `@` may hide a password in more shapes than any
+    // reading tells apart (a space in it, a port-like start, an ssh token for a user). Nothing
+    // was sent with it: the names are compared here. It is not quoted.
+    let blunt = gitea_core::types::holds_unreadable_url(given);
     let parsed = read_all(api, slug, &files, git_ref).await?;
     let named: Vec<(String, &ContentsResponse)> =
         files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
+    if blunt {
+        // Matched as any name is (exactly, else ignoring case); one no workflow has, or more
+        // than one has, is refused without quoting it.
+        return match support::resolve::pick(&named, given, |(name, _)| name, Matching::IgnoreCase) {
+            Ok((_, entry)) => Ok((*entry).clone()),
+            Err(Miss::None { .. }) => Err(unquoted_refusal().into()),
+            Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
+                "{} workflows in {slug} have that name ({}); pass the file name instead",
+                hits.len(),
+                hits.iter().map(|(_, e)| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
+            ))),
+        };
+    }
     // A name that looks like an address with a password is the workflow of that name, when one
     // has it exactly; otherwise it is refused as the address it looks like, before it is quoted
     // or matched loosely.
@@ -1018,7 +1038,7 @@ pub(crate) async fn resolve_file(
             _ => Err(support::usage(format!(
                 "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
                 hits.len(),
-                gitea_core::types::echoed(given),
+                gitea_core::types::shown(given, gitea_core::types::echoed),
                 hits.iter().map(|(_, e)| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
             ))),
         };
@@ -1029,7 +1049,7 @@ pub(crate) async fn resolve_file(
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
             "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
             hits.len(),
-            gitea_core::types::echoed(given),
+            gitea_core::types::shown(given, gitea_core::types::echoed),
             hits.iter()
                 .map(|(name, e)| format!("{} ({})", defang_line(name), defang_line(&e.name)))
                 .collect::<Vec<_>>()
@@ -1103,14 +1123,19 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 }
 
 /// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`, which may hold
-/// a `:` or an `@` (`Publish: @acme/widgets`). Refused here only when written as a URL, which
-/// would be matched by its last segment, or when a file (which is sent as typed when it cannot
-/// be read) surely holds a password ([`gitea_core::types::carries_credentials`]). A display name
-/// that looks like an address is compared with the repository's names first, in
-/// [`resolve_file`], and refused there only when none is it.
+/// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL. Refused here when written
+/// as a URL, punctuation around it aside, which would be matched by its last segment; or when a
+/// file (which is sent as typed when it cannot be read) holds a URL with any userinfo, or surely
+/// a password ([`gitea_core::types::carries_credentials`]). Each refusal names the file name,
+/// which always works. A display name that looks like an address, or holds both an `@` and a
+/// `//`, is compared with the repository's names first, in [`resolve_file`], and refused there
+/// only when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    if gitea_core::types::written_as_address(raw)
-        || (looks_like_file(raw) && gitea_core::types::carries_credentials(raw))
+    use gitea_core::types::unwrapped;
+    if gitea_core::types::written_as_url(unwrapped(raw))
+        || (looks_like_file(unwrapped(raw))
+            && (gitea_core::types::written_as_address(raw)
+                || gitea_core::types::carries_credentials(unwrapped(raw))))
     {
         return Err(address_refused(raw));
     }
@@ -1128,10 +1153,26 @@ pub(crate) fn workflow_file_arg(raw: &str) -> std::result::Result<String, crate:
     Ok(raw.to_owned())
 }
 
-/// The refusal of a workflow argument that is an address, which names the way that works.
+/// The refusal of a workflow argument holding an address with an `@`, which may hide a
+/// password, naming the way that works. It does not quote the value: what such an address
+/// hides cannot always be told, so no masking of it is sure.
+fn unquoted_refusal() -> crate::args::Refusal {
+    crate::args::Refusal::withholding(
+        "that value is not a workflow: it holds an address with an '@', which may hide a \
+         password; name the workflow by its file name (ci.yml), which always works, or by its \
+         path",
+    )
+}
+
+/// The refusal of a workflow argument that is an address, which names the way that works:
+/// quoted masked, or not at all when it holds an address no reading can make safe.
 fn address_refused(raw: &str) -> crate::args::Refusal {
+    if gitea_core::types::holds_unreadable_url(raw) {
+        return unquoted_refusal();
+    }
     crate::args::Refusal::new(format!(
-        "{} is an address, not a workflow; name its file name (ci.yml) or its path",
+        "{} is an address, not a workflow; name the workflow by its file name (ci.yml), which \
+         always works, or by its path",
         gitea_core::types::masked(raw)
     ))
 }
@@ -1666,10 +1707,18 @@ mod tests {
             "ada:pw@localhost/o/r/ci.yml",
             "git+ssh://forge.test/o/r",
             "//forge.test/o/r/ci.yml",
+            // Wrapped in punctuation, a URL all the same.
+            "<https://forge.test/o/r/ci.yml>",
+            // A file wrapped in punctuation is read without it.
+            "(ada:s3cret@forge.test/o/r/ci.yml)",
+            // A file is sent as typed when it cannot be read, so a user in a URL in it is too.
+            "x=https://TOKEN@forge.test/o/r/ci.yml",
         ] {
             let e = workflow_arg(raw).unwrap_err().to_string();
-            let shown = !e.contains("s3cret") && !e.contains("p@ss");
+            let shown = !e.contains("s3cret") && !e.contains("p@ss") && !e.contains("cret@");
             assert!(e.contains("not a workflow") && shown, "{e}");
+            // The way that always works is named.
+            assert!(e.contains("file name") && e.contains("always works"), "{e}");
         }
         for ok in [
             // A workflow's name may mention a URL; only a value that is one is refused.
@@ -1679,9 +1728,21 @@ mod tests {
             "CI: lint",
             "x:y.yaml",
             "Publish: @acme/widgets",
+            // A port with no `@` after it.
+            "Publish to https://npm.example:4873/widgets",
+            // A URL no parser reads but with no `@` to hide a password behind.
+            "Check http:// links",
+            "Lint (*://)",
+            "Probe https://localhost:99999/x",
         ] {
             assert_eq!(workflow_arg(ok).unwrap(), ok);
         }
+        // A display name with an `@` and a `//` in it is compared with the repository's names
+        // first (see below): the parser takes it.
+        assert!(workflow_arg("Lint //forge.test/o?code=style@acme.io").is_ok());
+        // One written as a URL is refused as it is parsed, unquoted when it holds an `@`.
+        let e = workflow_arg("https://ada:my p/ss@forge.test/o/r").unwrap_err().to_string();
+        assert!(e.contains("holds an address with an '@'") && !e.contains("forge.test"), "{e}");
         let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
         for argv in [
             &["workflow", "view", url][..],
@@ -1698,6 +1759,21 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
             assert!(e.to_string().contains("not a workflow"), "{argv:?}: {e}");
             assert!(!e.to_string().contains("s3cret"), "{argv:?}: {e}");
+        }
+    }
+
+    /// A workflow file that holds an address no reading can make safe is refused without
+    /// quoting it, with the display names' words.
+    #[test]
+    fn an_unreadable_workflow_file_is_refused_unquoted() {
+        for raw in
+            ["x=https://ada:my s3cret@forge.test/o/r/ci.yml", "https://ada:pa/ss@forge.test/ci.yml"]
+        {
+            for e in [workflow_arg(raw).unwrap_err(), workflow_file_arg(raw).unwrap_err()] {
+                let e = e.to_string();
+                assert!(e.starts_with("that value is not a workflow: it holds an address"), "{e}");
+                assert!(!e.contains("forge.test") && !e.contains("s3cret"), "{e}");
+            }
         }
     }
 
@@ -1737,6 +1813,141 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
         let said = e.to_string();
         assert!(said.contains("file name") && !said.contains("s3cret"), "{said}");
+    }
+
+    /// A display name with an `@` and a `//` in it is that workflow when one has it exactly,
+    /// and is compared before anything else: nothing is sent with it. One the repository does
+    /// not have is refused, bluntly and unquoted: an address with an `@` may hide a password in
+    /// more shapes than any reading tells apart. The file name always works.
+    #[tokio::test]
+    async fn a_name_with_an_at_and_a_double_slash_is_compared_first_then_refused() {
+        let get = || "GET".parse().unwrap();
+        let named = "Mirror to //forge.test/@acme.io";
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"mirror.yml","path":".gitea/workflows/mirror.yml","type":"file"}]"#,
+                    ),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/mirror.yml",
+                    Canned::text(200, format!("name: {named}\non: push\n")),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        );
+        let api = api_for(fake);
+        let slug = RepoSlug::new("o", "r");
+        assert_eq!(workflow_arg(named).unwrap(), named);
+        assert_eq!(resolve_file(&api, &slug, named, None).await.unwrap().name, "mirror.yml");
+        // A name whose `@` comes before its `//` holds no such address: not found, as any name
+        // no workflow has.
+        let e = resolve_file(&api, &slug, "Notify ops@corp.org via https://chat.example/x", None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        // Ignoring case, as any name is matched.
+        let upper = "MIRROR TO //FORGE.TEST/@ACME.IO";
+        assert_eq!(resolve_file(&api, &slug, upper, None).await.unwrap().name, "mirror.yml");
+        for blunt in [
+            "x=https://ada:2024#Winter@forge.test/o/r",
+            "Mirror to https://ada:2024#Winter@forge.test/o/r",
+            "Mirror to https://ada:2024 Winter@forge.test/o/r",
+            "Mirror to ssh://ghp_s3cret0123@github.com/acme/x",
+            "Mirror to https://git@github.com/acme/x",
+            "Lint //forge.test/o?code=style@acme.io",
+            "Notify // notify:team@example.com",
+            "Check http:// links and ping @ops",
+            "Publish to https://npm.example:4873/@acme.io/widgets",
+            "Mirror to //ada:s3cret@forge.test/o/r",
+            "Mirror to https://ada:s3cret@forge.test/acme/x",
+            "Mirror to https://ghp_s3cretTokenValue0123@github.com/acme/x",
+            "Mirror to https://s3cret@github.com/acme/x",
+        ] {
+            let e = resolve_file(&api, &slug, blunt, None).await.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            let e = e.to_string();
+            assert!(
+                e.contains(
+                    "is not a workflow: it holds an address with an '@', which may hide a password"
+                ) && e.contains("file name (ci.yml), which always works"),
+                "{e}"
+            );
+            assert!(!e.contains("cret") && !e.contains("Winter") && !e.contains("acme"), "{e}");
+        }
+    }
+
+    /// Two workflows with the same name holding an `@` and a `//` are refused, their files
+    /// listed, as any ambiguous name is: only the file tells them apart.
+    #[tokio::test]
+    async fn two_workflows_named_with_an_at_and_a_double_slash_are_refused_by_file() {
+        let get = || "GET".parse().unwrap();
+        let named = "Mirror to //forge.test/@acme.io";
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"a.yml","path":".gitea/workflows/a.yml","type":"file"},
+                            {"name":"b.yml","path":".gitea/workflows/b.yml","type":"file"}]"#,
+                    ),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/a.yml",
+                    Canned::text(200, format!("name: {named}\non: push\n")),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/b.yml",
+                    Canned::text(200, format!("name: {named}\non: push\n")),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        );
+        let e =
+            resolve_file(&api_for(fake), &RepoSlug::new("o", "r"), named, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let e = e.to_string();
+        assert!(e.contains("a.yml") && e.contains("b.yml") && e.contains("file name"), "{e}");
+        assert!(!e.contains("acme"), "{e}");
+    }
+
+    /// A workflow file with an `@` in its path is a file, as any `.yml` is: not found when no
+    /// file is it, sent as typed where a file may be, and never compared with every workflow's
+    /// name, which would read every file. One with a `//` before its `@` is refused unquoted.
+    #[tokio::test]
+    async fn a_file_with_an_at_and_a_double_slash_is_a_file() {
+        let get = || "GET".parse().unwrap();
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"}]"#,
+                    ),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        );
+        // One holding an `@` after a `//` is refused as it is parsed, unquoted, as every
+        // argument holding such an address is.
+        let e = workflow_arg(".gitea/workflows//deploy@v2.yml").unwrap_err().to_string();
+        assert!(e.contains("holds an address with an '@'") && !e.contains("deploy"), "{e}");
+        let given = ".gitea/workflows/deploy@v2.yml";
+        assert_eq!(workflow_arg(given).unwrap(), given);
+        let e = resolve_file(&api_for(fake.clone()), &RepoSlug::new("o", "r"), given, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let raw = fake.calls().into_iter().filter(|c| c.path.contains("/raw/")).count();
+        assert_eq!(raw, 0, "no file was read");
     }
 
     #[tokio::test]

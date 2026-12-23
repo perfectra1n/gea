@@ -1428,6 +1428,14 @@ mod tests {
         }
     }
 
+    /// No repository argument, multi-byte characters anywhere in it, panics its parser.
+    #[test]
+    fn no_repository_argument_text_panics_its_parser() {
+        for text in crate::args::unicode_samples() {
+            let _ = repo_name_arg(&text);
+        }
+    }
+
     /// A repository argument quoted in the punctuation a URL was pasted with is refused with its
     /// password masked.
     #[test]

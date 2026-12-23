@@ -37,6 +37,9 @@ impl FromStr for RefName {
     type Err = Refusal;
 
     fn from_str(raw: &str) -> Result<Self, Refusal> {
+        if let Some(refused) = Refusal::unquotable(raw, "a branch or tag name") {
+            return Err(refused);
+        }
         // git's rules alone: they refuse `:`, so no address is a name. A refusal is masked.
         match why_not(raw) {
             None => Ok(Self(raw.to_owned())),
@@ -67,6 +70,13 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// (`alice:deps@v2/bump`, `alice:update@package.json`) is taken as written, and shown as typed
 /// ([`gitea_core::types::echoed`]).
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
+    // An address no reading can make safe is not quoted at all.
+    if gitea_core::types::holds_unreadable_url(raw) {
+        return Err(Refusal::withholding(
+            "that value is not a branch: it holds an address with an '@', which may hide a \
+             password; --head takes BRANCH, OWNER:BRANCH or OWNER/REPO:BRANCH",
+        ));
+    }
     if gitea_core::types::written_as_address(raw) {
         return Err(Refusal::new(format!(
             "{} is an address, not a branch; --head takes BRANCH, OWNER:BRANCH or \
@@ -114,7 +124,8 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
         )));
     }
     // The branch after an OWNER/REPO: is held to a plain head's checks: an address there is
-    // refused, and named masked.
+    // refused, and named masked. (One with an `@` after a `//` was refused, unquoted, with the
+    // whole value above.)
     if gitea_core::types::written_as_address(name)
         || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(name))
     {
@@ -156,12 +167,31 @@ mod tests {
     use super::*;
 
     /// The branch after OWNER/REPO: quoted in the punctuation a URL was pasted with is an
-    /// address, refused with its password masked.
+    /// address with an `@`, refused unquoted.
     #[test]
     fn a_wrapped_url_after_the_repository_is_refused_masked() {
         for raw in ["o/r:<https://a:s3cret@h.example/x>", "o/r:(//a:s3cret@h/x)"] {
             let e = head_branch(raw).unwrap_err().to_string();
-            assert!(e.contains("is an address") && !e.contains("s3cret"), "{raw}: {e}");
+            assert!(e.contains("holds an address") && !e.contains("s3cret"), "{raw}: {e}");
+        }
+    }
+
+    /// `localhost` is a sure host: `--head ada:pw@localhost` is refused, naming the
+    /// OWNER/REPO:BRANCH form, in which a fork's branch named `x@localhost` is taken.
+    #[test]
+    fn a_head_at_localhost_is_refused_with_the_form_that_names_such_a_branch() {
+        let e = head_branch("ada:pw@localhost").unwrap_err().to_string();
+        assert!(e.contains("OWNER/REPO:BRANCH") && !e.contains(":pw@"), "{e}");
+        assert_eq!(head_branch("ada/fork:x@localhost").unwrap(), "ada/fork:x@localhost");
+    }
+
+    /// A `--head` that holds an address no reading can make safe is refused without quoting it.
+    #[test]
+    fn an_unreadable_head_is_refused_unquoted() {
+        for raw in ["https://ada:my s3cret@forge.test/o/r", "https://ada:pa/ss@forge.test/o/r"] {
+            let e = head_branch(raw).unwrap_err().to_string();
+            assert!(e.starts_with("that value is not a branch: it holds an address"), "{e}");
+            assert!(!e.contains("forge.test") && !e.contains("s3cret"), "{e}");
         }
     }
 

@@ -1774,6 +1774,11 @@ mod tests {
         // An ssh login name is not a credential, and hiding it would hide the remote.
         assert_eq!(url("ssh://git@git.example.org/o/r.git"), "ssh://git@git.example.org/o/r.git");
         assert_eq!(url("ssh://git:pw@h/o/r.git"), "ssh://<redacted>@h/o/r.git");
+        // Under https any user may be a token, `git` included: masked, as the credential
+        // checks read it.
+        assert_eq!(url("https://git@github.com/acme/x"), "https://<redacted>@github.com/acme/x");
+        assert_eq!(url("https://gitbot@h/o/r.git"), "https://<redacted>@h/o/r.git");
+        assert_eq!(url("https://git:pw@h/o/r.git"), "https://<redacted>@h/o/r.git");
     }
 
     #[test]

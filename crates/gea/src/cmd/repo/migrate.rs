@@ -214,7 +214,7 @@ pub(crate) fn validate(args: &Args) -> Result<Target> {
             usage(format!(
                 "{:?} is not a repository to import into; write OWNER/NAME, or a bare NAME in \
                  your account",
-                gitea_core::types::masked(arg)
+                gitea_core::types::shown(arg, gitea_core::types::masked)
             ))
         }),
         None => match (args.url.repo_name(), args.url.last_segment()) {
@@ -361,11 +361,13 @@ fn lfs_endpoint(s: &str) -> std::result::Result<CloneUrl, crate::args::Refusal> 
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     });
     if !is_http {
-        return Err(crate::args::Refusal::new(format!(
-            "LFS is served over http or https, so --lfs-endpoint is written https://host/path, \
-             not {}",
-            gitea_core::http::redact::url(s.trim())
-        )));
+        return Err(crate::args::Refusal::quoting(s.trim(), |shown| {
+            format!(
+                "LFS is served over http or https, so --lfs-endpoint is written \
+                 https://host/path, not {}",
+                gitea_core::http::redact::url(shown)
+            )
+        }));
     }
     CloneUrl::parse_or(s, || {
         "--lfs-endpoint's address carries credentials, which Gitea would store with it; drop them \

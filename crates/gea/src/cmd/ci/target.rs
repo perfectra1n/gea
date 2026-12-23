@@ -104,6 +104,15 @@ impl FromStr for Target {
         // them: a number that is none, or an address naming no pull request, is refused there.
         // A pull request's path without its host (`/o/r/pulls/42`) too, as `gea pr` takes it.
         // A URL that is no pull request's (a commit's, a run's) is none of the forms gea ci takes.
+        // An address with an `@` after its `://` is refused unquoted: what it hides cannot be
+        // told.
+        if gitea_core::types::holds_unreadable_url(s) {
+            return Err(Refusal::withholding(
+                "that value is not a target gea ci takes: it holds an address with an '@', which \
+                 may hide a password; pass a pull request (its number or URL), a branch, or a \
+                 commit SHA",
+            ));
+        }
         // A URL quoted in the punctuation it was pasted with is read as the URL inside.
         let pr_url = PrSelector::parse_url(s)
             .or_else(|| PrSelector::parse_url(gitea_core::types::unwrapped(s)))
@@ -150,6 +159,9 @@ pub(crate) struct Resolved {
     /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
     /// as the user gave it, or `None` for "here", which must stay implicit.
     pub selector: Option<String>,
+    /// What to say about a hint, printed on a line of its own under the command and never on
+    /// it: that a hint naming a commit for a branch does not follow pushes to it.
+    pub note: Option<String>,
     /// The instance the runs live on, as saved: a follow-up command that carries `-R` always
     /// names it with `--host`, so it reaches this instance wherever it is run.
     pub host: HostKey,
@@ -163,12 +175,13 @@ struct Found {
     sha: CommitSha,
     label: String,
     selector: Option<String>,
+    note: Option<String>,
 }
 
 impl Found {
     fn on(self, host: &HostKey) -> Resolved {
-        let Self { slug, sha, label, selector } = self;
-        Resolved { slug, sha, label, selector, host: host.clone() }
+        let Self { slug, sha, label, selector, note } = self;
+        Resolved { slug, sha, label, selector, note, host: host.clone() }
     }
 }
 
@@ -241,11 +254,19 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
         .map(|h| if h.label.is_empty() { h.r#ref.clone() } else { h.label.clone() })
         .filter(|b| !b.is_empty() && !b.starts_with("refs/"));
     let label = match branch {
-        // The server's text: defanged where it is built, since the label is printed as is.
-        Some(b) => format!("PR #{} ({})", pr.number, crate::output::table::defang_line(&b)),
+        // The server's text: defanged where it is built, since the label is printed as is, and
+        // masked where it reads as a password before a host (`alice:deps@scope/pkg/v2`).
+        Some(b) => format!(
+            "PR #{} ({})",
+            pr.number,
+            crate::output::table::defang_line(&gitea_core::types::shown(
+                &b,
+                gitea_core::types::echoed
+            ))
+        ),
         None => format!("PR #{}", pr.number),
     };
-    Ok(Found { slug, sha, label, selector })
+    Ok(Found { slug, sha, label, selector, note: None })
 }
 
 /// A branch: its open pull request's head when it has one, else its tip.
@@ -258,16 +279,28 @@ async fn resolve_branch(
     // A fork's pull request is never "the branch's pull request": a fork opening one from its own
     // `main` has a head labelled `main` too, and matching on the name alone made `gea ci main`
     // report the fork's commit as the base repository's `main`.
+    // A branch that reads as a password before a host (`alice:deps@scope/pkg/v2`, which
+    // `echoed` would mask) is looked up as typed, but a hint names what it resolved to: the
+    // pull request's number, or the commit. Either pastes back to the same thing and carries
+    // nothing that looks like a password, where a masked name would look up another branch.
+    let hidden = |s: &String| gitea_core::types::echoed(s) != *s;
     let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: OPEN_PR_SCAN };
     if let Some(pr) = support::resolve::pr_for_branch(api, slug, branch, how).await? {
+        let selector = selector.map(|s| if hidden(&s) { pr.number.to_string() } else { s });
         return from_pr(slug.clone(), &pr, selector);
     }
     let sha = resolve::branch_tip(api, slug, branch).await?;
     // Looked up as typed; shown as typed too, so a hint pastes back, but masked when it surely
     // holds a password.
-    let shown = gitea_core::types::echoed(branch);
-    let selector = selector.map(|s| gitea_core::types::echoed(&s));
-    Ok(Found { slug: slug.clone(), label: format!("branch {shown}"), sha, selector })
+    let shown = gitea_core::types::shown(branch, gitea_core::types::echoed);
+    let label = format!("branch {shown}");
+    // A hint pinned to the commit is said to be, beside it: it does not follow a push to the
+    // branch.
+    let note = selector.as_ref().filter(|s| hidden(s)).map(|_| {
+        format!("pinned to commit {}; pushes to the branch are not followed", sha.short())
+    });
+    let selector = selector.map(|s| if hidden(&s) { sha.to_string() } else { s });
+    Ok(Found { slug: slug.clone(), label, sha, selector, note })
 }
 
 /// A commit, expanded to its full SHA.
@@ -305,6 +338,7 @@ async fn resolve_commit(
         label: format!("commit {}", full.short()),
         sha: full,
         selector: Some(given.to_string()),
+        note: None,
     })
 }
 
@@ -320,6 +354,7 @@ async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) 
             label: format!("commit {} (detached HEAD)", sha.short()),
             sha,
             selector: None,
+            note: None,
         }),
     }
 }
@@ -445,7 +480,8 @@ mod tests {
     /// its password, where browse and workflow arguments refuse it.
     #[test]
     fn a_target_that_holds_a_password_is_refused() {
-        for raw in ["ada:s3cret@forge.test/o/r", "ada:s3cret@10.0.0.1/o/r"] {
+        for raw in ["ada:s3cret@forge.test/o/r", "ada:s3cret@10.0.0.1/o/r", "ada:s3cret@localhost"]
+        {
             let e = raw.parse::<Target>().unwrap_err().to_string();
             assert!(!e.contains("s3cret"), "{e}");
         }
@@ -703,6 +739,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
+    }
+
+    /// Bug this prevents: a fork's branch that reads as a password before a host
+    /// (`alice:deps@scope/pkg/v2`), looked up as typed, printed as typed in every hint that
+    /// repeats the target. A hint names what it resolved to instead, which carries nothing
+    /// that looks like a password and pastes back to the same thing: the pull request's
+    /// number, or the commit.
+    #[tokio::test]
+    async fn a_branch_that_reads_as_a_password_is_named_by_what_it_resolved_to() {
+        const BRANCH: &str = "alice:deps@scope/pkg/v2";
+        let list = format!("[{}]", pr_json(2626, BRANCH, SHA));
+        let fake = Arc::new(on_fn(
+            with_settings(testing::transport()),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| paged(c, &list),
+        ));
+        let r = resolve_branch(&testing::api(fake), &slug(), BRANCH, Some(BRANCH.into()))
+            .await
+            .unwrap();
+        assert_eq!(r.selector.as_deref(), Some("2626"));
+        // Nor does the label name it: the server's head label is the same branch.
+        assert!(r.label.starts_with("PR #2626") && !r.label.contains("alice:deps@"), "{}", r.label);
+
+        let fake = Arc::new(on(
+            on_fn(with_settings(testing::transport()), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                paged(c, "[]")
+            }),
+            "GET",
+            "/api/v1/repos/o/r/branches/alice%3Adeps%40scope%2Fpkg%2Fv2",
+            Canned::json(200, format!(r#"{{"name":"{BRANCH}","commit":{{"id":"{SHA}"}}}}"#)),
+        ));
+        let r = resolve_branch(&testing::api(fake), &slug(), BRANCH, Some(BRANCH.into()))
+            .await
+            .unwrap();
+        assert_eq!(r.sha.as_str(), SHA);
+        assert_eq!(r.selector.as_deref(), Some(SHA));
+        // A hint pinned to the commit says so, beside the hint: a push to the branch is not
+        // followed. The label names the branch alone.
+        assert!(!r.label.contains("alice:deps@") && !r.label.contains("pinned"), "{}", r.label);
+        let note = r.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("pinned to commit f36d1a7") && note.contains("not followed"),
+            "{note}"
+        );
+
+        // A branch that reads as none is named as typed, and its label says nothing of pins.
+        let fake = Arc::new(on(
+            on_fn(with_settings(testing::transport()), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                paged(c, "[]")
+            }),
+            "GET",
+            "/api/v1/repos/o/r/branches/renovate%2Fzip-9.x",
+            Canned::json(
+                200,
+                format!(r#"{{"name":"renovate/zip-9.x","commit":{{"id":"{SHA}"}}}}"#),
+            ),
+        ));
+        let r = resolve_branch(
+            &testing::api(fake),
+            &slug(),
+            "renovate/zip-9.x",
+            Some("renovate/zip-9.x".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.selector.as_deref(), Some("renovate/zip-9.x"));
+        assert_eq!(r.label, "branch renovate/zip-9.x");
+        assert_eq!(r.note, None);
     }
 
     #[tokio::test]

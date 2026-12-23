@@ -201,6 +201,22 @@ impl fmt::Debug for Body {
     }
 }
 
+tokio::task_local! {
+    /// Set while a caller that handles any 404 itself awaits its requests: see
+    /// [`handling_404s`].
+    static HANDLES_404S: ();
+}
+
+/// Run `requests` with the disambiguating 404 probes off, for a caller that answers any 404 of
+/// them itself (a fallback to another route): the probe would cost a request whose answer it
+/// throws away. Only the requests `requests` awaits are affected, whichever client sends them,
+/// and their 404s are classified as an unprobed one is. The per-call form of
+/// [`ClientBuilder::probe_404`], for a request generated code builds, which carries no options
+/// of its own.
+pub async fn handling_404s<F: std::future::Future>(requests: F) -> F::Output {
+    HANDLES_404S.scope((), requests).await
+}
+
 /// One API call, described.
 ///
 /// `#[non_exhaustive]` because this type has already had to grow once — [`Request::scope`] was
@@ -1901,13 +1917,13 @@ impl Client {
         // One cheap probe, and only for a 404 under a repository path. This is what lets the
         // message say "the repository exists, so only pull request #4212 is missing" instead of
         // listing three possibilities and leaving the user to guess.
-        if self.inner.probe_404
-            && let Some((owner, repo)) = classify::probe_target(status, &path)
-        {
+        // Not for a caller that handles any 404 itself (`handling_404s`).
+        let probe_404 = self.inner.probe_404 && HANDLES_404S.try_with(|()| ()).is_err();
+        if probe_404 && let Some((owner, repo)) = classify::probe_target(status, &path) {
             cctx.repo_probe = self.probe_repo(&owner, &repo).await;
         }
         // And for a user's, an organization's or a team's sub-route, the holder.
-        if self.inner.probe_404
+        if probe_404
             && let Some(holder) = classify::holder_probe_target(status, &path, req.method.as_str())
         {
             cctx.holder_probe = self.probe_path(&holder).await;

@@ -343,6 +343,7 @@ pub(crate) fn no_runs_error(
         target: resolved.selector.clone(),
         sha: resolved.sha.clone(),
         workflow: workflow.map(str::to_owned),
+        note: resolved.note.clone(),
     })
 }
 
@@ -492,6 +493,10 @@ async fn rerun(
     // token or the connection failed on a later one.
     if reruns.reran > 0 {
         emit.line(&format!("next: {}", hint("watch", &resolved, globals)))?;
+        // The note about it on a line of its own, never on the command's.
+        if let Some(note) = &resolved.note {
+            emit.line(&format!("note: {note}"))?;
+        }
     }
     if reruns.into_result(&resolved, repo_flag(&resolved, globals, FollowUp::Ci))? == 0 {
         // Nothing printed, but `--output`'s file must still hold this run's empty answer.
@@ -549,6 +554,7 @@ impl Reruns {
                     target: resolved.selector.clone(),
                     sha: resolved.sha.clone(),
                     failed: self.unreadable,
+                    note: resolved.note.clone(),
                 }))
             }
             (0, None) => Ok(self.reran),
@@ -566,6 +572,7 @@ impl Reruns {
                     failed,
                     total: self.tried,
                     retry: Some(command("rerun", resolved, repo.as_ref())),
+                    retry_note: resolved.note.clone(),
                 }))
             }
         }

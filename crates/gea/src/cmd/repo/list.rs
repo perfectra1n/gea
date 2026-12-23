@@ -292,12 +292,13 @@ async fn fetch(
         (Source::Owned, Some(owner)) => {
             // `/users/{name}/repos` answers for organizations too on most instances, because an
             // organization *is* a user row. Where it does not, the fallback is the org endpoint —
-            // tried only after a 404, so the ordinary case still costs one request. Any 404: the
-            // user route missing (an organization found by the holder's probe is a user row, so
-            // its 404 reads as a missing route, or as either when the probe could not tell) is
-            // the case the fallback is for.
+            // tried only after a 404, so the ordinary case still costs one request. Any 404 is
+            // the case the fallback is for, a missing user and a missing route alike, so the
+            // client's probe of `/users/{name}`, which would only tell the two apart, is not
+            // sent: the fallback costs one request more, not two.
             let query = gitea_client::query::UserListReposQuery::default();
-            match collect(api.user().list_repos(owner, &query), args, window).await {
+            let as_user = collect(api.user().list_repos(owner, &query), args, window);
+            match gitea_core::http::handling_404s(as_user).await {
                 Err(e) if e.not_found().is_some() => {
                     let query = gitea_client::query::OrgListReposQuery::default();
                     collect(api.org().list_repos(owner, &query), args, window).await
@@ -492,7 +493,8 @@ mod tests {
     /// The same through the client every command builds (`runtime::client_builder`), whose
     /// 404 probe is on, as the test seam's is not: the probe of `/users/acme` runs, its 200 makes
     /// the user route's 404 a missing route, its 403 makes it either, and the listing falls back
-    /// to the organization's route each time.
+    /// to the organization's route each time. The listing itself, which handles any 404 of the
+    /// user route by falling back, sends no probe.
     #[tokio::test]
     async fn the_real_client_probes_the_holder_and_still_falls_back() {
         use crate::cmd::support::testing as t;
@@ -542,6 +544,13 @@ mod tests {
             assert_eq!(
                 found.iter().map(|r| r.full_name.as_str()).collect::<Vec<_>>(),
                 ["acme/widget"]
+            );
+            // The listing takes any 404 of the user route as its cue to fall back, so it sends
+            // no probe of its own: one GET of `/users/acme`, the direct call's above.
+            assert_eq!(
+                fake.calls_to(&"GET".parse().unwrap(), "/api/v1/users/acme").len(),
+                1,
+                "the listing probed the holder"
             );
         }
     }

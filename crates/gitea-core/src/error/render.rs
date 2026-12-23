@@ -309,6 +309,16 @@ impl Advice {
         self
     }
 
+    /// The note about the advice commands just above, on a line of its own (never on a
+    /// command's), when there is one: a command naming a commit for a branch does not follow
+    /// pushes to it.
+    fn todo_note(self, note: Option<&str>) -> Self {
+        match note {
+            Some(n) => self.todo(Line::note(n)),
+            None => self,
+        }
+    }
+
     /// A line of the remedy. One that shows a masked value in a `gea api` command (see
     /// [`Step::Api`]) brings [`masked_note`] with it, so no remedy can show the mask without
     /// saying it is not the value to send.
@@ -810,6 +820,17 @@ fn request_line(ctx: &RequestCtx) -> Option<String> {
         Some(m) => format!("{m} {path}"),
         None => path.into_owned(),
     })
+}
+
+/// The `endpoint:` line of a missing route, masked as the `request:` line is, or empty (and so
+/// left out) when it is that line but for its query: repeating it makes the reader look for a
+/// difference that is not there.
+fn endpoint_line(ctx: &RequestCtx, method: &str, path: &str) -> String {
+    let route =
+        |p: &str| crate::http::redact::url(p.split('?').next().unwrap_or_default()).into_owned();
+    let same = ctx.method.as_deref() == Some(method)
+        && ctx.path.as_deref().is_some_and(|sent| route(sent) == route(path));
+    if same { String::new() } else { format!("{method} {}", crate::http::redact::url(path)) }
 }
 
 /// Where the credential came from. This is the difference between "your token was rejected" and
@@ -2524,7 +2545,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Resource::Team => "teams",
                 _ => "users",
             };
-            a.fact("endpoint", format!("{method} {path}"))
+            a.fact("endpoint", endpoint_line(ctx, method, path))
                 .fact(
                     "instance",
                     instance.clone().unwrap_or_else(|| "unknown (/version did not answer)".to_owned()),
@@ -2540,15 +2561,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         RouteNotFound { method, path, instance } => a
-            // Only when it is not already the `request:` line above; repeating it verbatim makes
-            // the reader look for a difference that is not there.
-            .fact(
-                "endpoint",
-                match request_line(ctx) {
-                    Some(r) if r == format!("{method} {path}") => String::new(),
-                    _ => format!("{method} {path}"),
-                },
-            )
+            .fact("endpoint", endpoint_line(ctx, method, path))
             .fact(
                 "instance",
                 instance.clone().unwrap_or_else(|| "unknown (/version did not answer)".to_owned()),
@@ -2781,7 +2794,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // `gea run view` per run: the user asked about a commit, and `ci logs`/`ci rerun` act on
         // every failed run of it at once. The target is repeated exactly as the user gave it
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
-        CiFailed { repo, target, sha, failed } => {
+        CiFailed { repo, target, sha, failed, note } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
@@ -2806,6 +2819,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     Line::step(1, ci("logs").flag("--all"))
                         .and_text("  (every job's log)"),
                 )
+                .todo_note(note.as_deref())
             } else {
                 a.todo(Line::text("read the logs of the jobs that failed, then fix or rerun them."))
                     .todo(
@@ -2816,13 +2830,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         Line::step(2, ci("rerun"))
                             .and_text("  (rerun only the failed jobs)"),
                     )
+                    .todo_note(note.as_deref())
             }
             .todo(Line::note(
                 "a failed CI run returns exit code 1, as gea pr checks does for a failed check.",
             ))
         }
 
-        CiPending { repo, target, sha, pending } => {
+        CiPending { repo, target, sha, pending, note } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             a.fact("commit", sha.as_str())
@@ -2837,6 +2852,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     Line::step(1, ci("watch"))
                         .and_text("  (follow them to the end)"),
                 )
+                .todo_note(note.as_deref())
                 .todo(Line::note(
                     "pending CI returns exit code 8. Rate limits also use this code.",
                 ))
@@ -2846,7 +2862,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // run list looks the same whether the `on:` filter skipped the push, Actions is off, or
         // Gitea is merely slow. Waiting longer is the remedy for exactly one of them, so it is
         // the command, and the rest are things to check.
-        CiNoRuns { repo, target, sha, workflow } => {
+        CiNoRuns { repo, target, sha, workflow, note } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
@@ -2869,6 +2885,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::step(1, ci("watch").flag("--appear-timeout 300"))
                     .and_text("  (wait longer for a run to appear)"),
             )
+            .todo_note(note.as_deref())
             .todo(Line::note(
                 "no CI result yet returns exit code 8, as pending CI does.",
             ))
@@ -3246,7 +3263,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // ones that passed. A failure while acting left the rest done, and acting on them again
         // is not a no-op for every verb (a second delete is a 404), so the retry is only what
         // failed, or a command that redoes only what is undone.
-        TargetsFailed { phase, failed, retry, .. } => {
+        TargetsFailed { phase, failed, retry, retry_note, .. } => {
             let a = failures(a, failed);
             let names = || {
                 let quoted: Vec<String> =
@@ -3259,7 +3276,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "nothing was changed. Fix what each failure names, then run the whole \
                          command again:",
                     ))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
+                    .todo(Line::step(1, reaching(ctx, cmd)))
+                    .todo_note(retry_note.as_deref()),
                 (TargetsPhase::Check, None) => a.todo(Line::text(
                     "nothing was changed. Fix what each failure names, then run the whole \
                      command again, every target included.",
@@ -3271,7 +3289,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "the other targets are done. Fix what each failure names, then run:",
                     ))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
+                    .todo(Line::step(1, reaching(ctx, cmd)))
+                    .todo_note(retry_note.as_deref()),
                 (TargetsPhase::Act, None) => a
                     .todo(Line::text(
                         "the other targets are done. Fix what each failure names, then run the \
@@ -4181,6 +4200,7 @@ mod tests {
                     vec!["Fast Checks".into()],
                     Some("https://git.example.org/perf3ct/gea/actions/runs/6442".into()),
                 )],
+                note: None,
             },
             // "Here": no target, so the advice must not print a stray positional.
             CiFailed {
@@ -4188,30 +4208,35 @@ mod tests {
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![],
+                note: None,
             },
             CiPending {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "release.yml".into()],
+                note: None,
             },
             CiPending {
                 repo: None,
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec![],
+                note: None,
             },
             CiNoRuns {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: Some("ci.yml".into()),
+                note: None,
             },
             CiNoRuns {
                 repo: None,
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
+                note: None,
             },
             StillPending {
                 what: "run 6442".into(),
@@ -4361,12 +4386,14 @@ mod tests {
                 ],
                 total: 3,
                 retry: None,
+                retry_note: None,
             },
             TargetsFailed {
                 phase: TargetsPhase::Check,
                 failed: vec![("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea"))],
                 total: 3,
                 retry: Some(Command::new("issue delete 1 4 7")),
+                retry_note: None,
             },
             PartlyDone {
                 what: "acme/x was created".into(),
@@ -5298,6 +5325,64 @@ mod tests {
         assert!(built.contains("server says"), "{built}");
     }
 
+    /// Bug this prevents: a 404 that could be a missing holder or a missing route printing its
+    /// endpoint twice, as the `request:` line and again as `endpoint:`, which sends the reader
+    /// looking for a difference that is not there. As for a missing route, it is said once.
+    #[test]
+    fn a_holder_or_route_404_names_its_request_once() {
+        let mut c = ctx();
+        c.method = Some("GET".into());
+        c.path = Some("/api/v1/users/alice/heatmap".into());
+        c.status = Some(404);
+        let out = snap(
+            ErrorKind::HolderOrRouteNotFound {
+                kind: Resource::User,
+                id: "alice".into(),
+                method: "GET".into(),
+                path: "/api/v1/users/alice/heatmap".into(),
+                instance: Some("gitea 7.0.0".into()),
+            },
+            c,
+        );
+        assert_eq!(out.matches("GET /api/v1/users/alice/heatmap").count(), 1, "{out}");
+        assert!(!out.contains("endpoint:"), "{out}");
+    }
+
+    /// Bug this prevents: the endpoint repeated under the request line because the request
+    /// line carried the query the endpoint does not, or a percent-encoded value masked in one
+    /// and not the other. They are compared without the query and masked alike.
+    #[test]
+    fn an_endpoint_that_is_the_request_but_for_its_query_is_not_repeated() {
+        let mut c = ctx();
+        c.method = Some("GET".into());
+        c.path = Some("/api/v1/users/alice/heatmap?limit=5".into());
+        c.status = Some(404);
+        let path = "/api/v1/users/alice/heatmap";
+        for kind in [
+            ErrorKind::HolderOrRouteNotFound {
+                kind: Resource::User,
+                id: "alice".into(),
+                method: "GET".into(),
+                path: path.into(),
+                instance: None,
+            },
+            ErrorKind::RouteNotFound { method: "GET".into(), path: path.into(), instance: None },
+        ] {
+            let out = snap(kind, c.clone());
+            assert!(!out.contains("endpoint:"), "{out}");
+        }
+        // A different route is still named.
+        let out = snap(
+            ErrorKind::RouteNotFound {
+                method: "GET".into(),
+                path: "/api/v1/users/alice".into(),
+                instance: None,
+            },
+            c,
+        );
+        assert!(out.contains("endpoint: GET /api/v1/users/alice\n"), "{out}");
+    }
+
     #[test]
     fn snapshot_conflict_keeps_the_server_message() {
         let mut c = ctx();
@@ -5569,6 +5654,7 @@ mod tests {
                 ],
                 total: 3,
                 retry: None,
+                retry_note: None,
             },
             RequestCtx::default()
         ));
@@ -5585,6 +5671,7 @@ mod tests {
                     )],
                     total: 3,
                     retry: Some(Command::new("issue delete 4")),
+                    retry_note: None,
                 },
                 RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
             )
@@ -5605,6 +5692,7 @@ mod tests {
                 )],
                 total: 3,
                 retry: Some(Command::new("issue delete 1 2 3")),
+                retry_note: None,
             },
             RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
         ));
@@ -5619,6 +5707,7 @@ mod tests {
                     )],
                     total: 3,
                     retry: None,
+                    retry_note: None,
                 },
                 RequestCtx::default()
             )
@@ -5735,6 +5824,7 @@ mod tests {
                     ),
                     FailedRun::new(6445, "release.yml", "cancelled", vec![], None),
                 ],
+                note: None,
             },
             RequestCtx::default()
         ));
@@ -5756,6 +5846,7 @@ mod tests {
             target: Some("main".into()),
             sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
             failed,
+            note: None,
         };
         let out = snap(
             kind(vec![unreadable(6446, "odd.yml", "stale"), unreadable(6447, "none.yml", "")]),
@@ -5785,6 +5876,7 @@ mod tests {
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
+                note: None,
             },
             RequestCtx::default(),
         );
@@ -5802,6 +5894,7 @@ mod tests {
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "claude-code-review.yml".into()],
+                note: None,
             },
             RequestCtx::default(),
         );
@@ -5821,6 +5914,7 @@ mod tests {
                 target: Some("feature/x".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
+                note: None,
             },
             RequestCtx::default(),
         );
@@ -5829,6 +5923,46 @@ mod tests {
         assert!(!out.contains(" -R "), "{out}");
         assert!(!out.contains("--workflow names"), "{out}");
         insta::assert_snapshot!(out);
+    }
+
+    /// Bug this prevents: a `gea ci` advice command pinned to a commit for a branch printed
+    /// with nothing to say so, where the `next:` line did. The advice carries the note on a
+    /// line of its own, under its commands, never on a command's line.
+    #[test]
+    fn a_pinned_ci_advice_command_says_so_beside_it() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id");
+        let note = "pinned to commit f36d1a7; pushes to the branch are not followed";
+        let target = Some(sha.to_string());
+        for kind in [
+            ErrorKind::CiFailed {
+                repo: None,
+                target: target.clone(),
+                sha: sha.clone(),
+                failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
+                note: Some(note.into()),
+            },
+            ErrorKind::CiPending {
+                repo: None,
+                target: target.clone(),
+                sha: sha.clone(),
+                pending: vec!["ci.yml".into()],
+                note: Some(note.into()),
+            },
+            ErrorKind::CiNoRuns {
+                repo: None,
+                target: target.clone(),
+                sha: sha.clone(),
+                workflow: None,
+                note: Some(note.into()),
+            },
+        ] {
+            let out = snap(kind, RequestCtx::default());
+            // On a line of its own, never on a command's.
+            let steps: Vec<&str> = out.lines().filter(|l| l.contains("gea ci ")).collect();
+            assert!(!steps.is_empty() && steps.iter().all(|l| !l.contains("pinned")), "{out}");
+            assert!(out.lines().any(|l| l.trim() == format!("note: {note}")), "{out}");
+        }
     }
 
     /// Bug this prevents: a flag the advice adds to `gea ci logs`/`gea ci watch` (`--all`,
@@ -5848,12 +5982,19 @@ mod tests {
                     FailedRun::new(6446, "odd.yml", "stale", vec![], None)
                         .unreadable("finished with the conclusion \"stale\", which is not a pass"),
                 ],
+                note: None,
             },
             RequestCtx::default(),
         );
         assert!(failed.contains("gea ci logs --host h.example -R o/r --all -- -wip"), "{failed}");
         let none = snap(
-            ErrorKind::CiNoRuns { repo, target: Some("-wip".into()), sha, workflow: None },
+            ErrorKind::CiNoRuns {
+                repo,
+                target: Some("-wip".into()),
+                sha,
+                workflow: None,
+                note: None,
+            },
             RequestCtx::default(),
         );
         assert!(

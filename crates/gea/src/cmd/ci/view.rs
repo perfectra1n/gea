@@ -136,16 +136,17 @@ pub(crate) fn verdict(
             failed_run(v.run, v.failed_jobs.iter().map(|j| j.name.clone()).collect())
         })
         .collect();
-    let (target, sha) = (resolved.selector.clone(), resolved.sha.clone());
+    let (target, sha, note) =
+        (resolved.selector.clone(), resolved.sha.clone(), resolved.note.clone());
     if !failed.is_empty() {
-        return Err(Error::new(ErrorKind::CiFailed { repo, target, sha, failed }));
+        return Err(Error::new(ErrorKind::CiFailed { repo, target, sha, failed, note }));
     }
     let pending: Vec<String> = current(views)
         .filter(|v| v.run.verdict() == Verdict::Pending)
         .map(|v| workflow_file(&v.run.path).to_owned())
         .collect();
     if !pending.is_empty() {
-        return Err(Error::new(ErrorKind::CiPending { repo, target, sha, pending }));
+        return Err(Error::new(ErrorKind::CiPending { repo, target, sha, pending, note }));
     }
     Ok(())
 }
@@ -249,6 +250,10 @@ pub(crate) fn render(
     }
     if let Some(cmd) = next {
         out.push_str(&format!("\nnext: {cmd}\n"));
+        // The note about it on a line of its own, never on the command's.
+        if let Some(note) = &resolved.note {
+            out.push_str(&format!("note: {note}\n"));
+        }
     }
     out
 }

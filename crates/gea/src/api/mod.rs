@@ -488,6 +488,15 @@ fn as_sent(path: &str) -> Result<String> {
 /// before anything is sent, and quoted with its credentials masked.
 fn refuse_a_url(endpoint: &str) -> Result<()> {
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
+    // An endpoint written as a URL (a `//` before any `?`) is read whole, its query included,
+    // for an `@` after that `//`: a password may hold a `?`. An ordinary route's query is sent
+    // as typed and never quoted, so it is not read.
+    if path.contains("//") && gitea_core::types::holds_unreadable_url(endpoint) {
+        return Err(usage(
+            "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
+             takes a path on the instance, such as `gea api user`; pick the instance with --host",
+        ));
+    }
     // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
     // anywhere after a `://`, as every argument parser reads an address.
     if !gitea_core::types::written_as_address(path) {
@@ -736,6 +745,14 @@ mod tests {
         }
     }
 
+    /// No endpoint, multi-byte characters anywhere in it, panics the URL refusal.
+    #[test]
+    fn no_endpoint_text_panics_the_url_refusal() {
+        for text in crate::args::unicode_samples() {
+            let _ = refuse_a_url(&text);
+        }
+    }
+
     /// Bug this prevents: `gea api https://user:pass@host/api/v1/user` sent as the path
     /// `/api/v1/https://user:pass@host/…` to the configured host, and the password printed back
     /// in the connection failure. A URL is refused before anything is sent, quoted masked.
@@ -749,14 +766,28 @@ mod tests {
             "<https://user:pass@forge.test/api/v1/user>",
             "(https://user:pass@h/user)",
             "\"//user:pass@h/user\"",
+            "https://user:my p/ss@forge.test/api/v1/user",
+            // A password with a `?` in it, which a path read up to the `?` cuts short.
+            "https://user:p?ss@forge.test/api/v1/user",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");
-            assert!(!e.to_string().contains("pass@"), "{url}: {e}");
+            let said = e.to_string();
+            assert!(
+                !said.contains("pass@") && !said.contains("user:") && !said.contains("ss@"),
+                "{url}: {e}"
+            );
             assert!(e.to_string().contains("--host"), "{url}: {e}");
         }
         // A query may carry a URL as a value; the path is what must not be one.
-        for path in ["user", "/user", "repos/o/r/issues?next=https://h/x"] {
+        for path in [
+            "user",
+            "/user",
+            "repos/o/r/issues?next=https://h/x",
+            // A query is sent as typed, never quoted, whatever it holds: an ordinary route's is
+            // not read for an address.
+            "repos/o/r/hooks?url=https://ci.example/x&email=ops@corp.org",
+        ] {
             refuse_a_url(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         }
     }

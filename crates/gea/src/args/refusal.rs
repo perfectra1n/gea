@@ -17,17 +17,50 @@ use gitea_core::error::usage;
 use gitea_core::http::redact;
 use gitea_core::{Error, ErrorKind};
 
+/// What a refusal shows in place of a typed value holding an address with an `@` after a `//`
+/// ([`gitea_core::types::holds_unreadable_url`]), which it does not quote.
+pub const WITHHELD: &str = gitea_core::types::WITHHELD_VALUE;
+
 /// Why a value parser refused a value: a usage error's message, naming what to write instead.
+///
+/// The typed value, not the message, decides whether it may be quoted: a refusal built knowing
+/// it ([`Refusal::quoting`], [`Refusal::unquotable`]) has already left out one that may hide a
+/// password, and is kept whole; any other is replaced at the clap boundary
+/// ([`Refusal::of_clap`]) when clap's raw value is such an address.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal(String);
+pub struct Refusal(String, Typed);
+
+/// Whether a [`Refusal`] was built knowing the value it refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Typed {
+    /// Built with the value in hand, and quoting it only when it may be quoted.
+    Checked,
+    /// Built from a message alone.
+    Unchecked,
+}
 
 impl Refusal {
     /// A refusal with this message, every address it quotes masked broadly
-    /// ([`gitea_core::types::masked_text`]), so none can echo a password back. The way a refusal
-    /// is made everywhere but in an argument parser that must quote a name as typed, which uses
-    /// [`Refusal::echoing`].
+    /// ([`gitea_core::types::masked_text`]), for display. A parser that quotes the value it was
+    /// given builds its refusal with [`Refusal::quoting`] instead, which leaves the value out
+    /// when no masking of it can be sure.
     pub fn new(message: impl Into<String>) -> Self {
-        Self(gitea_core::types::masked_text(&message.into()))
+        Self(gitea_core::types::masked_text(&message.into()), Typed::Unchecked)
+    }
+
+    /// A refusal whose message a parser composed knowing the value it refuses, and leaving it
+    /// out: kept whole wherever it is reported, whatever the value.
+    pub fn withholding(message: impl Into<String>) -> Self {
+        Self(Self::new(message).0, Typed::Checked)
+    }
+
+    /// The refusal of `raw` with the message `message` makes of what to show for it: `raw` as
+    /// typed (masked broadly, as [`Refusal::new`] masks), or [`WITHHELD`] when it holds an
+    /// address with an `@` after a `//`, which may hide a password in more shapes than any
+    /// masking tells apart. The one way a parser quotes what it was given.
+    pub fn quoting(raw: &str, message: impl FnOnce(&str) -> String) -> Self {
+        let shown = if gitea_core::types::holds_unreadable_url(raw) { WITHHELD } else { raw };
+        Self(Self::new(message(shown)).0, Typed::Checked)
     }
 
     /// A refusal with this message passed through [`gitea_core::types::echoed`], which masks
@@ -35,7 +68,39 @@ impl Refusal {
     /// masked broadly, as [`Refusal::new`] masks, a name such as `alice:deps@v2/bump~` would be
     /// hidden from the person who has to fix it. Only the argument parsers quote a name so.
     pub(in crate::args) fn echoing(message: impl Into<String>) -> Self {
-        Self(gitea_core::types::echoed(&message.into()))
+        Self(gitea_core::types::echoed(&message.into()), Typed::Unchecked)
+    }
+
+    /// The refusal of a value holding an address with an `@` after its `://` (or a leading
+    /// `//`), which may hide a password in more shapes than any masking tells apart: `None` for
+    /// any other value. It does not quote the value. The one check every parser that quotes
+    /// what it was given makes first ([`gitea_core::types::holds_unreadable_url`]).
+    pub fn unquotable(raw: &str, what: &str) -> Option<Self> {
+        gitea_core::types::holds_unreadable_url(raw).then(|| {
+            let refused = Self::new(format!(
+                "that value is not {what}: it holds an address with an '@', which may hide a \
+                 password"
+            ));
+            Self(refused.0, Typed::Checked)
+        })
+    }
+
+    /// Any other clap error (an argument no command takes, a missing value) that would quote a
+    /// value holding an address with an `@`: a refusal that does not, for clap's own rendering
+    /// would print it whole. `None` when clap quotes nothing of the kind.
+    pub fn unquotable_in_clap(e: &clap::Error) -> Option<Self> {
+        let unsafe_ = |s: &str| gitea_core::types::holds_unreadable_url(s);
+        let quotes = e.context().any(|(_, value)| match value {
+            ContextValue::String(s) => unsafe_(s),
+            ContextValue::Strings(all) => all.iter().any(|s| unsafe_(s)),
+            _ => false,
+        });
+        quotes.then(|| {
+            Self::new(
+                "an argument holds an address with an '@', which may hide a password, and is not \
+                 one this command takes as it stands; see --help",
+            )
+        })
     }
 
     /// The refusal behind a clap error, when a value parser of ours is what clap is reporting.
@@ -50,8 +115,29 @@ impl Refusal {
     /// clap's reworded to name the argument and what it takes. `None` when clap refused something
     /// other than a value (an unknown flag, a missing argument, `--help`).
     pub fn of_clap(e: &clap::Error) -> Option<Self> {
+        // A value holding an address with an `@`, whichever parser refused it: unquoted, unless
+        // the parser's own refusal already quotes no address.
+        let unquotable = context_str(e, ContextKind::InvalidValue)
+            .filter(|v| gitea_core::types::holds_unreadable_url(v))
+            .map(|_| {
+                let arg = context_str(e, ContextKind::InvalidArg).unwrap_or("this argument");
+                Self::new(format!(
+                    "{arg} does not take that value: it holds an address with an '@', which may \
+                     hide a password"
+                ))
+            });
         if let Some(ours) = Self::in_clap(e) {
-            return Some(ours.clone());
+            // Ours stands when the raw value may be quoted, or when it was built knowing that
+            // value (and so left it out); else it may quote it, and is replaced.
+            return Some(match unquotable {
+                Some(unquotable) if ours.1 == Typed::Unchecked => unquotable,
+                _ => ours.clone(),
+            });
+        }
+        if let Some(unquotable) = unquotable
+            && matches!(e.kind(), ClapKind::ValueValidation | ClapKind::InvalidValue)
+        {
+            return Some(unquotable);
         }
         match e.kind() {
             // clap names no argument for this one; neither can its rewording.
@@ -149,7 +235,12 @@ where
     T: FromStr,
     T::Err: fmt::Display,
 {
-    s.parse().map_err(|e: T::Err| Refusal::new(e.to_string()))
+    // A value refused is quoted in the refusal unless it holds an address with an `@`: then
+    // not at all. One the type takes (a repository URL whose credentials it drops) is taken.
+    s.parse().map_err(|e: T::Err| {
+        Refusal::unquotable(s, "what this argument takes")
+            .unwrap_or_else(|| Refusal::new(e.to_string()))
+    })
 }
 
 impl fmt::Display for Refusal {
@@ -205,6 +296,42 @@ mod tests {
         assert!(!said.contains("s3cret"), "{said}");
         let kept = "alice:deps@v2/bump~ is not a branch";
         assert_eq!(Refusal::echoing(kept).to_string(), kept);
+    }
+
+    /// A parser quotes what it was given through [`Refusal::quoting`], which leaves out a
+    /// value holding an address with an `@` after a `//`, and keeps the rest of the message.
+    #[test]
+    fn a_refusal_quoting_its_value_leaves_out_one_that_may_hide_a_password() {
+        let no_good = |shown: &str| format!("{shown:?} is no good; write it as https://h/o");
+        for raw in ["x=//ada:my p/ss@h/o", "see //ada:my long s3cret@forge.test/o/r"] {
+            let said = Refusal::quoting(raw, no_good).to_string();
+            assert_eq!(said, no_good(WITHHELD), "{raw}");
+        }
+        assert_eq!(Refusal::quoting("a..b", no_good).to_string(), no_good("a..b"));
+        // A message alone is masked for display, never replaced.
+        let git = "\"x//y\" is not a valid branch or tag name: it contains '..', '//' or '@{'";
+        assert_eq!(Refusal::new(git).to_string(), git);
+    }
+
+    #[test]
+    fn only_the_typed_value_decides_whether_a_refusal_quotes_it() {
+        let said = |argv: &[&str]| {
+            let words: Vec<std::ffi::OsString> =
+                std::iter::once("gea").chain(argv.iter().copied()).map(Into::into).collect();
+            match crate::cli::Parsed::from_argv(&words) {
+                Err(crate::exit::Fail::Run(e)) => e.to_string(),
+                _ => panic!("{argv:?} was not refused as gea's usage error"),
+            }
+        };
+        let git = "is not a valid branch or tag name: it contains '..', '//' or '@{'";
+        assert_eq!(said(&["pr", "create", "--base", "a..b"]), format!("\"a..b\" {git}"));
+        assert_eq!(said(&["pr", "create", "--base", "x//y"]), format!("\"x//y\" {git}"));
+        assert_eq!(said(&["branch", "create", "a..b"]), format!("\"a..b\" {git}"));
+        assert_eq!(
+            said(&["repo", "migrate", "https://h/a/b", "--lfs", "--lfs-endpoint", "ssh://git@h/x"]),
+            "LFS is served over http or https, so --lfs-endpoint is written https://host/path, \
+             not that value (not shown: an address in it may hide a password)"
+        );
     }
 
     fn refuse(_: &str) -> Result<String, Refusal> {
@@ -327,7 +454,10 @@ mod tests {
         ];
         for s in said {
             assert!(!s.contains("S3cr") && !s.contains("tZq9"), "{s}");
-            assert!(s.contains("<redacted>@h/o/r"), "{s}");
+            // Quoted masked, or, by clap's refusals of a value with an `@` after its `://`,
+            // not quoted at all.
+            let unquoted = s.contains("holds an address with an '@'") && !s.contains("h/o/r");
+            assert!(unquoted || s.contains("<redacted>@h/o/r"), "{s}");
         }
     }
 

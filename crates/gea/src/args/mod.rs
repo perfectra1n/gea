@@ -61,8 +61,166 @@ pub use vocab::{
 pub use when::{CalendarDay, Deadline, DueDay, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
+/// Text around and inside an address, with multi-byte characters (curly quotes, arrows, `é`,
+/// an emoji) at every boundary, for the tests that no argument panics its parser.
+#[cfg(test)]
+pub(crate) fn unicode_samples() -> Vec<String> {
+    let marks = ["", "\u{201c}", "\u{201d}", "\u{2192}", "\u{e9}", "\u{1f600}", "\u{2019}"];
+    let shapes = [
+        "https://ada:s3cret@forge.test/o/r/pulls/1#issuecomment-2",
+        "x://y",
+        "://",
+        "a:b@c/d/e",
+        "https://h/o/r/@x",
+        "//ada:pw@h/o",
+        "o/r:branch",
+        "#3",
+        "ci.yml",
+    ];
+    let mut out = Vec::new();
+    for shape in shapes {
+        for mark in marks {
+            out.push(format!("{mark}{shape}{mark}"));
+        }
+        for (i, _) in shape.char_indices().chain([(shape.len(), ' ')]) {
+            for mark in marks {
+                out.push(format!("{}{mark}{}", &shape[..i], &shape[i..]));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: an address whose password holds spaces refused with the value quoted,
+    /// the masking unable to tell where the password ends, so part of it was printed. A value
+    /// holding an address that cannot be read safely is refused unquoted, by every parser.
+    #[test]
+    fn no_parser_quotes_an_address_it_cannot_read() {
+        for text in [
+            "https://ada:my long s3cret@forge.test/o/r/pulls/1",
+            "o/r:https://ada:my long s3cret@forge.test/x",
+            "see https://ada:my long s3cret@forge.test/o/r/ci.yml",
+            "https://ada:my long s3cret@forge.test/o/r/pulls/1#issuecomment-2",
+        ] {
+            let said: Vec<String> = [
+                text.parse::<super::PrSelector>().err().map(|e| e.to_string()),
+                text.parse::<crate::cmd::ci::target::Target>().err().map(|e| e.to_string()),
+                text.parse::<crate::cmd::browse::Target>().err().map(|e| e.to_string()),
+                super::refname::head_branch(text).err().map(|e| e.to_string()),
+                super::refname::branch(text).err().map(|e| e.to_string()),
+                crate::cmd::workflow::workflow_arg(text).err().map(|e| e.to_string()),
+                crate::cmd::workflow::workflow_file_arg(text).err().map(|e| e.to_string()),
+                crate::cmd::pr::threads::CommentRef::parse(text).err().map(|e| e.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert!(!said.is_empty(), "{text}: nothing refused it");
+            for e in said {
+                assert!(!e.contains("s3cret") && !e.contains("long"), "{text}: {e}");
+            }
+        }
+    }
+
+    /// Bug this prevents: an address with an `@` after its `://` that a finer reading took for
+    /// no userinfo (`https://ada:2024#Winter@…`, a fragment to a parser) or quoted in part. Any
+    /// value with a `://` (or starting `//`) and an `@` after it is refused by every argument
+    /// parser, unquoted, a pull request URL with a userinfo included.
+    #[test]
+    fn every_parser_refuses_an_address_with_an_at_unquoted() {
+        for text in [
+            "https://ada:my p/ss@forge.test/o/r",
+            "x=https://ada:2024#Winter@forge.test/o/r",
+            "https://ada:s3cret@forge.test/o/r/pulls/1",
+            "//ada:s3cret@forge.test/o/r/pulls/1",
+            "https://forge.test/o/r/pulls/1#issuecomment-2@x",
+            "//ada:my p/ss@forge.test/o/r x://y",
+            // Wherever the `//` stands: after `x=`, mid-text, in punctuation.
+            "x=//ada:my p/ss@h/o",
+            "see //ada:my long s3cret@forge.test/o/r",
+            "o/r:(//ada:my p/ss@h/x)",
+        ] {
+            let said = [
+                ("pr", text.parse::<super::PrSelector>().err().map(|e| e.to_string())),
+                ("ci", text.parse::<crate::cmd::ci::target::Target>().err().map(|e| e.to_string())),
+                ("browse", text.parse::<crate::cmd::browse::Target>().err().map(|e| e.to_string())),
+                ("--head", super::refname::head_branch(text).err().map(|e| e.to_string())),
+                (
+                    "workflow file",
+                    crate::cmd::workflow::workflow_file_arg(text).err().map(|e| e.to_string()),
+                ),
+                (
+                    "comment",
+                    crate::cmd::pr::threads::CommentRef::parse(text).err().map(|e| e.to_string()),
+                ),
+                ("--base", super::refname::branch(text).err().map(|e| e.to_string())),
+                ("ref", text.parse::<super::RefName>().err().map(|e| e.to_string())),
+                (
+                    "an id",
+                    super::refusing::<gitea_core::types::ids::IssueIndex>(text)
+                        .err()
+                        .map(|e| e.to_string()),
+                ),
+            ];
+            for (parser, e) in said {
+                let e = e.unwrap_or_else(|| panic!("{parser} took {text:?}"));
+                assert!(e.contains("holds an address with an '@'"), "{parser} {text}: {e}");
+                for secret in ["forge.test", "my p", "s3cret", "2024", "h/o", "h/x"] {
+                    assert!(!e.contains(secret), "{parser} {text}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Bug this prevents: a value clap refused, through any parser, ours or clap's own, or as
+    /// an argument no command takes, printed back with an address's password in it. Every such
+    /// refusal of a value with an `@` after a `://` is unquoted.
+    #[test]
+    fn no_refused_command_line_quotes_an_address_with_an_at() {
+        let text = "https://ada:my p/ss@forge.test/o/r";
+        for argv in [
+            &["pr", "create", "--base", text][..],
+            &["issue", "list", "--limit", text],
+            &["issue", "view", text],
+            &["pr", "list", "--state", text],
+            &["label", "create", "x", "--color", text],
+            &["repo", "migrate", text],
+            &["pr", "view", "1", text],
+            &["release", "view", text],
+            &["issue", "create", "--title", "t", "--deadline", text],
+        ] {
+            let words: Vec<std::ffi::OsString> =
+                std::iter::once("gea").chain(argv.iter().copied()).map(Into::into).collect();
+            let said = match crate::cli::Parsed::from_argv(&words) {
+                Ok(_) => continue,
+                Err(crate::exit::Fail::Run(e)) => {
+                    gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never)
+                }
+                Err(crate::exit::Fail::Clap(e)) => e.render().to_string(),
+            };
+            assert!(!said.contains("my p") && !said.contains("forge.test"), "{argv:?}: {said}");
+        }
+    }
+
+    /// Bug this prevents: a multi-byte character just before a `://` in an argument
+    /// (`\u{201c}https://…`) panicking the parser that read it. Every parser that reads an
+    /// argument as a possible address takes every text without a panic.
+    #[test]
+    fn no_argument_text_panics_its_parser() {
+        for text in super::unicode_samples() {
+            let _ = text.parse::<super::PrSelector>();
+            let _ = text.parse::<crate::cmd::ci::target::Target>();
+            let _ = text.parse::<crate::cmd::browse::Target>();
+            let _ = super::refname::head_branch(&text);
+            let _ = super::refname::branch(&text);
+            let _ = crate::cmd::workflow::workflow_arg(&text);
+            let _ = crate::cmd::workflow::workflow_file_arg(&text);
+            let _ = crate::cmd::pr::threads::CommentRef::parse(&text);
+        }
+    }
+
     /// Whether the flag `--long` on the leaf at `path` accepts a value nobody has heard of.
     fn accepts_unknown(path: &[&str], long: &str) -> bool {
         let mut cmd = crate::cli::command();

@@ -32,7 +32,44 @@ fn resolved(selector: Option<&str>) -> Resolved {
         sha: SHA.parse().expect("a whole commit id"),
         label: "PR #2626 (renovate/zip-9.x)".into(),
         selector: selector.map(str::to_owned),
+        note: None,
         host: gitea_core::config::HostKey::parse("git.example.org").expect("a host"),
+    }
+}
+
+/// A hint pinned to a commit says so beside it, on the `next:` line, as it is printed: the
+/// command stays pasteable, and the note is outside it.
+#[test]
+fn a_pinned_hint_says_so_beside_it() {
+    let note = "pinned to commit f36d1a7; pushes to the branch are not followed";
+    let r = Resolved { note: Some(note.into()), ..resolved(Some(SHA)) };
+    let out =
+        view::render(&r, &[], &testing::term(), Some(&hint("logs", &r, &GlobalOpts::default())));
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines.iter().position(|l| l.starts_with("next: ")).expect("a next line");
+    assert_eq!(lines[at], format!("next: gea ci logs {SHA} --host git.example.org"));
+    assert_eq!(lines.get(at + 1).copied(), Some(&*format!("note: {note}")), "{out}");
+    assert!(!out.lines().next().unwrap_or_default().contains("pinned"), "{out}");
+}
+
+/// And the advice of the errors that end `gea ci` (a red or a pending commit, no run at all)
+/// carries the same note beside each of its commands.
+#[test]
+fn a_pinned_target_s_errors_say_so_beside_their_advice() {
+    let note = "pinned to commit f36d1a7; pushes to the branch are not followed";
+    let r = Resolved { note: Some(note.into()), ..resolved(Some(SHA)) };
+    let g = GlobalOpts::default();
+    let runs = [run(1, "ci.yml", "completed", "failure")];
+    let views = red_views(&runs);
+    let red = rendered(&view::verdict(&r, &views, repo_flag(&r, &g, FollowUp::Ci)).unwrap_err());
+    let none = rendered(&no_runs_error(&r, &g, None));
+    for out in [red, none] {
+        // On a line of its own, never on a command's.
+        assert!(
+            out.lines().filter(|l| l.contains("gea ci ")).all(|l| !l.contains("pinned")),
+            "{out}"
+        );
+        assert!(out.lines().any(|l| l.trim() == format!("note: {note}")), "{out}");
     }
 }
 
@@ -934,7 +971,9 @@ async fn watch_waits_for_runs_to_appear_then_gives_up() {
     // commit no workflow ever ran on, because an empty selection exited 0.
     let err = appeared(&runs, &resolved(Some("main")), &GlobalOpts::default(), None).unwrap_err();
     assert_eq!(err.exit_code(), 8);
-    let ErrorKind::CiNoRuns { repo, target, sha, workflow } = err.kind() else { panic!("{err:?}") };
+    let ErrorKind::CiNoRuns { repo, target, sha, workflow, .. } = err.kind() else {
+        panic!("{err:?}")
+    };
     assert_eq!(
         (repo, target.as_deref(), sha.as_str(), workflow),
         (&None, Some("main"), SHA, &None)
@@ -1099,12 +1138,18 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
     assert_eq!(said[0], "reran failed jobs of lint.yml (run 6445)");
     assert!(said[1].starts_with("skipped none.yml (run 6447): "), "{said:?}");
     assert!(said[2].starts_with("skipped odd.yml (run 6446): "), "{said:?}");
-    let err = reruns.into_result(&resolved(None), None).unwrap_err();
+    // For a target pinned to a commit, the retry carries the note beside it.
+    let note = "pinned to commit f36d1a7; pushes to the branch are not followed";
+    let pinned = Resolved { note: Some(note.into()), ..resolved(Some(SHA)) };
+    let err = reruns.into_result(&pinned, None).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
     let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
     assert_eq!((failed.len(), *total), (1, 2), "{err}");
     let text = rendered(&err);
     assert_eq!(text.matches("ci.yml (run 6442)").count(), 1, "{text}");
+    let retry = text.lines().find(|l| l.contains("gea ci rerun")).expect("a retry");
+    assert!(!retry.contains("pinned"), "{text}");
+    assert!(text.lines().any(|l| l.trim() == format!("note: {note}")), "{text}");
 }
 
 /// Bug this prevents: a refusal said as it happened, then lost when a refused token stopped

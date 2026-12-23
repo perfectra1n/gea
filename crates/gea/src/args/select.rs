@@ -60,6 +60,15 @@ impl FromStr for PrSelector {
     /// that is not one (`0`, `-3`, too large), with the number's own reason; and an address that
     /// names no pull request (an issue's URL, a repository's, `USER:PASS@HOST/…`), named masked.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // An address with an `@` after its `://`, a pull request URL's userinfo included, is
+        // refused unquoted: what it hides cannot be told.
+        if gitea_core::types::holds_unreadable_url(s) {
+            return Err(super::Refusal::withholding(
+                "that value is not a pull request: it holds an address with an '@', which may \
+                 hide a password; pass its https://HOST/OWNER/NAME/pulls/N URL without one, its \
+                 number, or its branch",
+            ));
+        }
         // Only the echo is masked; a branch is looked up as typed.
         let mut typed = gitea_core::types::echoed(s);
         // A URL quoted in the punctuation it was pasted with (`<https://…/pulls/42>`) is the URL
@@ -131,10 +140,6 @@ mod tests {
         for (raw, kept) in [
             ("<https://forge.test/o/r/pulls/42>", "https://forge.test/o/r/pulls/42"),
             ("(//forge.test/o/r/pulls/42),", "//forge.test/o/r/pulls/42"),
-            (
-                "\"https://u:s3cret@forge.test/o/r/pulls/42\"",
-                "https://<redacted>@forge.test/o/r/pulls/42",
-            ),
         ] {
             let sel = raw.parse::<PrSelector>().unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert!(matches!(sel.named, PrRef::Url(_)), "{raw}: {sel:?}");
@@ -175,8 +180,9 @@ mod tests {
         // is masked.
         let sel = "alice:deps@v2/bump".parse::<PrSelector>().unwrap();
         assert_eq!(sel.as_str(), "alice:deps@v2/bump");
-        let sel = "https://ada:s3cret@forge.test/o/r/pulls/3".parse::<PrSelector>().unwrap();
-        assert!(!sel.as_str().contains("s3cret"), "{}", sel.as_str());
+        // A URL with a userinfo is refused, unquoted.
+        let e = "https://ada:s3cret@forge.test/o/r/pulls/3".parse::<PrSelector>().unwrap_err();
+        assert!(!e.to_string().contains("s3cret") && !e.to_string().contains("forge.test"), "{e}");
         assert!("ada:s3cret@forge.test/o/r/@x".parse::<PrSelector>().is_err());
         // An address that names no pull request is no branch: refused, and named masked.
         for raw in [

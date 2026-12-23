@@ -1444,6 +1444,15 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The runs that failed, one entry per workflow.
         failed: Vec<FailedRun>,
+        /// What to say about the advice commands, on a line of its own under them: that a
+        /// command naming a commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
+        note: Option<String>,
     },
     /// `gea doctor` found at least one check that failed. The report, with each check's fix, is
     /// already on stdout; this carries the exit code (1, as for failed status checks) and says
@@ -1471,6 +1480,15 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The workflow files whose runs are still queued or in progress.
         pending: Vec<String>,
+        /// What to say about the advice commands, on a line of its own under them: that a
+        /// command naming a commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
+        note: Option<String>,
     },
     /// Gitea Actions produced no run at all for one commit, and `gea ci watch` gave up waiting
     /// for one to appear.
@@ -1494,6 +1512,15 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The workflow file the user restricted to with `--workflow`, if any.
         workflow: Option<String>,
+        /// What to say about the advice commands, on a line of its own under them: that a
+        /// command naming a commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
+        note: Option<String>,
     },
     /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
     /// failed.
@@ -1669,6 +1696,15 @@ pub enum ErrorKind {
         failed: Vec<(String, StepFailure)>,
         total: usize,
         retry: Option<render::Command>,
+        /// What to say about `retry`, on a line of its own under it: that a command naming a
+        /// commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
+        retry_note: Option<String>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
     /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
@@ -2299,9 +2335,15 @@ mod tests {
             target: Some("42".into()),
             sha: ("f36d1a7".repeat(5) + "ab0de").parse().expect("a whole commit id"),
             failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
+            note: None,
         };
-        let pending =
-            ErrorKind::CiPending { repo: None, target: None, sha: full_sha(), pending: vec![] };
+        let pending = ErrorKind::CiPending {
+            repo: None,
+            target: None,
+            sha: full_sha(),
+            pending: vec![],
+            note: None,
+        };
         assert_eq!(failed.exit_code(), 1);
         assert_eq!(pending.exit_code(), 8);
         assert!(!failed.is_transient() && !pending.is_transient());
@@ -2316,6 +2358,7 @@ mod tests {
             target: Some("main".into()),
             sha: full_sha(),
             workflow: None,
+            note: None,
         };
         assert_eq!(none.exit_code(), 8);
         assert!(!none.is_transient());
@@ -2404,8 +2447,14 @@ mod tests {
                     ("t".to_owned(), why)
                 })
                 .collect();
-            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: None })
-                .exit_code()
+            Error::new(ErrorKind::TargetsFailed {
+                phase,
+                failed,
+                total: 3,
+                retry: None,
+                retry_note: None,
+            })
+            .exit_code()
         };
         for phase in [TargetsPhase::Check, TargetsPhase::Act] {
             assert_eq!(failed(phase, &[5, 5, 5]), 5, "{phase:?}");
