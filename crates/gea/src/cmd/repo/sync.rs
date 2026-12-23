@@ -37,8 +37,8 @@ use crate::runtime::Runtime;
 Update a fork from its source repository.
 
 Without a destination, fetches and fast-forwards the current checkout.
--f resets a branch that has diverged, giving up its commits that a remote has;
-it refuses, naming them, when any exist only in this clone.
+-f resets a branch that has diverged; commits only it has are first set aside as
+refs/gea/kept/<branch>, and named with how to have them back.
 
 With a destination, asks Gitea to sync that fork. That is a fast-forward only,
 unless --merge allows a merge commit when the fork has diverged. Server-side
@@ -62,8 +62,8 @@ pub struct Args {
     #[arg(short = 's', long, value_name = "OWNER/NAME")]
     pub source: Option<RepoArg>,
 
-    /// Reset a diverged local branch instead of refusing, unless it has commits no remote has.
-    /// The long form is the global `--force`, which means something else, so only `-f` here
+    /// Reset a diverged local branch instead of refusing, setting aside what only it has. The
+    /// long form is the global `--force`, which means something else, so only `-f` here
     #[arg(short = 'f')]
     pub force: bool,
 
@@ -179,10 +179,10 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
 ///
 /// Not forced, `<branch>:<branch>` updates the local ref, and git refuses one that would not
 /// fast-forward, or one checked out in another worktree. Forced, over a branch that exists, the
-/// remote's tip is fetched and checked first: nothing on the branch only this clone has
-/// ([`refuse_to_lose`]), and no worktree has it. Then the branch is moved to exactly that tip,
-/// and only from where it was read (`update-ref`'s compare-and-swap): a second, forced fetch would
-/// write whatever the remote had by then, checked or not.
+/// remote's tip is fetched, what only the branch has set aside ([`support::set_aside`]), and no
+/// worktree may have it. Then the branch is moved to exactly that tip, and only from where it was
+/// read (`update-ref`'s compare-and-swap): a second, forced fetch would write whatever the remote
+/// had by then, checked or not.
 fn update_elsewhere(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<()> {
     let full = format!("refs/heads/{branch}");
     if force && let Some(old) = git.ref_id(&full)? {
@@ -195,7 +195,7 @@ fn update_elsewhere(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -
         }
         let tip = support::fetch_remote_tip(git, remote, branch, false)?
             .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
-        refuse_to_lose(git, remote, branch, &tip)?;
+        support::set_aside(git, branch, &tip)?;
         return git.update_ref(&full, &tip, Some(&old));
     }
     git.fetch(
@@ -243,15 +243,12 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     if !force {
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
-             rebase them yourself with `{}`, or pass -f to reset {branch} to {target}: -f gives \
-             up only commits a remote already has, and those only this clone has must be pushed \
-             or kept on another branch (`{}`) first",
+             rebase them yourself with `{}`, or pass -f to reset {branch} to {target}: what only \
+             {branch} has is then set aside as {}/{branch}, to have back with `git branch`",
             support::git_hint(&["rebase", &target]),
-            support::git_hint(&["branch", "NAME", branch])
+            support::KEPT
         )));
     }
-    // `-f` moves the branch off commits it has; never off ones that exist nowhere else.
-    refuse_to_lose(git, remote, branch, &tip)?;
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
     // history, and nobody types `-f` meaning "and also delete the file I am editing".
     let dirty = git.porcelain_status()?;
@@ -262,16 +259,13 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
             dirty
         )));
     }
+    // What only this branch has is kept aside before the reset.
+    support::set_aside(git, branch, &tip)?;
     // `--no-track`: a fork clone's branch tracks the fork; `-B` from `upstream/main` would make
     // it track the parent, and the next `git push` go there.
     let reset = Checkout::new_branch(branch).from_point(&tip).forced(true).no_track();
     support::in_the_way(git.checkout(&reset), "checkout")?;
     Ok(format!("Reset {branch} to {target}"))
-}
-
-/// [`support::refuse_to_lose`] for a sync: `branch` to `remote`'s.
-fn refuse_to_lose(git: &dyn GitCtx, remote: &str, branch: &str, tip: &str) -> Result<()> {
-    support::refuse_to_lose(git, branch, tip, &format!("{remote}/{branch}"), "sync again")
 }
 
 /// No remote in this checkout points at `base`.
@@ -346,31 +340,20 @@ mod tests {
         use gitea_core::context::git::GitCli;
         let (_scratch, clone) = ahead_of_upstream();
         let git = GitCli::in_dir(&clone);
-        let tip = |b: &str| git.ref_id(&format!("refs/heads/{b}")).unwrap();
-        let (main, topic) = (tip("main"), tip("topic"));
-
-        let e = update_elsewhere(&git, "upstream", "topic", true).expect_err("refused");
-        assert_eq!(e.exit_code(), 2);
-        let said = e.to_string();
-        assert!(said.contains("lose 1 commit(s) no remote has"), "{said}");
-        assert!(said.contains("only here on topic"), "{said}");
-        testing::assert_pasteable(&said);
-        assert_eq!(tip("topic"), topic, "topic is where it was");
-
-        let e = move_branch(&git, "upstream", "main", true).expect_err("refused");
-        assert!(e.to_string().contains("only here on main"), "{e}");
-        assert_eq!(tip("main"), main, "main is where it was");
-
-        // Once a remote has them, -f gives them up as it says.
-        assert!(sh(&clone, &["update-ref", "refs/remotes/fork/topic", "topic"]));
-        update_elsewhere(&git, "upstream", "topic", true).expect("nothing only here");
-        assert_ne!(tip("topic"), topic);
+        let tip = |r: &str| git.ref_id(r).unwrap();
+        let (main, topic) = (tip("refs/heads/main"), tip("refs/heads/topic"));
+        // -f does what it says, and what only the branch had is set aside, not lost.
+        update_elsewhere(&git, "upstream", "topic", true).expect("reset");
+        assert_ne!(tip("refs/heads/topic"), topic, "topic moved");
+        assert_eq!(tip("refs/gea/kept/topic"), topic, "its old tip is kept");
+        move_branch(&git, "upstream", "main", true).expect("reset");
+        assert_ne!(tip("refs/heads/main"), main, "main moved");
+        assert_eq!(tip("refs/gea/kept/main"), main, "its old tip is kept");
     }
 
-    /// Bug this prevents: the refusal of a diverged sync saying `-f` resets the branch "and
-    /// loses" its commits, though `-f` gives up only commits a remote already has and refuses
-    /// over the rest. It says so, and that commits only this clone has are pushed or kept on a
-    /// branch first.
+    /// The refusal of a diverged sync says what `-f` does: resets the branch, setting aside the
+    /// commits only it has where they can be had back; never "push them first", which a fork's
+    /// rebased branch cannot.
     #[test]
     fn the_diverged_refusal_says_what_f_gives_up() {
         use gitea_core::context::git::GitCli;
@@ -378,25 +361,23 @@ mod tests {
         let said = move_branch(&GitCli::in_dir(&clone), "upstream", "main", false)
             .expect_err("diverged")
             .to_string();
-        assert!(said.contains("-f gives up only commits a remote already has"), "{said}");
-        assert!(said.contains("git branch NAME"), "{said}");
-        assert!(!said.contains("and lose them"), "{said}");
+        assert!(said.contains("refs/gea/kept/main"), "{said}");
+        assert!(!said.contains("push") && !said.contains("and lose them"), "{said}");
     }
 
-    /// Bug this prevents: the refusal's own advice (`git branch NAME refs/heads/topic`) not
-    /// letting the sync through, because a commit another local branch or a tag holds still
-    /// counted as one that would be lost. Kept on a branch or a tag, it is not.
+    /// Bug this prevents: a commit another local branch or a tag holds counted as one only the
+    /// branch has, and set aside for nothing. Kept on a branch or a tag, it is not.
     #[test]
-    fn a_commit_kept_on_another_branch_or_a_tag_lets_a_forced_sync_through() {
+    fn a_commit_kept_on_another_branch_or_a_tag_is_not_set_aside() {
         use gitea_core::context::git::GitCli;
         let (_scratch, clone) = ahead_of_upstream();
         let git = GitCli::in_dir(&clone);
-        update_elsewhere(&git, "upstream", "topic", true).expect_err("only here");
         assert!(sh(&clone, &["branch", "keep", "refs/heads/topic"]));
-        update_elsewhere(&git, "upstream", "topic", true).expect("kept on another branch");
-        move_branch(&git, "upstream", "main", true).expect_err("main's is only on main");
         assert!(sh(&clone, &["tag", "kept", "refs/heads/main"]));
+        update_elsewhere(&git, "upstream", "topic", true).expect("kept on another branch");
         move_branch(&git, "upstream", "main", true).expect("kept on a tag");
+        assert!(!sh(&clone, &["rev-parse", "-q", "--verify", "refs/gea/kept/topic"]));
+        assert!(!sh(&clone, &["rev-parse", "-q", "--verify", "refs/gea/kept/main"]));
     }
 
     /// Bug this prevents: `repo sync` in a work tree stopped half-way through a merge advising

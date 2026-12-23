@@ -215,29 +215,39 @@ pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String
     git.commits_only_in(&full, &[tip, &not_itself, "--branches", "--tags", "--remotes"])
 }
 
-/// Refuse to move `branch` by force to `tip` (which is `target`, as a message names it) while it
-/// has commits nothing else holds ([`unpushed`]): `-f` gives up commits a remote, another branch
-/// or a tag still has, never ones that exist only on `branch`. Named, with the two ways to keep
-/// them; `again` is what to do once they are kept (`sync again`). Shared by `repo sync -f` and
+/// Where `-f` sets aside a branch's old tip before moving it ([`set_aside`]).
+pub const KEPT: &str = "refs/gea/kept";
+
+/// Before `-f` moves `branch` to `tip`: when it has commits nothing else holds ([`unpushed`]),
+/// a pull request's author rebased and force-pushed, say, keep its old tip under
+/// `refs/gea/kept/<branch>` (with `-2`, `-3`… beside one already there for another commit, never
+/// over it), and say so on stderr: how many, the old tip, and the `git branch` that has them
+/// back. `-f` keeps its meaning, a reset, and nothing is lost. Shared by `repo sync -f` and
 /// `pr checkout -f`.
-pub fn refuse_to_lose(
-    git: &dyn GitCtx,
-    branch: &str,
-    tip: &str,
-    target: &str,
-    again: &str,
-) -> Result<()> {
+pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<()> {
     let only_here = unpushed(git, branch, tip)?;
-    if only_here.is_empty() {
+    let Some(old) = git.ref_id(&format!("refs/heads/{branch}"))?.filter(|_| !only_here.is_empty())
+    else {
         return Ok(());
-    }
-    Err(super::usage(format!(
-        "-f would move {branch} to {target} and lose {} commit(s) no remote has: {}; push them \
-         first, or keep them on another branch with `{}`, then {again}",
+    };
+    let mut n = 1;
+    let kept = loop {
+        let name = if n == 1 { format!("{KEPT}/{branch}") } else { format!("{KEPT}/{branch}-{n}") };
+        match git.ref_id(&name)? {
+            None => break name,
+            Some(at) if at == old => return Ok(()),
+            Some(_) => n += 1,
+        }
+    };
+    git.update_ref(&kept, &old, None)?;
+    super::warn(&defang_line(&format!(
+        "set aside {} commit(s) only {branch} had ({}), its old tip {old}, as {kept}; get them \
+         back with `{}`",
         only_here.len(),
         name_commits(&only_here),
-        git_hint(&["branch", "NAME", &format!("refs/heads/{branch}")])
-    )))
+        git_hint(&["branch", "NAME", &old])
+    )));
+    Ok(())
 }
 
 /// `commits`, newest first, as a list a message can carry: each one's short id and subject, the

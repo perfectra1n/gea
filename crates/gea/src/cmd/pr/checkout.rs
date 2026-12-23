@@ -63,8 +63,8 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["branch", "worktree"])]
     pub detach: bool,
 
-    /// Reset an existing local branch to the pull request's tip, unless it has commits nothing
-    /// else holds. `-f` only: `--force` is global
+    /// Reset an existing local branch to the pull request's tip, setting aside what only it has
+    /// as refs/gea/kept/<branch>. `-f` only: `--force` is global
     #[arg(short = 'f')]
     pub force: bool,
 
@@ -466,14 +466,8 @@ fn update_branch(
                      which -f could discard; commit or stash them (`git stash -u`) first"
                 )));
             }
-            // Never past commits only this branch has: `-f` gives up what is held elsewhere.
-            support::refuse_to_lose(
-                git,
-                branch,
-                &head,
-                "the pull request's head",
-                "run this again",
-            )?;
+            // What only this branch has (an old pull request, rebased since) is kept aside.
+            support::set_aside(git, branch, &head)?;
             // `reset --hard` would replace an ignored file the head tracks without a word;
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
             let reset = Checkout::new_branch(branch).from_point(head).forced(true);
@@ -501,7 +495,7 @@ fn update_branch(
         guard_existing_branch(git, branch, &head, index)?;
     }
     if old.is_some() && force {
-        support::refuse_to_lose(git, branch, &head, "the pull request's head", "run this again")?;
+        support::set_aside(git, branch, &head)?;
     }
     git.update_ref(&full, &head, old.as_deref())
 }
@@ -926,10 +920,10 @@ mod tests {
         assert_eq!(records(), "", "no worktree is on it");
     }
 
-    /// Bug this prevents, with real git: `pr checkout -f` over a local branch with commits of
-    /// its own, pushed nowhere, moving it to the pull request's head (`checkout -B` when it is
-    /// checked out, `update-ref` when not) and losing them for good. `-f` gives up only commits
-    /// something else holds; these are refused, named, and the branch is left where it was.
+    /// Bug this prevents, with real git: `pr checkout -f` over a local branch with commits held
+    /// by no ref losing them for good, or (the other way) refusing the reset `-f` is for: a
+    /// pull request its author rebased and force-pushed, whose old commits only the local branch
+    /// still holds. `-f` resets, and sets the old tip aside under `refs/gea/kept/<branch>`.
     #[test]
     fn a_forced_checkout_never_loses_commits_only_the_branch_has() {
         use gitea_core::context::git::GitCli;
@@ -956,25 +950,34 @@ mod tests {
         sh(&server, &["commit", "-q", "--allow-empty", "-m", "the pull request's"]);
         sh(&server, &["update-ref", "refs/pull/42/head", "feature"]);
         sh(&server, &["checkout", "-q", "main"]);
+        // A fork's pull request: only `refs/pull/42/head` holds it here.
+        sh(&server, &["branch", "-q", "-D", "feature"]);
         let (from, to) = (server.to_str().unwrap(), clone.to_str().unwrap());
         sh(scratch.path(), &["clone", "-q", from, to]);
-        sh(&clone, &["checkout", "-q", "-b", "feature", "origin/main"]);
-        sh(&clone, &["commit", "-q", "--allow-empty", "-m", "only here"]);
-        let mine = sh(&clone, &["rev-parse", "HEAD"]);
+        // The pull request as first checked out, then rebased and force-pushed by its author.
+        sh(&clone, &["fetch", "-q", "origin", "refs/pull/42/head"]);
+        sh(&clone, &["checkout", "-q", "-b", "feature", "FETCH_HEAD"]);
+        let old = sh(&clone, &["rev-parse", "HEAD"]);
+        sh(&server, &["checkout", "-q", "main"]);
+        sh(&server, &["commit", "-q", "--allow-empty", "-m", "main moved"]);
+        sh(&server, &["checkout", "-q", "-b", "rebased"]);
+        sh(&server, &["commit", "-q", "--allow-empty", "-m", "the pull request's, rebased"]);
+        sh(&server, &["update-ref", "refs/pull/42/head", "rebased"]);
         let git = GitCli::in_dir(&clone);
         let pr = pr("feature", Some("them/proj"), 0);
+        let kept = |n: &str| sh(&clone, &["rev-parse", &format!("refs/gea/kept/{n}")]);
         // Checked out: `checkout -B`.
-        let e = update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect_err("refused");
-        assert!(e.to_string().contains("only here"), "{e}");
-        assert_eq!(sh(&clone, &["rev-parse", "refs/heads/feature"]), mine);
-        // Not checked out: `update-ref`.
+        update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect("-f resets");
+        assert_ne!(sh(&clone, &["rev-parse", "refs/heads/feature"]), old, "reset");
+        assert_eq!(kept("feature"), old, "the old tip is kept");
+        // Not checked out: `update-ref`; a second set-aside does not overwrite the first.
+        sh(&clone, &["checkout", "-q", "-B", "feature", &old]);
+        sh(&clone, &["commit", "-q", "--allow-empty", "-m", "mine on top"]);
+        let mine = sh(&clone, &["rev-parse", "HEAD"]);
         sh(&clone, &["checkout", "-q", "main"]);
-        let e = update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect_err("refused");
-        assert!(e.to_string().contains("only here"), "{e}");
-        assert_eq!(sh(&clone, &["rev-parse", "refs/heads/feature"]), mine);
-        // Kept on another branch, -f gives it up as it says.
-        sh(&clone, &["branch", "keep", "feature"]);
-        update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect("nothing only here");
+        update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect("-f resets");
+        assert_eq!(kept("feature"), old, "the first set-aside stays");
+        assert_eq!(kept("feature-2"), mine, "the second beside it");
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its
