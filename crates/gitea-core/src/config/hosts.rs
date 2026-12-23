@@ -944,7 +944,11 @@ impl Hosts {
                          or removed it meanwhile"
                     ));
                 }
-                toml::to_string_pretty(&merged).map_err(serialize)?
+                let text = toml::to_string_pretty(&merged).map_err(serialize)?;
+                // Each run kept the rules alone; the two together may not: checked on what
+                // would be written, before anything is.
+                Self::read(&self.path, Some(text.clone()))?.keeps_its_rules()?;
+                text
             }
         };
         write_atomic(&self.path, &text, Some(0o600))?;
@@ -972,6 +976,42 @@ impl Hosts {
     /// neither ask for a token nor forget one they could not record.
     pub fn may_save(&self) -> Result<()> {
         super::may_change(&self.path)
+    }
+
+    /// Refuses a file that breaks a rule every change keeps alone, as a merge of two changes
+    /// may: two entries at one address ([`Hosts::saved_at`]), or one `ssh_host` alias overlapping
+    /// another's ([`SshHost::overlaps`]). Names both entries.
+    fn keeps_its_rules(&self) -> Result<()> {
+        let hosts = &self.data.hosts;
+        for (i, h) in hosts.iter().enumerate() {
+            if let Some(other) = self
+                .saved_at(&h.url, &h.name)
+                .filter(|o| hosts.iter().position(|x| x.name == o.name).is_some_and(|j| j > i))
+            {
+                // raw on purpose: the names hosts.toml saves, which the user gave
+                return Err(usage(format!(
+                    "not saved: {} and {} would both be saved at {}, one of them by another gea \
+                     meanwhile; remove one of them with `gea auth logout --host`, then run this \
+                     again",
+                    h.name,
+                    other.name,
+                    crate::http::redact::url(&h.url)
+                )));
+            }
+            let Some(alias) = &h.settings.ssh_host else { continue };
+            if let Some(other) = hosts[i + 1..]
+                .iter()
+                .find(|o| o.settings.ssh_host.as_ref().is_some_and(|a| a.overlaps(alias)))
+            {
+                // raw on purpose: the names hosts.toml saves, which the user gave
+                return Err(usage(format!(
+                    "not saved: ssh_host {alias} for {} overlaps the one another gea set for {} \
+                     meanwhile; unset it on one of them, then run this again",
+                    h.name, other.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Marks `user`'s login to `key` as made by this run: a save writes it even where another gea
@@ -3272,6 +3312,40 @@ kind = "pat"
         assert!(saved.contains("ssh_host = \"forge\"") && saved.contains("b.example"), "{saved}");
         let said = SAID.lock().unwrap().clone();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Bug this prevents: two gea saving at once each keeping its own rule, and the merge of the
+    /// two breaking it: two entries moved to one address, or one `ssh_host` set for two
+    /// instances. The merged file is checked before it is written; a broken one is refused,
+    /// naming both entries, and the file is left as it was.
+    #[test]
+    fn a_merge_that_breaks_a_rule_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n";
+        // Two at one address: this run moves a to https, another moved b there meanwhile.
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace("url = \"https://b.example\"", "url = \"https://a.example\"");
+        std::fs::write(&path, &theirs).unwrap();
+        h.move_to_https("https://a.example").unwrap();
+        let e = h.save().unwrap_err().to_string();
+        assert!(e.contains("a.example") && e.contains("b.example"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        // One alias on two: this run sets a's, another set b's to the same meanwhile.
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace(
+            "url = \"https://b.example\"",
+            "url = \"https://b.example\"\nssh_host = \"forge\"",
+        );
+        std::fs::write(&path, &theirs).unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.instance_set(&a, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        let e = h.save().unwrap_err().to_string();
+        assert!(e.contains("a.example") && e.contains("b.example") && e.contains("forge"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
     }
 
     /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
