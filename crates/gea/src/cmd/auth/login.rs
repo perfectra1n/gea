@@ -217,9 +217,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         ))?;
         if let Some(https) = moved {
             let new = setup.hosts.keys().len() > saved;
+            let (moved_key, more) = move_to_https(&mut setup, &key, &https, new, args)?;
             // name on purpose: both are addresses the user or the instance's own redirect gave
             support::warn(&format!("note: {url} moves to {https}; logging in there"));
-            let (moved_key, more) = move_to_https(&mut setup, &key, &https, new, args)?;
             key = moved_key;
             for k in more {
                 if !cleared.contains(&k) {

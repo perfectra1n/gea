@@ -2024,6 +2024,8 @@ fn a_saved_host_is_not_moved_onto_another() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("box") && stderr.contains(&format!("localhost:{port}")), "{stderr}");
+    // Bug this prevents: "logging in there" said of a move that was then refused.
+    assert!(!stderr.contains("logging in there"), "{stderr}");
     for head in rx.try_iter() {
         assert!(!head.contains("new-token"), "{head}");
     }
