@@ -93,9 +93,27 @@ impl FromStr for RepoArg {
                 owner: None,
                 name: bare_name(s).to_owned(),
             }),
-            Err(e) => Err(Refusal::new(e.to_string())),
+            Err(e) => Err(refused(s, &e)),
         }
     }
+}
+
+/// `-R`'s parser: a [`RepoRef`], refused in gea's words, its reason kept whatever the value
+/// ([`refused`]).
+pub fn repo_ref(s: &str) -> std::result::Result<RepoRef, Refusal> {
+    s.parse().map_err(|e| refused(s, &e))
+}
+
+/// The refusal of `raw` that `RepoRef` refused with `e`: its reason, with the value quoted
+/// masked, or withheld (unquoted) when it holds an address that may hide a password.
+fn refused(raw: &str, e: &gitea_core::types::slug::ParseSlugError) -> Refusal {
+    Refusal::quoting(raw, |shown| {
+        format!(
+            "{} is not a repository: {}",
+            super::refusal::quoted(shown, redact::typed),
+            e.reason
+        )
+    })
 }
 
 /// The repository a bare name names: trimmed, and without the `.git` a clone URL ends in.
@@ -121,6 +139,25 @@ mod tests {
 
     fn some(s: &str) -> Option<String> {
         Some(s.to_owned())
+    }
+
+    /// Bug this prevents: a repository argument that may hide a password refused with the
+    /// generic "does not take that value" at the clap boundary, so what a repository argument
+    /// is written as was lost. The reason stands, the value left out and not quoted.
+    #[test]
+    fn a_refused_repository_that_may_hide_a_password_keeps_its_reason() {
+        let raw = "https://u:s3cret@h/o";
+        type Parser = fn(&str) -> std::result::Result<(), Refusal>;
+        let parsers: [Parser; 2] = [|s| s.parse::<RepoArg>().map(drop), |s| repo_ref(s).map(drop)];
+        for parser in parsers {
+            let said = crate::args::refusal::said_at_clap(parser, raw);
+            assert!(said.contains("expected owner/name or host/owner/name"), "{said}");
+            assert!(said.starts_with(crate::args::refusal::WITHHELD), "{said}");
+            assert!(!said.contains("s3cret"), "{said}");
+        }
+        // One that may be quoted still is, masked.
+        let said = crate::args::refusal::said_at_clap(|s| repo_ref(s).map(drop), "a/b/c/d e");
+        assert!(said.starts_with("\"a/b/c/d e\" is not a repository"), "{said}");
     }
 
     #[test]

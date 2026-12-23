@@ -509,7 +509,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
         Arg::new(REPO)
             .value_name("OWNER/NAME")
             .action(ArgAction::Set)
-            .value_parser(crate::args::refusing::<RepoRef>)
+            .value_parser(crate::args::repo::repo_ref)
             .help("Repository to act on: owner/name, host/owner/name, or a URL"),
         "repo",
         Some('R'),

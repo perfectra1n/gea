@@ -164,6 +164,12 @@ fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {
     }
 }
 
+/// `shown`, what [`Refusal::quoting`] hands its message, as the message quotes it: a typed value
+/// masked by `show` and in quotes, or [`WITHHELD`] as it is, which is no value to quote.
+pub fn quoted(shown: &str, show: impl FnOnce(&str) -> String) -> String {
+    if shown == WITHHELD { shown.to_owned() } else { format!("{:?}", show(shown)) }
+}
+
 /// What `arg` takes, worded from what clap knows of why it refused `value`.
 fn refused(e: &clap::Error, arg: &str, value: &str) -> String {
     if let Some(ContextValue::Strings(valid)) = e.get(ContextKind::ValidValue)
@@ -225,7 +231,7 @@ fn range(bounds: &str) -> Option<String> {
 }
 
 /// The value parser for a type whose own parse error is not a [`Refusal`]: the `gitea_core` types
-/// (`IssueIndex` and the other ids, `HexColor`, `AbbrevSha`, `RepoRef`), whose crate cannot name
+/// (`IssueIndex` and the other ids, `HexColor`, `AbbrevSha`), whose crate cannot name
 /// `gea`'s refusal. The parse error's message becomes the refusal's.
 ///
 /// `#[arg(value_parser = crate::args::refusing::<IssueIndex>)]`. Without it the refusal is still a
@@ -268,6 +274,20 @@ impl From<Error> for Refusal {
             _ => Self::new(gitea_core::error::render::error_line(&e)),
         }
     }
+}
+
+/// What gea says when clap refuses `raw` for an argument parsed by `parser`: the refusal as
+/// [`Refusal::of_clap`] reports it, where an address that may hide a password is judged.
+#[cfg(test)]
+pub fn said_at_clap<T: Clone + Send + Sync + 'static>(
+    parser: impl Fn(&str) -> Result<T, Refusal> + Clone + Send + Sync + 'static,
+    raw: &str,
+) -> String {
+    let err = clap::Command::new("t")
+        .arg(clap::Arg::new("v").long("v").value_parser(parser))
+        .try_get_matches_from(["t", "--v", raw])
+        .expect_err("the parser refuses");
+    Refusal::of_clap(&err).expect("a value refusal").to_string()
 }
 
 #[cfg(test)]
