@@ -340,15 +340,17 @@ async fn send(
         if ref_state == RefState::Unchecked && unpinned {
             note_unchecked(found, unchecked, missing, false);
         }
-        // What a draft's commit is compared with: the head; without a readable ref, `head.sha`
-        // where it follows the ref, read again now (after any editor or prompt), or nothing.
+        // What a draft's commit is compared with: the head as it is now, after any editor or
+        // prompt: the ref read again (or, should it have gone meanwhile, as read at the start, or
+        // an editor review's pin); without a readable ref, `head.sha` where it follows the ref,
+        // read again too, or nothing.
         let fresh = match ref_state {
             RefState::Follows => reported_head_now(api, found).await?.unwrap_or_default(),
-            _ => String::new(),
+            RefState::Read => current_head(api, found).await?.or(head.clone()).unwrap_or_default(),
+            RefState::Unchecked => String::new(),
         };
         let seen = match ref_state {
-            // Read: the ref, or the editor review's pin; never nothing.
-            RefState::Read => head.clone().unwrap_or_default(),
+            RefState::Read => fresh.clone(),
             RefState::Follows => fresh.clone(),
             RefState::Unchecked => String::new(),
         };
@@ -3371,6 +3373,49 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("m0ved") && e.to_string().contains("--yes"), "{e}");
+    }
+
+    /// Bug this prevents: with the pull ref readable, a draft's commit was compared with the ref
+    /// as read at the start, so a push while the body was written or a question was open went
+    /// unseen; the ref is read again after them.
+    #[test]
+    fn a_draft_is_compared_with_the_pull_ref_read_again() {
+        let mine = r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"abc","comments_count":1,"user":{"login":"me"}}]"#;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42",
+            Canned::json(200, PR),
+        );
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", move |_| {
+            let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            pull_ref(if first { "abc" } else { "n3w" })
+        });
+        let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let f =
+            testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42/reviews", testing::one_page(mine));
+        let f = testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42/files", testing::one_page(FILES));
+        let f = Arc::new(testing::on(
+            f,
+            "POST",
+            "/api/v1/repos/o/r/pulls/42/reviews",
+            Canned::json(200, REVIEW),
+        ));
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let e = testing::run_argv(&argv, f.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("n3w"), "{e}");
+        assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
