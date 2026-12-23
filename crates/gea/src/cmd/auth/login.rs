@@ -615,6 +615,9 @@ fn store_token(
     let key = &target.key;
     crate::runtime::block_on(async move {
         // A token gea made is on the server from here on: until it is saved, a failure says so.
+        // "Saved nowhere" is so whether the store failed to write the secret or wrote it and
+        // could not save `hosts.toml`: then it takes the keyring's copy back out, since nothing
+        // would find it without the login recorded.
         let nowhere = |e: gitea_core::Error| match created {
             Some(minted) => e.with_hint(minted.saved_nowhere(key)),
             None => e,
