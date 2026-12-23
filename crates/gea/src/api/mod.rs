@@ -494,7 +494,10 @@ pub(crate) fn names_repository(method: &str, path: &str) -> bool {
         })
         .max_by_key(|(same, literal, _)| (*same, *literal));
     match best {
-        Some((_, _, op)) => op_names_repository(op),
+        Some((true, _, op)) => op_names_repository(op),
+        // Another method's operation says what the path is about, never what this request's
+        // body makes: `PATCH /repos/migrate` is no migration.
+        Some((false, _, op)) => template_names_repository(op.path),
         None => {
             segments.first().is_some_and(|s| s.eq_ignore_ascii_case("repos")) && segments.len() >= 3
         }
@@ -1020,6 +1023,11 @@ mod tests {
             ["/user", "/repos/search", "/repos/issues/search", "/orgs/acme/repos", "/version"]
         {
             assert!(!names_repository("GET", path), "{path}");
+        }
+        // A route that makes a repository only with its own method: another method there is
+        // no such write, whatever the route's POST takes.
+        for path in ["/repos/migrate", "/orgs/acme/repos"] {
+            assert!(!names_repository("PATCH", path), "{path}");
         }
         // A write that makes a repository is about it too, by the operation's body: on a guessed
         // instance it would make it on the wrong one.
