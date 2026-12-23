@@ -1985,6 +1985,146 @@ fn the_environment_user_selects_the_login_logout_acts_on_and_status_shows() {
     assert!(!hosts.contains("me-token") && hosts.contains("bob-token"), "{hosts}");
 }
 
+/// `hosts.toml`'s lock in `dir`, held until dropped, as another gea saving it holds it: a login
+/// run meanwhile waits for it, then gives up, its save refused.
+fn hold_the_hosts_lock(dir: &std::path::Path) -> std::fs::File {
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".hosts.toml.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// The value of `name` in `url`'s query, `%XX` decoded.
+fn query_value(url: &str, name: &str) -> String {
+    let raw = url
+        .split(['?', '&'])
+        .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no {name} in {url}"));
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 {
+            out.push(u8::from_str_radix(&raw[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// Bug this prevents: a web login whose first save, the one that stores the OAuth session, was
+/// refused, saying nothing of the session the instance had just granted: it stayed on the
+/// server, saved nowhere. Through the whole login: the authorize URL, the browser's reply, the
+/// exchange, and a save that cannot take the lock.
+#[test]
+fn a_web_login_whose_save_is_refused_says_where_to_revoke_the_session() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (base, _) = recording_host_routing(|line| {
+        if line.starts_with("POST /login/oauth/access_token") {
+            (
+                "200 OK",
+                String::new(),
+                r#"{"access_token":"at","refresh_token":"rt","token_type":"bearer","expires_in":3600}"#,
+            )
+        } else if line.starts_with("GET /api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"ada"}"#)
+        } else {
+            ("404 Not Found", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+    let lock = hold_the_hosts_lock(dir.path());
+    let mut child = std_cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["auth", "login", "--host", &name, "--web", "--timeout", "30"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("runs");
+    // The authorize URL, wherever it is printed; then the browser's reply to the callback.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    for stream in [
+        Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        Box::new(child.stderr.take().unwrap()),
+    ] {
+        let (tx, said) = (tx.clone(), said.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                said.lock().unwrap().push_str(&format!("{line}\n"));
+                if let Some(at) = line.find("http") {
+                    let url = line[at..].split_whitespace().next().unwrap_or_default().to_owned();
+                    if url.contains("redirect_uri=") {
+                        let _ = tx.send(url);
+                    }
+                }
+            }
+        });
+    }
+    let url = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the authorize URL");
+    let (callback, state) = (query_value(&url, "redirect_uri"), query_value(&url, "state"));
+    let at = callback.trim_start_matches("http://");
+    let mut browser = std::net::TcpStream::connect(at).unwrap();
+    write!(
+        browser,
+        "GET /?code=c0de&state={state} HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let _ = browser.read_to_end(&mut Vec::new());
+    let status = child.wait().unwrap();
+    drop(lock);
+    let said = said.lock().unwrap().clone();
+    assert!(!status.success(), "{said}");
+    assert!(
+        said.contains("saved nowhere") && said.contains("/user/settings/applications"),
+        "{said}"
+    );
+    assert!(said.contains("auth login --web"), "{said}");
+}
+
+/// Bug this prevents: `--create-token` saying the token it made "now exists" and to remove it
+/// whatever had happened to the save, even where the save that stores it had gone through. Said
+/// as it is: a token saved nowhere, to remove or log in again.
+#[test]
+fn a_created_token_whose_save_is_refused_is_said_saved_nowhere() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.starts_with("POST /api/v1/users/ada/tokens") {
+            ("201 Created", String::new(), r#"{"id":7,"name":"gea-test","sha1":"minted"}"#)
+        } else if line.starts_with("GET /api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"ada"}"#)
+        } else {
+            ("404 Not Found", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+    let lock = hold_the_hosts_lock(dir.path());
+    let out = cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["--login", "ada", "auth", "login", "--host", &name, "--with-password"])
+        .args(["--create-token", "--token-name", "gea-test"])
+        .write_stdin("s3cret\n")
+        .output()
+        .expect("runs");
+    drop(lock);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("gea-test") && said.contains("saved nowhere"), "{said}");
+    assert!(said.contains("user token delete"), "{said}");
+}
+
 /// Bug this prevents: `GEA_USER`, set in a shell for one instance, failing every command on
 /// another where no login has that name. The environment's user selects among saved logins; one
 /// that is not saved there leaves the active login, with a note. `--login` stays a hard error.

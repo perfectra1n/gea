@@ -23,7 +23,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use gitea_core::ErrorKind;
-use gitea_core::config::{Grant, HostEntry, HostKey, Hosts};
+use gitea_core::config::{Grant, HostEntry, HostKey};
 use gitea_core::error::{Error, Result, TokenSource};
 use gitea_core::http::{Auth, Client, Connection, Credentials as HttpCredentials};
 use gitea_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
@@ -136,17 +136,25 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         // This run's login before the store saves it: a save takes a login it does not know
         // for one another gea may have logged out meanwhile.
         setup.hosts.logged_in(&ctx.key, &me.login);
-        let source = creds.store(
-            &mut setup.hosts,
-            &ctx.key,
-            &me.login,
-            &stored.to_json()?,
-            Grant::OAUTH2,
-        )?;
+        // The instance has granted the session: until it is saved, a failure says where it is
+        // revoked; once saved, that it is saved but not the active login.
+        let settings_url = entry.token_settings_url();
+        let nowhere = |e: Error| e.with_hint(session_saved_nowhere(&ctx.key, &settings_url));
+        let source = creds
+            .store(
+                &mut setup.hosts,
+                &ctx.key,
+                &me.login,
+                &stored.to_json().map_err(nowhere)?,
+                Grant::OAUTH2,
+            )
+            .map_err(nowhere)?;
 
-        setup.hosts.set_active(&ctx.key)?;
-        setup.hosts.select_login(&ctx.key, &me.login)?;
-        save_the_session(&mut setup.hosts, &ctx.key, &entry.token_settings_url())?;
+        let not_active =
+            |e: Error| e.with_hint(super::login::saved_not_active(&ctx.key, &me.login));
+        setup.hosts.set_active(&ctx.key).map_err(not_active)?;
+        setup.hosts.select_login(&ctx.key, &me.login).map_err(not_active)?;
+        setup.hosts.save_if_dirty().map_err(not_active)?;
 
         for kind in creds.take_warnings() {
             common::warn(&gitea_core::Error::new(kind));
@@ -231,51 +239,13 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     })
 }
 
-/// Saves `hosts.toml` with the OAuth session just stored for `key`. The instance has granted the
-/// session already, so a save that fails (refused, as when another gea saved a second host at
-/// this one's address meanwhile) leaves it on the server, saved nowhere: said, with where it is
-/// revoked (`settings_url`) and how to log in again once the cause is fixed.
-fn save_the_session(hosts: &mut Hosts, key: &HostKey, settings_url: &str) -> Result<()> {
-    hosts.save_if_dirty().map_err(|e| {
-        e.with_hint(format!(
-            "the instance granted gea an OAuth session, which is saved nowhere: revoke it under \
-             Authorized OAuth2 Applications at {}, or log in again once this is fixed: \
-             {}",
-            gitea_core::http::redact::url(settings_url),
-            gitea_core::error::render::command("auth login --web", Some(key.as_str()), None)
-        ))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Bug this prevents: a web login whose save was refused (another gea saved a second host
-    /// at this one's address meanwhile) leaving the OAuth grant the instance just gave gea on
-    /// the server, saved nowhere and unmentioned. The error says so, where to revoke it, and how
-    /// to log in again.
-    #[test]
-    fn a_refused_save_says_where_the_session_it_left_on_the_server_is_revoked() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hosts.toml");
-        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
-                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n";
-        std::fs::write(&path, start).unwrap();
-        let mut hosts = Hosts::load_at(&path).unwrap();
-        std::fs::write(
-            &path,
-            start.replace("url = \"https://b.example\"", "url = \"https://a.example\""),
-        )
-        .unwrap();
-        let a = HostKey::parse("a.example").unwrap();
-        hosts.move_to_https("https://a.example").unwrap();
-        hosts.add_login(&a, "ada", None, Vec::new(), None).unwrap();
-        hosts.logged_in(&a, "ada");
-        let settings = "https://a.example/user/settings/applications";
-        let e = save_the_session(&mut hosts, &a, settings).unwrap_err();
-        let hint = e.ctx.hint.as_deref().unwrap_or_default();
-        assert!(hint.contains(settings), "{hint}");
-        assert!(hint.contains("gea auth login --web --host a.example"), "{hint}");
-    }
+/// The hint for a failure that leaves the OAuth session the instance just granted saved nowhere:
+/// where it is revoked (`settings_url`), and how to log in again once the cause is fixed.
+fn session_saved_nowhere(key: &HostKey, settings_url: &str) -> String {
+    format!(
+        "the instance granted gea an OAuth session, which is saved nowhere: revoke it under \
+         Authorized OAuth2 Applications at {}, or log in again once this is fixed: {}",
+        gitea_core::http::redact::url(settings_url),
+        gitea_core::error::render::command("auth login --web", Some(key.as_str()), None)
+    )
 }
