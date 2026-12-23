@@ -369,19 +369,27 @@ impl Remedy {
     }
 }
 
-/// The first command in the "what to do" section [`render`] gives `err`, or `None` when no step
-/// of it is a command (or the error has no such section).
+/// The first command in the "what to do" section [`render`] gives `err` that runs as it is, or
+/// failing that the first template; `None` when no step of it is a command (or the error has no
+/// such section).
 ///
 /// What a report that lists several problems at once (`gea doctor`) offers as each one's fix, so
 /// that it and the failing command it stands in for always say the same thing.
 pub fn first_remedy(err: &Error) -> Option<Remedy> {
-    advise(&err.kind, &err.ctx).todo.iter().find_map(|line| {
-        line.frags.iter().find_map(|f| match f {
+    let todo = advise(&err.kind, &err.ctx).todo;
+    let frags = || todo.iter().flat_map(|line| line.frags.iter());
+    // A command that runs as it is, wherever it comes; a template only when there is none.
+    frags()
+        .find_map(|f| match f {
             Frag::Cmd(c) => Some(Remedy::Command(c.clone())),
-            Frag::Template(t) => Some(Remedy::Template(t.clone())),
-            Frag::Plain(_) | Frag::Url(_) | Frag::Literal(_) => None,
+            _ => None,
         })
-    })
+        .or_else(|| {
+            frags().find_map(|f| match f {
+                Frag::Template(t) => Some(Remedy::Template(t.clone())),
+                _ => None,
+            })
+        })
 }
 
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
@@ -5000,24 +5008,27 @@ mod tests {
         let mut signed = ctx();
         signed.credential_kind = Some(CredentialKind::SshSignature);
         let err = Error { kind: Box::new(kind), ctx: Box::new(signed) };
+        let text = render(&err, Color::Never);
+        assert!(text.contains("gea user key add ~/.ssh/id_ed25519.pub --host b.example"), "{text}");
+        // Which key to add is a guess (`~/.ssh/id_ed25519.pub`), a template; the first command
+        // that runs as it is, which a report offers as the fix, is the one after it.
         let first = first_remedy(&err).expect("a command");
-        let first = first.as_str();
-        assert!(first.starts_with("gea user key add"), "{first}");
-        assert!(first.contains("--host b.example"), "{first}");
-        // Which key to add is a guess (`~/.ssh/id_ed25519.pub`): a template, not a command.
-        let err = Error {
-            kind: Box::new(ErrorKind::TokenRejected {
-                host: "b.example".into(),
-                login: None,
-                settings_url: "https://b.example/user/settings/applications".into(),
-            }),
-            ctx: Box::new({
-                let mut c = ctx();
-                c.credential_kind = Some(CredentialKind::SshSignature);
-                c
-            }),
-        };
-        assert!(matches!(first_remedy(&err), Some(Remedy::Template(_))));
+        assert_eq!(first, Remedy::Command("gea auth status --host b.example".into()));
+    }
+
+    /// Bug this prevents: a report's fix being a template to fill in (advice) when the same
+    /// remedy also has a command that runs as it is, later in its steps. The first command is
+    /// preferred; a template is the fix only when there is no command at all.
+    #[test]
+    fn the_first_remedy_is_a_command_when_there_is_one() {
+        // Its first step is a template, and a command comes after it: the command.
+        let two_factor = Error::new(ErrorKind::TwoFactorRequired { host: "h".into() });
+        let text = render(&two_factor, Color::Never);
+        assert!(matches!(first_remedy(&two_factor), Some(Remedy::Command(_))), "{text}");
+        // Only a template: the template.
+        let no_repo = Error::new(ErrorKind::NotAGitRepo);
+        let text = render(&no_repo, Color::Never);
+        assert!(matches!(first_remedy(&no_repo), Some(Remedy::Template(_))), "{text}");
     }
 
     /// The words a remedy writes for something to fill in. Only for the test below, which

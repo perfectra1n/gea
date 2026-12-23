@@ -513,9 +513,7 @@ mod tests {
             assert_eq!(Fix::rendered(Remedy::Command(real.to_owned())).as_str(), real);
         }
         // What the error renderer marks as a template reaches doctor as advice.
-        let e = Error::new(gitea_core::error::ErrorKind::TwoFactorRequired {
-            host: "forge.test".into(),
-        });
+        let e = Error::new(gitea_core::error::ErrorKind::NotAGitRepo);
         let fix = Fix::from_error(&e).expect("a remedy");
         assert!(fix.as_str().starts_with("# "), "{fix}");
     }
