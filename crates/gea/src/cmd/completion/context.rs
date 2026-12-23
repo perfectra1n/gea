@@ -33,19 +33,22 @@ pub struct Context {
 }
 
 /// Whether a `--` in `before` (program name first) ends the flags, read as clap reads the line:
-/// walking into each subcommand named, a `--` right after a flag that takes a value is that
-/// flag's value, not the end of the flags.
+/// walking into each subcommand named. A `--` right after a flag that takes a value ends the
+/// flags all the same, unless that flag allows hyphen values, when it is the flag's value.
 fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
     let mut cmd = tree.clone();
     cmd.build();
-    let mut pending = false;
+    // The flag waiting for its value, if any: whether it allows hyphen values.
+    let mut pending: Option<bool> = None;
     for word in before.iter().skip(1) {
         let Some(word) = word.to_str() else {
-            pending = false;
+            pending = None;
             continue;
         };
-        if pending {
-            pending = false;
+        if let Some(hyphen_values) = pending.take() {
+            if word == "--" && !hyphen_values {
+                return true;
+            }
             continue;
         }
         if word == "--" {
@@ -58,13 +61,18 @@ fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
         };
         if let Some(long) = word.strip_prefix("--") {
             if !long.contains('=') {
-                pending = cmd.get_arguments().any(|a| a.get_long() == Some(long) && takes_value(a));
+                pending = cmd
+                    .get_arguments()
+                    .find(|a| a.get_long() == Some(long) && takes_value(a))
+                    .map(clap::Arg::is_allow_hyphen_values_set);
             }
         } else if let Some(shorts) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
             // A cluster (`-vq`): the last one may take the next word.
             let last = shorts.chars().last();
-            pending = shorts.chars().count() == 1
-                && cmd.get_arguments().any(|a| a.get_short() == last && takes_value(a));
+            pending = (shorts.chars().count() == 1)
+                .then(|| cmd.get_arguments().find(|a| a.get_short() == last && takes_value(a)))
+                .flatten()
+                .map(clap::Arg::is_allow_hyphen_values_set);
         } else if let Some(sub) = cmd.find_subcommand(word).cloned() {
             cmd = sub;
             cmd.build();
@@ -75,7 +83,8 @@ fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
 
 impl Context {
     /// Whether a `--` ended the flags before the word being completed, after which every word is
-    /// a value. A `--` that is a flag's value (`--jq --`) is not one.
+    /// a value. A `--` is one even right after a flag that takes a value (`--jq --`), as clap reads
+    /// it, unless that flag allows hyphen values.
     pub fn after_double_dash(&self) -> bool {
         self.ended_flags
     }
@@ -268,6 +277,29 @@ mod tests {
         let (line, at) = expand_alias(words(&["gea", "co", "", "--force"]), 2, co);
         assert_eq!(line, words(&["gea", "pr", "checkout", "", "--force"]));
         assert_eq!(at, 3);
+    }
+
+    /// Bug this prevents: `--jq --` read as `--` being `--jq`'s value, though clap ends the
+    /// flags there unless the flag allows hyphen values. The answer must agree with clap's own
+    /// parse of the same line.
+    #[test]
+    fn a_double_dash_after_a_flag_ends_the_flags_unless_the_flag_takes_hyphen_values() {
+        let tree = clap::Command::new("gea").subcommand(
+            clap::Command::new("x")
+                .arg(clap::Arg::new("jq").long("jq"))
+                .arg(clap::Arg::new("hy").long("hy").allow_hyphen_values(true))
+                .arg(clap::Arg::new("rest").index(1).num_args(0..)),
+        );
+        let clap_ends = |line: &[&str]| {
+            let m = tree.clone().ignore_errors(true).try_get_matches_from(words(line)).unwrap();
+            let (_, sub) = m.subcommand().unwrap();
+            sub.get_many::<String>("rest").is_some_and(|mut r| r.any(|v| v == "-w"))
+        };
+        for line in [["gea", "x", "--jq", "--", "-w"], ["gea", "x", "--hy", "--", "-w"]] {
+            assert_eq!(ends_flags(&tree, &words(&line)), clap_ends(&line), "{line:?}");
+        }
+        assert!(ends_flags(&tree, &words(&["gea", "x", "--jq", "--"])));
+        assert!(!ends_flags(&tree, &words(&["gea", "x", "--hy", "--"])));
     }
 
     #[test]
