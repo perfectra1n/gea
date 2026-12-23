@@ -74,6 +74,7 @@ QuotaExceeded                1
 Archived                     1
 StateConflict                1
 StateConflict                1
+WorkTreeConflict             1
 ChecksPending                8
 ChecksPending                8
 ChecksFailed                 1

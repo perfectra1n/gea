@@ -1557,13 +1557,15 @@ mod tests {
         }
     }
 
-    /// Checks that four times the input takes about four times as long; quadratic code takes
-    /// sixteen. The clock alone says more about the machine than the code, so the best of a few
-    /// runs of `n` is compared with the best of `4n`.
+    /// Checks that eight times the input takes about eight times as long, where quadratic code
+    /// takes sixty-four: the bound (twenty-four) sits three times from each, so a machine busy
+    /// enough to triple one timing over the other does not fail linear code, and quadratic code
+    /// still fails by far. The clock says more about the machine than the code, so the best of
+    /// several interleaved runs of `n` is compared with the best of `8n`.
     fn assert_linear(what: &str, n: usize, input: impl Fn(usize) -> String, work: impl Fn(&str)) {
-        let inputs = [input(n), input(4 * n)];
+        let inputs = [input(n), input(8 * n)];
         let mut best = [std::time::Duration::MAX; 2];
-        for _ in 0..3 {
+        for _ in 0..7 {
             for (input, best) in inputs.iter().zip(&mut best) {
                 let started = std::time::Instant::now();
                 work(input);
@@ -1571,7 +1573,7 @@ mod tests {
             }
         }
         let [small, large] = best;
-        assert!(large < small * 9, "{what}: {small:?} for {n}, {large:?} for four times as many");
+        assert!(large < small * 24, "{what}: {small:?} for {n}, {large:?} for eight times as many");
     }
 
     /// Bug this prevents: a long list of URLs with a credential in each query and no `&`

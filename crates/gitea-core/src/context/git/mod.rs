@@ -194,6 +194,13 @@ pub trait GitCtx {
     /// `git remote set-head`.
     fn remote_head(&self, remote: &str) -> Result<Option<String>>;
 
+    /// The common git directory the environment names (`GIT_COMMON_DIR`) to the git this runs,
+    /// absolute, if it passes one on: what a git older than 2.31 honours but cannot report.
+    /// `None` unless an implementation runs git with an environment of its own.
+    fn named_common_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// The git release underneath, from `git version`; `None` when the answer does not parse.
     /// Asked only by what adapts to an older git (a dry run's `fetch` and `status`).
     fn git_version(&self) -> Option<GitVersion> {
@@ -581,8 +588,17 @@ pub trait GitCtx {
     /// `commondir` file names. Asked of the repository git is pointed at, not by running git
     /// elsewhere, so one the environment names (`GIT_DIR`) is found too.
     fn common_git_dir(&self) -> Result<PathBuf> {
-        let dir = self.stdout_of(&["rev-parse", "--absolute-git-dir"])?;
-        let dir = PathBuf::from(dir);
+        // git's own answer, absolute (2.31 and later), which honours `GIT_COMMON_DIR` too.
+        let asked = self.try_run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let answer = asked.stdout.trim_end_matches(['\n', '\r']);
+        if asked.ok && Path::new(answer).is_absolute() {
+            return Ok(PathBuf::from(answer));
+        }
+        // An older git: the `GIT_COMMON_DIR` it is given, then the git directory's `commondir`.
+        if let Some(named) = self.named_common_dir() {
+            return Ok(named);
+        }
+        let dir = PathBuf::from(self.stdout_of(&["rev-parse", "--absolute-git-dir"])?);
         Ok(match std::fs::read_to_string(dir.join("commondir")) {
             Ok(common) => lexical_join(&dir, common.trim_end_matches(['\n', '\r'])),
             Err(_) => dir,
@@ -835,6 +851,40 @@ pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
         ErrorKind::GitFailed { stderr, .. } => files_git_would_remove(stderr),
         _ => None,
     }
+}
+
+/// Whether `err` is a network git command (`ls-remote`, `fetch`, `push`) that could not reach
+/// the remote at all, or could not get credentials for it: a host that does not resolve, a
+/// connection refused or timed out, no username to be had where nothing may prompt. Not a
+/// remote that answered and refused (an HTTP 401 or 403, `Authentication failed`, ssh's
+/// `Permission denied`), nor one that is not a repository: those are answers.
+pub fn could_not_reach(err: &Error) -> bool {
+    let ErrorKind::GitFailed { stderr, .. } = err.kind() else { return false };
+    let said = stderr.to_ascii_lowercase();
+    const ANSWERED: [&str; 5] = [
+        "the requested url returned error",
+        "authentication failed",
+        "permission denied",
+        "does not appear to be a git repository",
+        "repository not found",
+    ];
+    const UNREACHED: [&str; 14] = [
+        "could not resolve host",
+        "could not resolve hostname",
+        "couldn't resolve host",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "failed to connect to",
+        "network is unreachable",
+        "could not read username",
+        "could not read password",
+        "no route to host",
+        "unable to look up",
+        "name or service not known",
+        "temporary failure in name resolution",
+    ];
+    !ANSWERED.iter().any(|a| said.contains(a)) && UNREACHED.iter().any(|u| said.contains(u))
 }
 
 /// [`refname::refuse_option`] for each `(what, value)`.

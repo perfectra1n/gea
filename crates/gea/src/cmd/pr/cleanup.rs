@@ -323,7 +323,7 @@ pub fn prune(
             } else if let Ok(Some(path)) = git.branch_in_use(&base) {
                 KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
             } else {
-                KeptBecause::SwitchRefused(git_said(&e))
+                KeptBecause::SwitchRefused(support::git_said(&e))
             };
             return kept(why);
         }
@@ -437,18 +437,6 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
         Pruned::Kept { why: KeptBecause::Refused, .. } | Pruned::NothingLocal => return None,
     };
     Some((level, crate::output::table::defang_line(&said)))
-}
-
-/// What git said when it refused, on one line: its stderr for a failed git command, else the
-/// error's own words.
-pub fn git_said(e: &gitea_core::Error) -> String {
-    let said = match e.kind() {
-        gitea_core::ErrorKind::GitFailed { stderr, .. } if !stderr.trim().is_empty() => {
-            stderr.clone()
-        }
-        _ => e.to_string(),
-    };
-    said.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
@@ -1008,28 +996,36 @@ pub enum FastForward {
     /// Moved, but the uncommitted changes `merge.autoStash` put back clash with it: what
     /// [`support::refuse_conflicts_left`] says, naming them.
     Conflicts(String),
+    /// Moved, but whether the uncommitted changes `merge.autoStash` put back clash with it could
+    /// not be checked: why (git's error).
+    Unchecked(String),
 }
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
 /// ([`support::fetch_remote_tip`]), merged `--ff-only` (which leaves ignored files alone) by its
-/// id. The caller says how it went.
-pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
+/// id. The caller says how it went; an error is only what is neither (Ctrl-C).
+pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> Result<FastForward> {
     let Ok(Some(tip)) = support::fetch_remote_tip(git, remote, base, true) else {
-        return FastForward::Failed;
+        return Ok(FastForward::Failed);
     };
-    match git.merge_ff_only(&tip) {
+    Ok(match git.merge_ff_only(&tip) {
         Ok(true) => match support::refuse_conflicts_left(git, base) {
             Ok(()) => FastForward::Done,
-            Err(e) => FastForward::Conflicts(match e.kind() {
-                gitea_core::ErrorKind::StateConflict { server_message, .. } => {
-                    server_message.clone()
+            // Conflicts only when that is what was found; git failing to say is a fast-forward
+            // done that could not be checked; anything else as it came.
+            Err(e) => match e.kind() {
+                gitea_core::ErrorKind::WorkTreeConflict { found, .. } => {
+                    FastForward::Conflicts(found.clone())
                 }
-                _ => e.to_string(),
-            }),
+                gitea_core::ErrorKind::GitFailed { .. } => {
+                    FastForward::Unchecked(support::git_said(&e))
+                }
+                _ => return Err(e),
+            },
         },
         Ok(false) => FastForward::Failed,
         Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),
-    }
+    })
 }
 
 /// The `remote.<name>.<key>` gea sets to `true` on a remote it added itself. Only a remote marked

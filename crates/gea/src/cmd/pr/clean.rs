@@ -92,8 +92,9 @@ async fn tidy(
     by: Match,
 ) -> Result<()> {
     let Here { git, api, term, target, debug } = *here;
-    // The base's fast-forward, done, that left the uncommitted changes in conflict: the answer.
-    let mut left_in_conflict: Option<String> = None;
+    // The base's fast-forward, done, that left the uncommitted changes in conflict, or that
+    // could not be checked for them: the answer, as `(base, checked)`.
+    let mut left_in_conflict: Option<(String, bool)> = None;
     let host = target.key;
     let n = found.pr.number;
     if PrState::from(&found.pr).is_open() {
@@ -139,8 +140,8 @@ async fn tidy(
         Some(Pruned::Deleted { branch, switched_to }) => {
             if let Some(base) = switched_to {
                 let mut conflicts = None;
-                let level =
-                    remote.map_or(FastForward::Failed, |r| cleanup::fast_forward(git, base, r));
+                let level = remote
+                    .map_or(Ok(FastForward::Failed), |r| cleanup::fast_forward(git, base, r))?;
                 let said = match level {
                     FastForward::Done => format!("switched to {base} and fast-forwarded it"),
                     FastForward::Failed => format!(
@@ -156,8 +157,17 @@ async fn tidy(
                     // once the rest is cleaned up.
                     FastForward::Conflicts(said) => {
                         support::warn(&conflicts_warning(base, &said));
-                        conflicts = Some(base.clone());
+                        conflicts = Some((base.clone(), true));
                         format!("switched to {base}, but its fast-forward left conflicts")
+                    }
+                    FastForward::Unchecked(why) => {
+                        support::warn(&defang_line(&format!(
+                            "warning: switched to {base} and fast-forwarded it, but git could \
+                             not say whether that left the uncommitted changes in conflict \
+                             ({why}); look with `git status`"
+                        )));
+                        conflicts = Some((base.clone(), false));
+                        format!("switched to {base} and fast-forwarded it, unchecked for conflicts")
                     }
                 };
                 support::note(term, &defang_line(&said));
@@ -198,14 +208,27 @@ async fn tidy(
         };
         support::note(term, &defang_line(&said));
     }
+    // What `-f` set aside over time stays until dropped: said here, where things are tidied.
+    if let Some(said) = support::kept_refs_note(git) {
+        support::note(term, &defang_line(&said));
+    }
     // Done, but in conflict (exit 1); what and how to recover is in the warning already said.
     match left_in_conflict {
-        Some(base) => Err(Error::new(ErrorKind::StateConflict {
+        Some((base, true)) => Err(Error::new(ErrorKind::WorkTreeConflict {
             resource: Some(defang_line(&format!("branch {base}"))),
             state: Some("in conflict".to_owned()),
-            server_message: defang_line(&format!(
+            found: defang_line(&format!(
                 "#{n} is cleaned up, but fast-forwarding {base} left the uncommitted changes in \
                  conflict: see the warning above"
+            )),
+        })),
+        // Moved, unchecked (exit 1): not said to be fine when it may not be.
+        Some((base, false)) => Err(Error::new(ErrorKind::WorkTreeConflict {
+            resource: Some(defang_line(&format!("branch {base}"))),
+            state: Some("unchecked for conflicts".to_owned()),
+            found: defang_line(&format!(
+                "#{n} is cleaned up and {base} fast-forwarded, but git could not say whether \
+                 the uncommitted changes are in conflict: look with `git status`"
             )),
         })),
         None => Ok(()),
@@ -733,6 +756,26 @@ mod tests {
         assert!(deleted(&git, "topic"), "the clean itself was done");
     }
 
+    /// Bug this prevents: a clean whose base was fast-forwarded but could not be checked for
+    /// conflicts saying it "could not be fast-forwarded" and exiting 0. It says the branch moved
+    /// unchecked, how to look (`git status`), and exits 1.
+    #[tokio::test]
+    async fn a_fast_forward_that_could_not_be_checked_exits_one() {
+        let git = merged_checkout()
+            .with_advertised("refs/heads/main", "basetip")
+            .with_rev("basetip^{commit}")
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD)
+            .with_failing_status();
+        let e = clean(&git, &server(), &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(shown.contains("main fast-forwarded") && shown.contains("git status"), "{shown}");
+        assert!(!shown.contains("could not be fast-forwarded"), "{shown}");
+        assert!(deleted(&git, "topic"), "the clean itself was done");
+    }
+
     /// Bug this prevents: switching to the base replacing an ignored file the base tracks, or
     /// a refusal read as "uncommitted changes?". git refuses (`--no-overwrite-ignore`), and the
     /// branch is kept with the files named; nothing is deleted, here or on the server.
@@ -811,7 +854,7 @@ mod tests {
         };
         let git = advertised().with_in_the_way(&["local.toml"]);
         assert_eq!(
-            cleanup::fast_forward(&git, "main", "origin"),
+            cleanup::fast_forward(&git, "main", "origin").unwrap(),
             cleanup::FastForward::InTheWay(Blocked {
                 overwrite: vec!["local.toml".to_owned()],
                 remove: vec![]
@@ -819,17 +862,17 @@ mod tests {
         );
         let diverged = advertised().with_diverged_branch();
         assert_eq!(
-            cleanup::fast_forward(&diverged, "main", "origin"),
+            cleanup::fast_forward(&diverged, "main", "origin").unwrap(),
             cleanup::FastForward::Failed
         );
         assert_eq!(
-            cleanup::fast_forward(&advertised(), "main", "origin"),
+            cleanup::fast_forward(&advertised(), "main", "origin").unwrap(),
             cleanup::FastForward::Done
         );
         // Untracked files the fast-forward would remove are named, as removed.
         let removes = advertised().with_removed_in_the_way(&["f"]);
         assert_eq!(
-            cleanup::fast_forward(&removes, "main", "origin"),
+            cleanup::fast_forward(&removes, "main", "origin").unwrap(),
             cleanup::FastForward::InTheWay(Blocked {
                 overwrite: vec![],
                 remove: vec!["f".to_owned()]
@@ -837,13 +880,13 @@ mod tests {
         );
         // The remote has no such branch any more: nothing to fast-forward to.
         assert_eq!(
-            cleanup::fast_forward(&FakeGit::repo(), "main", "origin"),
+            cleanup::fast_forward(&FakeGit::repo(), "main", "origin").unwrap(),
             cleanup::FastForward::Failed
         );
         // Bug this prevents: with `merge.autoStash`, a fast-forward whose stashed changes came
         // back as conflicts reported as done. It says so, naming them.
         let clashed = advertised().with_status("UU f.txt");
-        match cleanup::fast_forward(&clashed, "main", "origin") {
+        match cleanup::fast_forward(&clashed, "main", "origin").unwrap() {
             cleanup::FastForward::Conflicts(said) => {
                 assert!(said.contains("now conflicts in f.txt"), "{said}");
                 // Bug this prevents: the conflicts said only by the error at the very end, which
@@ -853,6 +896,20 @@ mod tests {
                 assert!(warned.starts_with("warning: switched to main, but"), "{warned}");
                 assert!(warned.contains("f.txt") && warned.contains("git stash list"), "{warned}");
                 assert!(warned.contains("git stash pop"), "{warned}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Bug this prevents: git failing to say whether anything is in conflict (an index it
+        // cannot read) reported as conflicts, its error text for their names, or as a
+        // fast-forward that failed, though the branch moved. It moved, unchecked.
+        // Bug this prevents: Ctrl-C during the check said as unchecked (exit 1, cleaning on).
+        let e = cleanup::fast_forward(&advertised().with_cancelled_status(), "main", "origin")
+            .expect_err("cancelled");
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "{e:?}");
+        let unreadable = advertised().with_failing_status();
+        match cleanup::fast_forward(&unreadable, "main", "origin").unwrap() {
+            cleanup::FastForward::Unchecked(why) => {
+                assert!(why.contains("unable to read the index"), "{why}");
             }
             other => panic!("{other:?}"),
         }

@@ -580,3 +580,160 @@ fn end_of_options_is_passed_only_to_a_git_that_takes_it() {
     assert!(old.iter().all(|l| !l.contains("--end-of-options")), "{old:?}");
     assert!(FakeGit::repo().with_version("git version 2.20.1").is_ancestor("-x", "b").is_err());
 }
+
+/// Bug this prevents: the common git directory read from the git directory's `commondir` file
+/// alone, so one the environment names (`GIT_COMMON_DIR`, beside `GIT_DIR`) was missed, and a
+/// backport's worktree was made under the per-worktree directory. git itself is asked.
+#[test]
+fn the_common_git_dir_honours_the_environment() {
+    let scratch = tempfile::tempdir().unwrap();
+    let main = scratch.path().join("m");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .arg(&main)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let own = scratch.path().join("own");
+    let work = scratch.path().join("work");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let git = super::GitCli::new()
+        .with_inherited_env("GIT_DIR", &own)
+        .with_inherited_env("GIT_COMMON_DIR", main.join(".git"))
+        .with_inherited_env("GIT_WORK_TREE", &work);
+    let canonical = |p: &std::path::Path| p.canonicalize().unwrap();
+    assert_eq!(canonical(&git.common_git_dir().unwrap()), canonical(&main.join(".git")));
+}
+
+/// A git older than 2.31, which cannot answer `rev-parse --path-format=absolute`: the rest is
+/// the real git `inner` runs.
+struct OldGit(super::GitCli, bool);
+
+impl GitCtx for OldGit {
+    fn exec(&self, argv: &[std::ffi::OsString], io: GitIo) -> crate::Result<GitOutput> {
+        if argv.iter().any(|a| a == "--path-format=absolute") {
+            return Ok(GitOutput::success().with_stdout("--path-format=absolute\n.git\n"));
+        }
+        // With `.1`, a git directory that cannot be read: what is not asked cannot fail.
+        if self.1 && argv.iter().any(|a| a == "--absolute-git-dir") {
+            return Ok(GitOutput::failure(128, "fatal: not a git repository"));
+        }
+        self.0.exec(argv, io)
+    }
+    fn git_dir(&self) -> crate::Result<Option<PathBuf>> {
+        self.0.git_dir()
+    }
+    fn remotes(&self) -> crate::Result<Vec<Remote>> {
+        self.0.remotes()
+    }
+    fn config_get(&self, key: &str) -> crate::Result<Option<String>> {
+        self.0.config_get(key)
+    }
+    fn config_get_regexp(&self, pattern: &str) -> crate::Result<Vec<(String, String)>> {
+        self.0.config_get_regexp(pattern)
+    }
+    fn config_set_local(&self, key: &str, value: &str) -> crate::Result<()> {
+        self.0.config_set_local(key, value)
+    }
+    fn config_unset_local(&self, key: &str) -> crate::Result<()> {
+        self.0.config_unset_local(key)
+    }
+    fn current_branch(&self) -> crate::Result<Option<String>> {
+        self.0.current_branch()
+    }
+    fn remote_head(&self, remote: &str) -> crate::Result<Option<String>> {
+        self.0.remote_head(remote)
+    }
+    fn named_common_dir(&self) -> Option<PathBuf> {
+        self.0.named_common_dir()
+    }
+}
+
+/// Bug this prevents: on a git older than 2.31, the common git directory taken from gea's own
+/// `GIT_COMMON_DIR`, whether or not the git asked was given it (one run in a directory of gea's
+/// choosing is not), and a relative one joined to gea's directory rather than git's. Only what
+/// git is given counts.
+#[test]
+fn an_older_git_honours_only_the_common_dir_it_is_given() {
+    let scratch = tempfile::tempdir().unwrap();
+    let main = scratch.path().join("m");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .arg(&main)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let own = scratch.path().join("own");
+    let work = scratch.path().join("work");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let canonical = |p: &std::path::Path| p.canonicalize().unwrap();
+    // Given to git (no directory of gea's choosing): honoured.
+    let given = super::GitCli::new()
+        .with_inherited_env("GIT_DIR", &own)
+        .with_inherited_env("GIT_COMMON_DIR", main.join(".git"))
+        .with_inherited_env("GIT_WORK_TREE", &work);
+    // Bug this prevents: the git directory read first, and its failure the answer, though the
+    // one named answers without it.
+    assert_eq!(
+        canonical(&OldGit(given, true).common_git_dir().unwrap()),
+        canonical(&main.join(".git"))
+    );
+    // Run in a directory, git is not given it: the directory's own repository.
+    let elsewhere = super::GitCli::in_dir(&main).with_inherited_env("GIT_COMMON_DIR", &own);
+    assert_eq!(super::GitCli::in_dir(&main).named_common_dir(), None);
+    // A relative one is git's from where it starts, gea's own directory (checked with git: a
+    // `GIT_COMMON_DIR=../m/.git` started in `sub/` is `sub/../m/.git`).
+    let relative = super::GitCli::new().with_inherited_env("GIT_COMMON_DIR", "rel/.git");
+    assert_eq!(
+        relative.named_common_dir(),
+        Some(std::env::current_dir().unwrap().join("rel/.git"))
+    );
+    assert_eq!(elsewhere.named_common_dir(), None);
+    assert_eq!(
+        canonical(&OldGit(elsewhere, false).common_git_dir().unwrap()),
+        canonical(&main.join(".git"))
+    );
+}
+
+/// Bug this prevents: every failure of a network git command taken for an unreachable remote
+/// (and gone past with a warning), an authentication refusal included. Only what says the
+/// remote could not be reached, or that no credentials could be had, counts.
+#[test]
+fn a_remote_that_could_not_be_reached_is_told_from_one_that_refused() {
+    let failed = |stderr: &str| {
+        Error::new(ErrorKind::GitFailed {
+            command: "git ls-remote".into(),
+            stderr: stderr.into(),
+            status: Some(128),
+        })
+    };
+    for unreachable in [
+        "fatal: unable to access 'https://h/o/r.git/': Could not resolve host: h",
+        "fatal: unable to access 'https://h/o/r.git/': Failed to connect to h port 443: Connection refused",
+        "fatal: unable to access 'https://h/o/r.git/': Connection timed out after 300000 milliseconds",
+        "ssh: Could not resolve hostname h: Name or service not known\nfatal: Could not read from remote repository.",
+        "ssh: connect to host h port 22: Connection refused\nfatal: Could not read from remote repository.",
+        "fatal: could not read Username for 'https://h': terminal prompts disabled",
+    ] {
+        assert!(could_not_reach(&failed(unreachable)), "{unreachable}");
+    }
+    for refused in [
+        "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403",
+        "remote: Unauthorized\nfatal: Authentication failed for 'https://h/o/r.git/'",
+        "git@h: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+        "fatal: 'nope' does not appear to be a git repository",
+    ] {
+        assert!(!could_not_reach(&failed(refused)), "{refused}");
+    }
+    assert!(!could_not_reach(&Error::new(ErrorKind::Cancelled)));
+}

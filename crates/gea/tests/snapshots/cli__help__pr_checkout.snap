@@ -19,7 +19,8 @@ Options:
           Check out a detached HEAD instead of creating a branch
 
   -f
-          Reset an existing local branch to the pull request's tip. `-f` only: `--force` is global
+          Reset an existing local branch to the pull request's tip, setting aside what only it has
+          under refs/gea/kept/. `-f` only: `--force` is global
 
       --recurse-submodules
           Update submodules after checking out

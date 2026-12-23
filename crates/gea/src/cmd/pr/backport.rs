@@ -32,7 +32,7 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::context::git::refname::{branch_name_problem, is_object_id};
-use gitea_core::context::git::{GitCtx, PushSpec};
+use gitea_core::context::git::{GitCtx, PushSpec, could_not_reach};
 use gitea_core::error::render::{self, Command};
 use gitea_core::error::{StepFailure, TargetsPhase};
 use gitea_core::types::RepoSlug;
@@ -683,6 +683,22 @@ fn push_urls(git: &dyn GitCtx, remote: &str) -> Result<Vec<String>> {
     Ok(if out.ok && !urls.is_empty() { urls } else { vec![remote.to_owned()] })
 }
 
+/// The warning for a push URL (`shown`, redacted) that could not be asked whether it has
+/// `branch` already: what git said (`e`), and that the push will say.
+fn unknown_branch_warning(shown: &str, branch: &str, e: &Error) -> String {
+    defang_line(&format!(
+        "warning: could not tell whether {shown} already has a branch {branch} ({}); the push \
+         will say",
+        support::git_said(e)
+    ))
+}
+
+/// The URL a fetch through `remote` asks (`git remote get-url`), if git can say.
+fn fetch_url(git: &dyn GitCtx, remote: &str) -> Option<String> {
+    let out = git.try_run(&["remote", "get-url", remote]).ok().filter(|out| out.ok)?;
+    Some(out.stdout.trim().to_owned()).filter(|u| !u.is_empty())
+}
+
 /// No remote in this clone points at the pull request's repository.
 fn no_remote(found: &common::Found) -> Error {
     usage(format!(
@@ -807,11 +823,37 @@ impl Job<'_> {
         // backport's): found now, before the pick, not by the push after it.
         // Asked of each URL the push goes to: `ls-remote <name>` would ask the fetch URL.
         let refname = format!("refs/heads/{branch}");
-        for url in push_urls(git, self.push_to)? {
-            if git.ls_remote_ref(&url, &refname)?.is_some() {
+        let urls = push_urls(git, self.push_to)?;
+        // `ls-remote <name>` asks the fetch URL: a fallback only where that is where pushes go,
+        // and its answer then the push target's.
+        let by_name = fetch_url(git, self.push_to).is_some_and(|f| urls == [f]);
+        let stops = |e: &Error| gitea_core::dry_run::withheld(e) || !could_not_reach(e);
+        for url in urls.iter() {
+            // A URL `ls-remote` cannot reach by itself (an `insteadOf`, a credential helper keyed
+            // on the remote) is asked through the remote's name, where that asks the same URL.
+            // Unreachable either way, the push says what is wrong, so the backport goes on; a
+            // remote that answers and refuses (HTTP 403) stops it here.
+            let shown = gitea_core::http::redact::url(url);
+            let unknown = |e: &Error| support::warn(&unknown_branch_warning(&shown, branch, e));
+            let there = match git.ls_remote_ref(url, &refname) {
+                Ok(there) => there,
+                Err(e) if stops(&e) => return Err(e),
+                Err(e) if !by_name => {
+                    unknown(&e);
+                    None
+                }
+                Err(_) => match git.ls_remote_ref(self.push_to, &refname) {
+                    Ok(there) => there,
+                    Err(e) if stops(&e) => return Err(e),
+                    Err(e) => {
+                        unknown(&e);
+                        None
+                    }
+                },
+            };
+            if there.is_some() {
                 // The URL redacted (it may carry a credential); the hint by the remote's name,
                 // which pushes to it.
-                let shown = gitea_core::http::redact::url(&url);
                 return Err(usage(defang_line(&format!(
                     "{shown} already has a branch {branch}; choose another name with --branch \
                      <name>, or delete it there with `{}` if it is not needed",
@@ -1819,52 +1861,143 @@ pub fn landed_commits(
 fn refuse_merges_of_their_own(git: &dyn GitCtx, range: &str) -> Result<()> {
     let merges = git.stdout_of(&["rev-list", "--merges", "--parents", range, "--"])?;
     // `merge-tree --write-tree`, which tells a merge's own changes, is git 2.38's.
-    let can_tell =
-        git.git_version().is_none_or(|v| v >= gitea_core::context::git::GitVersion(2, 38));
+    let old_git =
+        git.git_version().is_some_and(|v| v < gitea_core::context::git::GitVersion(2, 38));
     let mut own: Vec<(String, String)> = Vec::new();
+    // Each with why it could not be checked, which says whether it ever can be.
+    let mut unchecked: Vec<((String, String), Unchecked)> = Vec::new();
     for line in merges.lines() {
         let ids: Vec<&str> = line.split_whitespace().collect();
         let Some((merge, parents)) = ids.split_first() else { continue };
-        if can_tell
-            && let [first, second] = parents
-            && clean_merge(git, merge, first, second)?
-        {
+        let verdict = match parents {
+            [first, second] if !old_git => clean_merge(git, merge, first, second)?,
+            [_, _] => Err(Unchecked::OldGit),
+            _ => Err(Unchecked::Octopus),
+        };
+        if verdict == Ok(true) {
             continue;
         }
         let subject = git.stdout_of(&["log", "--max-count=1", "--format=%s", merge, "--"])?;
-        own.push(((*merge).to_owned(), subject));
+        let commit = ((*merge).to_owned(), subject);
+        match verdict {
+            Ok(_) => own.push(commit),
+            Err(why) => unchecked.push((commit, why)),
+        }
     }
-    if own.is_empty() {
-        return Ok(());
-    }
-    if !can_tell {
+    let by_hand = "backport it by hand (`git cherry-pick -x -m 1 <merge>` takes a merge's \
+                   changes along with its side's)";
+    let unchecked_said = (!unchecked.is_empty()).then(|| {
+        let listed: Vec<String> = unchecked
+            .iter()
+            .take(10)
+            .map(|(commit, why)| {
+                format!("{} ({})", support::name_commits(std::slice::from_ref(commit)), why.said())
+            })
+            .collect();
+        let more = unchecked.len().saturating_sub(listed.len());
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!(
+            "{} merge commit(s) that could not be checked for changes of their own: {}{more}",
+            unchecked.len(),
+            listed.join("; ")
+        )
+    });
+    if !own.is_empty() {
+        let also = unchecked_said.map(|u| format!(" They also include {u}.")).unwrap_or_default();
         return Err(usage(format!(
-            "the pull request's commits include {} merge commit(s): {}; whether one changed \
-             anything of its own (a resolved conflict) could not be checked, which takes git 2.38 \
-             or later (`merge-tree --write-tree`), and picking the commits around it would leave \
-             such a change out. Backport it by hand (`git cherry-pick -x -m 1 <merge>` takes a \
-             merge's changes along with its side's), or with a newer git",
+            "the pull request's commits include {} merge commit(s) with changes of their own (a \
+             resolved conflict, or an edit made in the merge): {}; picking the commits around \
+             them would leave those changes out of the backport.{also} Instead, {by_hand}",
             own.len(),
             support::name_commits(&own)
         )));
     }
+    let Some(unchecked_said) = unchecked_said else { return Ok(()) };
+    // "Make them checkable" only where each can be.
+    let or_checkable = if unchecked.iter().all(|(_, why)| why.fixable()) {
+        ", or make them checkable and run this again"
+    } else {
+        ""
+    };
     Err(usage(format!(
-        "the pull request's commits include {} merge commit(s) with changes of their own (a \
-         resolved conflict, or an edit made in the merge): {}; picking the commits around them \
-         would leave those changes out of the backport. Backport it by hand instead: \
-         `git cherry-pick -x -m 1 <merge>` takes a merge's changes along with its side's",
-        own.len(),
-        support::name_commits(&own)
+        "the pull request's commits include {unchecked_said}. Picking the commits around them \
+         could leave such a change out, so {by_hand}{or_checkable}"
     )))
 }
 
+/// Why a merge commit could not be checked for changes of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unchecked {
+    /// More than two parents: `merge-tree` merges two.
+    Octopus,
+    /// A git known to be older than 2.38.
+    OldGit,
+    /// A git of unknown version without `merge-tree --write-tree`.
+    NoWriteTree,
+    /// `merge-tree` could not merge the parents: one this clone lacks, most likely.
+    Unmergeable,
+    /// The merge's own tree could not be read.
+    NoTree,
+    /// Its parents have no history in common, which `merge-tree` refuses to merge.
+    Unrelated,
+}
+
+impl Unchecked {
+    fn said(self) -> &'static str {
+        match self {
+            Self::Octopus => "an octopus merge, which git cannot check",
+            Self::OldGit => "needs git 2.38 or later, for `merge-tree --write-tree`",
+            Self::NoWriteTree => {
+                "this git has no `merge-tree --write-tree`, which git 2.38 or later has"
+            }
+            Self::Unmergeable => {
+                "git could not merge its parents; in a shallow clone, fetch them with `git fetch \
+                 --unshallow`"
+            }
+            Self::NoTree => "its own tree could not be read",
+            Self::Unrelated => "its parents share no history, which git will not merge to compare",
+        }
+    }
+
+    /// Whether a known step makes it checkable: a newer git, or the history fetched.
+    fn fixable(self) -> bool {
+        matches!(self, Self::OldGit | Self::NoWriteTree | Self::Unmergeable)
+    }
+}
+
 /// Whether `merge`'s tree is exactly what git merges `first` and `second` to: a merge with no
-/// change of its own. `false` when git cannot say (a conflicted merge, an older git).
-fn clean_merge(git: &dyn GitCtx, merge: &str, first: &str, second: &str) -> Result<bool> {
+/// change of its own (`Ok(true)`); one git merges with conflicts, or to another tree, has changes
+/// of its own (`Ok(false)`); [`Unchecked`] when that could not be told.
+fn clean_merge(
+    git: &dyn GitCtx,
+    merge: &str,
+    first: &str,
+    second: &str,
+) -> Result<std::result::Result<bool, Unchecked>> {
     let merged = git.try_run(&["merge-tree", "--write-tree", first, second])?;
-    let Some(merged) = merged.stdout.lines().next().filter(|_| merged.ok) else { return Ok(false) };
-    let tree = git.try_run(&["rev-parse", "--verify", "--quiet", &format!("{merge}^{{tree}}")])?;
-    Ok(tree.ok && !merged.trim().is_empty() && tree.stdout.trim() == merged.trim())
+    // Exit 0 is a clean merge, 1 a conflicted one; a git without `--write-tree` says so (129,
+    // its usage); anything else no merge at all.
+    match merged.code {
+        Some(0) => {}
+        Some(1) => return Ok(Ok(false)),
+        Some(129) => return Ok(Err(Unchecked::NoWriteTree)),
+        // An older git takes `--write-tree` for an option it lacks, or for a revision.
+        _ if merged.stderr.contains("unknown option")
+            || (merged.stderr.contains("unknown rev")
+                && merged.stderr.contains("--write-tree")) =>
+        {
+            return Ok(Err(Unchecked::NoWriteTree));
+        }
+        _ if merged.stderr.contains("unrelated histories") => {
+            return Ok(Err(Unchecked::Unrelated));
+        }
+        _ => return Ok(Err(Unchecked::Unmergeable)),
+    }
+    let Some(tree) = merged.stdout.lines().next().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(Err(Unchecked::Unmergeable));
+    };
+    let ours = git.try_run(&["rev-parse", "--verify", "--quiet", &format!("{merge}^{{tree}}")])?;
+    Ok(if ours.ok { Ok(ours.stdout.trim() == tree) } else { Err(Unchecked::NoTree) })
 }
 
 /// Commits oldest first, each with its author, author date and subject, which a rebase keeps and
@@ -2190,6 +2323,112 @@ mod tests {
         assert!(!git.command_lines().iter().any(|l| l.starts_with("merge-tree")), "not asked");
     }
 
+    /// Bug this prevents: a merge gea could not check (an octopus, or `merge-tree` failing as in
+    /// a shallow clone missing a parent) refused as one "with changes of its own", which nobody
+    /// had found. It is said to be unchecked, with how to make it checkable; a merge git found
+    /// in conflict (`merge-tree` exit 1) is one with changes of its own, as before.
+    #[test]
+    fn a_merge_that_could_not_be_checked_is_said_so() {
+        let octopus = FakeGit::repo()
+            .with_response(out("M P1 P2 P3")) // rev-list --merges --parents
+            .with_response(out("octopus")); // its subject
+        let said = refuse_merges_of_their_own(&octopus, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("could not be checked") && said.contains("octopus"), "{said}");
+        assert!(!said.contains("with changes of their own"), "{said}");
+
+        let shallow = FakeGit::repo()
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(128, "fatal: unknown commit P2")) // merge-tree
+            .with_response(out("merge main"));
+        let said = refuse_merges_of_their_own(&shallow, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("could not be checked"), "{said}");
+        assert!(said.contains("git fetch --unshallow"), "{said}");
+
+        let conflicted = FakeGit::repo()
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(1, "").with_stdout("tree1\n")) // merge-tree: conflicts
+            .with_response(out("merge main"));
+        let said = refuse_merges_of_their_own(&conflicted, "a..b").expect_err("own").to_string();
+        assert!(said.contains("with changes of their own"), "{said}");
+    }
+
+    /// Bug this prevents: one reason given for every unchecked merge (an octopus told to fetch
+    /// with `--unshallow`), and the unchecked ones left unsaid beside a merge with changes of its
+    /// own, so the next run stopped on them. Each has its own reason, and both are said.
+    #[test]
+    fn each_unchecked_merge_says_why() {
+        let both = FakeGit::repo()
+            .with_response(out("M1 P1 P2 P3\nM2 P4 P5")) // rev-list --merges --parents
+            .with_response(out("octopus")) // M1's subject
+            .with_response(GitOutput::failure(128, "fatal: unknown commit P5")) // M2's merge-tree
+            .with_response(out("shallow merge")); // M2's subject
+        let said = refuse_merges_of_their_own(&both, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("octopus (an octopus merge, which git cannot check)"), "{said}");
+        assert!(said.contains("shallow merge (git could not merge its parents"), "{said}");
+        let old = FakeGit::repo()
+            .with_version("git version 2.34.1")
+            .with_response(out("M1 P1 P2 P3\nM2 P4 P5"))
+            .with_response(out("octopus"))
+            .with_response(out("two parents"));
+        let said = refuse_merges_of_their_own(&old, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("octopus (an octopus merge, which git cannot check)"), "{said}");
+        assert!(said.contains("two parents (needs git 2.38 or later"), "{said}");
+        let mixed = FakeGit::repo()
+            .with_response(out("M1 P1 P2\nM2 P1 P2 P3"))
+            .with_response(GitOutput::failure(1, "").with_stdout("tree1\n")) // M1: conflicts
+            .with_response(out("resolved"))
+            .with_response(out("octopus"));
+        let said = refuse_merges_of_their_own(&mixed, "a..b").expect_err("own").to_string();
+        assert!(said.contains("with changes of their own") && said.contains("resolved"), "{said}");
+        assert!(said.contains("could not be checked") && said.contains("octopus"), "{said}");
+    }
+
+    /// Bug this prevents: "make them checkable" said of an octopus, which never is, and the
+    /// `--unshallow` advice given for a merge whose tree could not be read, or for a git of
+    /// unknown version with no `merge-tree --write-tree`. Each has its own reason, and only
+    /// merges that can all be made checkable are told so.
+    #[test]
+    fn only_merges_that_can_be_made_checkable_are_told_so() {
+        let octopus = FakeGit::repo()
+            .with_response(out("M P1 P2 P3")) // rev-list --merges --parents
+            .with_response(out("octopus")); // its subject
+        let said = refuse_merges_of_their_own(&octopus, "a..b").expect_err("unchecked").to_string();
+        assert!(!said.contains("make them checkable"), "{said}");
+        let no_tree = FakeGit::repo()
+            .with_response(out("M P1 P2"))
+            .with_response(out("tree1\n")) // merge-tree: clean; no `M^{tree}` to compare
+            .with_response(out("merge main"));
+        let said = refuse_merges_of_their_own(&no_tree, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("merge main (its own tree could not be read)"), "{said}");
+        assert!(!said.contains("--unshallow"), "{said}");
+        let unknown = FakeGit::repo()
+            .with_version("git version custom")
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(129, "error: unknown option `write-tree'"))
+            .with_response(out("merge main"));
+        let said = refuse_merges_of_their_own(&unknown, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("merge main (this git has no `merge-tree --write-tree`"), "{said}");
+        assert!(!said.contains("--unshallow") && said.contains("make them checkable"), "{said}");
+        // Bug this prevents: an older git reading `--write-tree` as a revision (exit 128) told
+        // to fetch with `--unshallow`, and parents with no history in common the same.
+        let as_a_rev = FakeGit::repo()
+            .with_version("git version custom")
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(128, "fatal: unknown rev --write-tree"))
+            .with_response(out("merge main"));
+        let said =
+            refuse_merges_of_their_own(&as_a_rev, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("merge main (this git has no `merge-tree --write-tree`"), "{said}");
+        let unrelated = FakeGit::repo()
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(128, "fatal: refusing to merge unrelated histories"))
+            .with_response(out("merge main"));
+        let said =
+            refuse_merges_of_their_own(&unrelated, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("merge main (its parents share no history"), "{said}");
+        assert!(!said.contains("--unshallow") && !said.contains("make them checkable"), "{said}");
+    }
+
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
     /// where the only answer left would be the merge commit itself, the backport is refused.
     #[test]
@@ -2315,6 +2554,81 @@ mod tests {
         let asked = format!("ls-remote {pushes} refs/heads/backport-42-release-1");
         assert!(lines.contains(&asked), "{lines}");
         assert!(lines.contains("fetch upstream refs/heads/release/1"), "{lines}");
+    }
+
+    /// Bug this prevents: a backport stopped by a push URL `ls-remote` could not reach directly
+    /// (an `insteadOf` only the remote's name carries, a credential helper keyed on it), though
+    /// the push itself would go. It asks through the remote's name instead, which, for a remote
+    /// that fetches from where it pushes, is the push target's answer; when that fails too, the
+    /// push will say, so the backport goes on.
+    #[test]
+    fn a_push_url_ls_remote_cannot_reach_is_asked_through_the_remote() {
+        let picks = vec!["c1".to_owned()];
+        let url = "https://forge.test/o/r.git";
+        let base = || {
+            FakeGit::repo()
+                .with_remote("pushes", url)
+                .with_unreachable(url)
+                .with_advertised("refs/heads/release/1", "onto")
+                .with_rev("onto^{commit}")
+        };
+        let git = base();
+        let first = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        assert!(matches!(first.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("ls-remote pushes refs/heads/backport-42-release-1"), "{lines}");
+        // The name asks the URL the push goes to: a branch there is refused, as asked directly.
+        let git = base().with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let taken = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let said = taken.start().expect_err("the push target has the branch").to_string();
+        assert!(said.contains("already has a branch"), "{said}");
+        // Neither reachable: on to the push, which says what is wrong.
+        let git = base().with_unreachable("pushes");
+        let second = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        assert!(matches!(second.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
+        // Bug this prevents: a remote that answered and refused the credentials (HTTP 403)
+        // gone past as unreachable. That is its answer, and the backport stops on it.
+        let git = base().with_refusing("pushes");
+        let refused = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let said = refused.start().expect_err("refused").to_string();
+        assert!(!said.contains("already has a branch"), "{said}");
+        let git = FakeGit::repo()
+            .with_remote("pushes", url)
+            .with_refusing(url)
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}");
+        let refused = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        assert!(refused.start().is_err(), "{:?}", git.command_lines());
+    }
+
+    /// Bug this prevents: an unreachable push URL's warning saying only "Git command failed:
+    /// git ls-remote …", not what git said (a host that does not resolve, say).
+    #[test]
+    fn an_unreachable_push_urls_warning_says_what_git_said() {
+        let e = FakeGit::repo()
+            .with_unreachable("https://h/o/r.git")
+            .ls_remote_ref("https://h/o/r.git", "refs/heads/x")
+            .expect_err("unreachable");
+        let said = unknown_branch_warning("https://h/o/r.git", "x", &e);
+        assert!(said.contains("Could not resolve host"), "{said}");
+    }
+
+    /// Bug this prevents: the by-name fallback asking a remote with its own `pushurl`, whose
+    /// name `ls-remote` takes to the fetch URL: an answer about another server. It is not asked.
+    #[test]
+    fn a_separate_push_url_is_never_asked_through_the_remotes_name() {
+        let picks = vec!["c1".to_owned()];
+        let pushes = "https://push.test/o/r.git";
+        let git = FakeGit::repo()
+            .with_split_remote("pushes", "https://fetch.test/o/r.git", pushes)
+            .with_unreachable(pushes)
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let job = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        assert!(matches!(job.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
+        let lines = git.command_lines().join("\n");
+        assert!(!lines.contains("ls-remote pushes "), "{lines}");
     }
 
     /// Bug this prevents: a remote URL's credentials (`https://ci:token@…`) printed in a refusal

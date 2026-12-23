@@ -572,6 +572,14 @@ pub fn headline(kind: &ErrorKind) -> String {
                 None => format!("operation unavailable in the current state of {what}"),
             }
         }
+        // Nothing was refused: what is in what state, as found.
+        WorkTreeConflict { resource, state, .. } => {
+            let what = resource.clone().unwrap_or_else(|| "the work tree".to_owned());
+            match state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => format!("{what} is {s}"),
+                None => format!("{what} needs a look"),
+            }
+        }
         ChecksPending { subject, .. } => {
             format!("checks are pending on {}", subject.describe())
         }
@@ -2619,6 +2627,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
 
+        // Found by gea itself in a work tree (an autostash's conflicts): its own words, which say
+        // what to do, and the work tree to look at. No server read, no scope note, and no "run it
+        // again" for a command that may be done.
+        WorkTreeConflict { resource, state, found } => a
+            .fact("resource", resource.as_deref().unwrap_or_default())
+            .fact("state", state.as_deref().unwrap_or_default())
+            .fact("found", quoted(found))
+            .todo(Line::text("what it found is said above, with what to do about it."))
+            .todo(Line::step(1, "git status").and_text("  (in the work tree: what is there now)")),
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
         StateConflict { resource, state, server_message } => a
@@ -3637,6 +3654,7 @@ mod tests {
             Archived { .. } => "Archived",
             PaginationDidNotTerminate { .. } => "PaginationDidNotTerminate",
             StateConflict { .. } => "StateConflict",
+            WorkTreeConflict { .. } => "WorkTreeConflict",
             ChecksPending { .. } => "ChecksPending",
             ChecksFailed { .. } => "ChecksFailed",
             RunFailed { .. } => "RunFailed",
@@ -4105,6 +4123,11 @@ mod tests {
                 resource: Some("pull request 4212".into()),
                 state: Some("closed".into()),
                 server_message: String::new(),
+            },
+            WorkTreeConflict {
+                resource: Some("branch main".into()),
+                state: Some("in conflict".into()),
+                found: "main was moved, but the changes are now conflicts in f.txt".into(),
             },
             ChecksPending {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
@@ -5231,6 +5254,48 @@ mod tests {
             },
             c
         ));
+    }
+
+    /// Bug this prevents: a state gea found itself (uncommitted changes an autostash left in
+    /// conflict, a branch that moved) rendered as what "the server says", with a `gea api` read
+    /// and a note on token scopes, none of which has anything to do with it. With no request
+    /// behind it, it is said as gea's own finding, and what to do is what it says.
+    #[test]
+    fn a_state_found_locally_is_not_what_the_server_says() {
+        let local = render(
+            &Error::new(ErrorKind::WorkTreeConflict {
+                resource: Some("branch main".into()),
+                state: Some("in conflict".into()),
+                found: "main was moved, but the changes are now conflicts in f".into(),
+            }),
+            Color::Never,
+        );
+        assert!(!local.contains("server says"), "{local}");
+        assert!(!local.contains("token scopes"), "{local}");
+        assert!(
+            local.contains("main was moved, but the changes are now conflicts in f"),
+            "{local}"
+        );
+        // Bug this prevents: a state found in the work tree answered with `gea repo view` and
+        // "run the command again", for a command that is done. The work tree is where to look.
+        assert!(local.contains("git status"), "{local}");
+        assert!(!local.contains("repo view") && !local.contains("command again"), "{local}");
+        // Bug this prevents: a work tree's state headed "operation unavailable", as if a request
+        // had been refused. It says what is in what state.
+        assert!(local.starts_with("error: branch main is in conflict\n"), "{local}");
+        // Bug this prevents: every state gea built itself with no request behind it (a draft
+        // pull request it read, a head that moved) taken for a work tree's, and pointed at
+        // `git status`. Only a work tree's says so; the rest are as they were.
+        let built = render(
+            &Error::new(ErrorKind::StateConflict {
+                resource: Some("pull request 4".into()),
+                state: Some("a draft".into()),
+                server_message: "#4 is a draft; mark it ready first".into(),
+            }),
+            Color::Never,
+        );
+        assert!(!built.contains("git status") && !built.contains("found:"), "{built}");
+        assert!(built.contains("server says"), "{built}");
     }
 
     #[test]

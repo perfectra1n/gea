@@ -2013,7 +2013,9 @@ fn git_hook_commands_reach_the_server_and_are_refused_while_git_hooks_are_disabl
              either the harness now enables them or the command is not reaching the server: {}",
             run.stdout
         );
-        run.assert_says("403");
+        // The status as gea renders it, never a bare "403", which a temporary path or a pid
+        // in the output can hold by chance.
+        run.assert_says("HTTP 403");
     }
 
     // Out of band, to prove the refusal is the server's and names the route we think it does.
@@ -2032,7 +2034,7 @@ fn git_hook_commands_reach_the_server_and_are_refused_while_git_hooks_are_disabl
     refused.assert_code(2, "gea git-hook delete");
     refused.assert_says("disable");
     assert!(
-        !refused.stderr.contains("403"),
+        !refused.stderr.contains("HTTP 403"),
         "`git-hook delete` reached the server; it is supposed to refuse before sending \
          anything: {}",
         refused.stderr

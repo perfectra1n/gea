@@ -229,6 +229,7 @@ impl std::error::Error for Error {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | WorkTreeConflict { .. }
             | ChecksPending { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
@@ -1352,6 +1353,17 @@ pub enum ErrorKind {
         state: Option<String>,
         server_message: String,
     },
+    /// A state gea found in a work tree itself, with no request behind it: a move that left the
+    /// uncommitted changes in conflict, or one whose conflicts could not be checked. Said as
+    /// gea's finding, pointing at the work tree; never as the server's.
+    WorkTreeConflict {
+        /// What is in that state, e.g. `branch main`. Display only.
+        resource: Option<String>,
+        /// The state it is in — `in conflict`. Display only.
+        state: Option<String>,
+        /// What gea found, and what to do about it.
+        found: String,
+    },
     /// A pull request's or a commit's status checks have not finished.
     ///
     /// Deliberately not a flavour of "checks failed": nothing has failed, and the remedy is to
@@ -1832,6 +1844,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | WorkTreeConflict { .. }
             | Forbidden { .. }
             | UnexpectedStatus { .. }
             | RedirectedWrite { .. }
@@ -1969,6 +1982,7 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
+            | WorkTreeConflict { .. }
             | PaginationDidNotTerminate { .. }
             | RedirectTargetFailed { .. }
             | Decode { .. }

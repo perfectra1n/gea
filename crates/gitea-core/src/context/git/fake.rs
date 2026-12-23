@@ -63,6 +63,14 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// Remotes (names or URLs) `ls-remote` cannot reach.
+    unreachable: Vec<String>,
+    /// Remotes (names or URLs) whose `ls-remote` is refused, as an authentication failure is.
+    refusing: Vec<String>,
+    /// Whether `git status` fails (an index git cannot read).
+    status_fails: bool,
+    /// `git status --porcelain -z` interrupted (Ctrl-C) rather than failed.
+    status_cancelled: bool,
     /// Other refs than branches, by full name, and the ids they point at.
     refs: BTreeMap<String, String>,
     /// A config key (its ending) whose write git refuses, for a test of what a failed write does.
@@ -302,6 +310,35 @@ impl FakeGit {
         self
     }
 
+    /// Make `ls-remote` of `remote` (a name or a URL) fail, as an unreachable one does.
+    #[must_use]
+    pub fn with_unreachable(mut self, remote: &str) -> Self {
+        self.unreachable.push(remote.to_owned());
+        self
+    }
+
+    /// Make `ls-remote` of `remote` (a name or a URL) fail as one that refuses the credentials
+    /// does (HTTP 403).
+    #[must_use]
+    pub fn with_refusing(mut self, remote: &str) -> Self {
+        self.refusing.push(remote.to_owned());
+        self
+    }
+
+    /// Make `git status --porcelain -z` interrupted, as Ctrl-C does: [`crate::ErrorKind::Cancelled`].
+    #[must_use]
+    pub fn with_cancelled_status(mut self) -> Self {
+        self.status_cancelled = true;
+        self
+    }
+
+    /// Make `git status --porcelain -z` fail, as it does over an index git cannot read.
+    #[must_use]
+    pub fn with_failing_status(mut self) -> Self {
+        self.status_fails = true;
+        self
+    }
+
     /// A ref other than a branch (`refs/gea/pr/7`), at `id`, as `show-ref` reads it.
     #[must_use]
     pub fn with_ref(mut self, refname: &str, id: &str) -> Self {
@@ -359,6 +396,10 @@ fn full_message(c: &CommitMessage) -> String {
     if c.body.is_empty() { c.subject.clone() } else { format!("{}\n\n{}", c.subject, c.body) }
 }
 
+/// The commit a checked-out branch with no tip of its own is at, as `show-ref` and `rev-parse
+/// HEAD` answer for it.
+const FAKE_HEAD: &str = "fakehead";
+
 impl GitCtx for FakeGit {
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let args: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -392,14 +433,50 @@ impl GitCtx for FakeGit {
                             .find(|b| b.name == name)
                             .map(|b| b.tip.clone())
                     })
-                    .or_else(|| self.refs.get(*refname).cloned());
+                    .or_else(|| self.refs.get(*refname).cloned())
+                    // The checked-out branch, at HEAD.
+                    .or_else(|| {
+                        let current = self.branch.as_deref()?;
+                        (refname.strip_prefix("refs/heads/") == Some(current))
+                            .then(|| FAKE_HEAD.to_owned())
+                    });
                 return Ok(match tip {
                     Some(tip) => GitOutput::success().with_stdout(format!("{tip}\n")),
                     None => GitOutput::failure(1, format!("fatal: '{refname}' - not a valid ref")),
                 });
             }
+            // HEAD, on a branch, where `show-ref` puts that branch: a commit of its own.
+            ["rev-parse", "--verify", "--quiet", "HEAD"]
+                if self.branch.is_some() && !self.revs.contains("HEAD") =>
+            {
+                // Where `show-ref` looks: the branches, then the refs.
+                let current = self.branch.as_deref().unwrap_or_default();
+                let at = self
+                    .branches
+                    .borrow()
+                    .iter()
+                    .find(|b| b.name == current)
+                    .map(|b| b.tip.clone())
+                    .or_else(|| self.refs.get(&format!("refs/heads/{current}")).cloned())
+                    .unwrap_or_else(|| FAKE_HEAD.to_owned());
+                return Ok(GitOutput::success().with_stdout(format!("{at}\n")));
+            }
             ["rev-parse", "--verify", "--quiet", rev] => {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
+            }
+            ["ls-remote", remote, _] if self.unreachable.iter().any(|u| u == remote) => {
+                return Ok(GitOutput::failure(
+                    128,
+                    format!("fatal: unable to access '{remote}': Could not resolve host: fake"),
+                ));
+            }
+            ["ls-remote", remote, _] if self.refusing.iter().any(|u| u == remote) => {
+                return Ok(GitOutput::failure(
+                    128,
+                    format!(
+                        "fatal: unable to access '{remote}': The requested URL returned error: 403"
+                    ),
+                ));
             }
             ["ls-remote", _remote, refname] => {
                 let mut advertised = self.advertised.borrow_mut();
@@ -431,6 +508,9 @@ impl GitCtx for FakeGit {
             }
             // A directory nothing is in: no `sequencer`, no `commondir` (a stopped pick is
             // `with_rev("CHERRY_PICK_HEAD")`).
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"] => {
+                return Ok(GitOutput::success().with_stdout("/fake/repo/.git\n".to_owned()));
+            }
             ["rev-parse", "--absolute-git-dir"] => {
                 return Ok(GitOutput::success().with_stdout("/fake/repo/.git\n".to_owned()));
             }
@@ -443,6 +523,12 @@ impl GitCtx for FakeGit {
             ["status", "--porcelain", "--untracked-files=normal"]
             | ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
+            }
+            ["status", "--porcelain", "-z", "--untracked-files=no"] if self.status_cancelled => {
+                return Err(crate::Error::new(crate::ErrorKind::Cancelled));
+            }
+            ["status", "--porcelain", "-z", "--untracked-files=no"] if self.status_fails => {
+                return Ok(GitOutput::failure(128, "fatal: unable to read the index"));
             }
             ["status", "--porcelain", "-z", "--untracked-files=no"] => {
                 let tracked: Vec<&str> =
@@ -477,10 +563,23 @@ impl GitCtx for FakeGit {
                     None => GitOutput::failure(2, format!("error: No such remote '{name}'")),
                 });
             }
+            // Where a fetch through a remote comes from.
+            ["remote", "get-url", name] => {
+                let remotes = self.remotes.borrow();
+                return Ok(match remotes.iter().find(|r| r.name == *name) {
+                    Some(r) => {
+                        GitOutput::success().with_stdout(r.fetch.clone().unwrap_or_default())
+                    }
+                    None => GitOutput::failure(2, format!("error: No such remote '{name}'")),
+                });
+            }
             // No file git was told to look away from.
             ["ls-files", "-v", "-z"] => return Ok(GitOutput::success()),
-            // No `pr checkout --detach` records (`refs/gea/pr/*`), and forgetting one succeeds.
-            ["for-each-ref", .., "refs/gea/pr"] => return Ok(GitOutput::success()),
+            // No `pr checkout --detach` records (`refs/gea/pr/*`) nor tips `-f` set aside, and
+            // forgetting one succeeds.
+            ["for-each-ref", .., "refs/gea/pr" | "refs/gea/kept"] => {
+                return Ok(GitOutput::success());
+            }
             ["update-ref", "-d", refname, ..] if refname.starts_with("refs/gea/") => {
                 return Ok(GitOutput::success());
             }
