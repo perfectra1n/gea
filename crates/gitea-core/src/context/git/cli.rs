@@ -562,21 +562,26 @@ fn output_within(
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let deadline = std::time::Instant::now() + limit;
-    let stop = |child: &mut std::process::Child| {
+    // Stopped by its own handle, and reaped on a thread of its own: a git in an uninterruptible
+    // wait (a stalled network filesystem) dies only once that returns, and the TAB that is
+    // waiting must not wait for that.
+    let stop = |mut child: std::process::Child| {
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = std::thread::Builder::new().name("git-reap".into()).spawn(move || {
+            let _ = child.wait();
+        });
     };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                stop(&mut child);
+                stop(child);
                 return Err(e);
             }
         }
         if std::time::Instant::now() >= deadline {
-            stop(&mut child);
+            stop(child);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("stopped after it ran longer than {}ms", limit.as_millis()),
