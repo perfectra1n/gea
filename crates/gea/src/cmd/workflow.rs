@@ -1013,10 +1013,13 @@ pub(crate) async fn resolve_file(
     let named: Vec<(String, &ContentsResponse)> =
         files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
     if blunt {
-        // Every exact hit: more than one is refused with their files, as any ambiguous name is,
-        // the name itself not quoted.
-        let hits: Vec<&ContentsResponse> =
-            named.iter().filter(|(name, _)| name == given).map(|(_, e)| *e).collect();
+        // Every exact hit, ignoring case as any name is matched: more than one is refused with
+        // their files, as any ambiguous name is, the name itself not quoted.
+        let hits: Vec<&ContentsResponse> = named
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(given))
+            .map(|(_, e)| *e)
+            .collect();
         return match hits.as_slice() {
             [entry] => Ok((*entry).clone()),
             [] => Err(unquoted_refusal().into()),
@@ -1846,6 +1849,9 @@ mod tests {
         let slug = RepoSlug::new("o", "r");
         assert_eq!(workflow_arg(named).unwrap(), named);
         assert_eq!(resolve_file(&api, &slug, named, None).await.unwrap().name, "mirror.yml");
+        // Ignoring case, as any name is matched.
+        let upper = "MIRROR TO //FORGE.TEST/@ACME.IO";
+        assert_eq!(resolve_file(&api, &slug, upper, None).await.unwrap().name, "mirror.yml");
         for blunt in [
             "x=https://ada:2024#Winter@forge.test/o/r",
             "Mirror to https://ada:2024#Winter@forge.test/o/r",
