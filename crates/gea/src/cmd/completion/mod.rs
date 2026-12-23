@@ -316,6 +316,7 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     # cursor last, as typed up to the cursor; an empty one after a space.
     # The quotes PowerShell reads: ' and ", and the curly ones it takes for them (U+2018 to U+201E).
     $quotes = [char[]]@(39, 34, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E)
+    $singles = [char[]]@(39, 0x2018, 0x2019, 0x201A, 0x201B)
     $words = [System.Collections.Generic.List[string]]::new()
     $current = $false
     foreach ($element in $commandAst.CommandElements) {
@@ -331,12 +332,17 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
                 # them (`'b.test'`, `--repo='o`, `'it''s'`).
                 $text = $element.Value
             } else {
-                $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset).TrimStart($quotes)
+                $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+                $single = $text.Length -gt 0 -and $singles -contains $text[0]
+                $text = $text.TrimStart($quotes)
                 # `--repo='o`: the quote opened after `=` is not part of the value.
                 $eq = $text.LastIndexOf('=')
                 if ($eq -ge 0 -and $eq + 1 -lt $text.Length -and $quotes -contains $text[$eq + 1]) {
+                    $single = $single -or $singles -contains $text[$eq + 1]
                     $text = $text.Remove($eq + 1, 1)
                 }
+                # Inside single quotes a doubled quote is one, as PowerShell reads it.
+                if ($single) { $text = [regex]::Replace($text, '[\x27\u2018-\u201B]{2}', "'") }
             }
             $words.Add($text)
             $current = $true

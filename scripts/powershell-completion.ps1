@@ -285,6 +285,11 @@ foreach ($case in $repoCases) {
     $hit = @($got | Where-Object { $_.Replace("''", "'").Trim("'", '"') -like "*$want" }).Count -gt 0
     Check "a repository completes: $line" $hit "$got"
 }
+# With the cursor inside a single-quoted word, its doubled '' is one quote, as PowerShell reads it.
+$inside = "gea issue list $on -R 'o/it''s' --web"
+$got = Complete $inside ("gea issue list $on -R 'o/it''s".Length)
+$hit = @($got | Where-Object { $_.Replace("''", "'").Trim("'") -like "*o/it's" }).Count -gt 0
+Check "a doubled quote inside a single-quoted word is one quote" $hit "$got"
 $labelCases = @(
     "gea issue edit 1 $on -R o/r --add-label='a go",
     "gea issue edit 1 $on -R o/r --add-label 'a go'"
