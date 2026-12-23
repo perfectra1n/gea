@@ -1962,6 +1962,36 @@ fn a_configured_credential_username_is_no_binding_name() {
     assert!(why.contains("no login") && !why.contains("jdoe"), "{why}");
 }
 
+/// Bug this prevents: `GEA_USER` selecting the login every command uses but not the one
+/// `auth logout` and `auth switch` act on, so `GEA_USER=bob gea auth logout` logged out the
+/// active login instead. Both select through the same rule: the environment's user among the
+/// host's saved logins.
+#[test]
+fn the_environment_user_selects_the_login_logout_and_switch_act_on() {
+    let dir = tmp();
+    let entry = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n\
+                 active_login = \"me\"\ncredential_store = \"file\"\n\n\
+                 [[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+                 [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
+    let out = cmd(dir.path())
+        .env("GEA_USER", "BOB")
+        .args(["auth", "switch", "--host", "127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let hosts = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(hosts.contains("active_login = \"bob\""), "{hosts}");
+    let out = cmd(dir.path())
+        .env("GEA_USER", "me")
+        .args(["auth", "logout", "--host", "127.0.0.1:9", "--yes"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let hosts = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!hosts.contains("me-token") && hosts.contains("bob-token"), "{hosts}");
+}
+
 /// Bug this prevents: `GEA_USER`, set in a shell for one instance, failing every command on
 /// another where no login has that name. The environment's user selects among saved logins; one
 /// that is not saved there leaves the active login, with a note. `--login` stays a hard error.

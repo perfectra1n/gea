@@ -56,7 +56,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         (Some(Origin::Env), None) => return nothing_saved(globals, &key),
         (Some(_) | None, _) => {}
     }
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+    // `--login`, else the environment's user among the host's saved logins, as every command
+    // selects one ([`GlobalOpts::login_for`]); else the host's active login.
+    let choice = globals.login_for(common::env(), &setup.hosts, &key);
+    if let Some(note) = &choice.note {
+        support::warn(note);
+    }
+    let login = setup.hosts.resolve_login(&key, choice.login.as_deref())?;
     let shown = crate::output::table::defang_line(&login);
     support::confirm(args.yes, support::Action::Question(&format!("Log {shown} out of {key}?")))?;
 
