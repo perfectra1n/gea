@@ -338,11 +338,17 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
                 # one quote of the value.
                 $opened = $text.Length -gt 0 -and $quotes -contains $text[0]
                 if ($opened) { $text = $text.Substring(1) }
-                # `--repo='o`: the quote opened after the first `=`, the one ending the flag's
-                # name, is not part of the value (`--add-label='x=` has another). Only in a flag:
-                # in a word that opened with a quote (`"x='y`), the quote is the value's.
-                $eq = if ($opened -or -not $text.StartsWith('-')) { -1 } else { $text.IndexOf('=') }
-                if ($eq -ge 0 -and $eq + 1 -lt $text.Length -and $quotes -contains $text[$eq + 1]) {
+                # `--repo='o`: in a flag, the quote that follows the first `=` a quote follows
+                # opens its value and is not part of it (`--add-label='x=y` has another `=` in
+                # it, `--add-label=x='y` is the value `x=y`). Only in a flag: in a word that
+                # opened with a quote (`"x='y`), the quote is the value's.
+                $eq = -1
+                if (-not $opened -and $text.StartsWith('-')) {
+                    for ($i = 0; $i + 1 -lt $text.Length; $i++) {
+                        if ($text[$i] -eq '=' -and $quotes -contains $text[$i + 1]) { $eq = $i; break }
+                    }
+                }
+                if ($eq -ge 0) {
                     $single = $single -or $singles -contains $text[$eq + 1]
                     $text = $text.Remove($eq + 1, 1)
                 }

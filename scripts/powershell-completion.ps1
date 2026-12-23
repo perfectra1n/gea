@@ -317,6 +317,17 @@ $got = Complete $line ("gea issue edit 1 $on -R o/r --add-label ""x='".Length)
 $hit = @($got | Where-Object { $_.Replace("''", "'") -match "x='y" }).Count -gt 0
 $miss = @($got | Where-Object { $_ -match '^[''"]?x=y[''"]?$' }).Count -eq 0
 Check 'a quote after = in a quoted value is part of it' ($hit -and $miss) "$got"
+# The quote a flag's value opens follows the first `=` a quote follows, not only the first `=`:
+# `--add-label=x='y` is the value `x=y`, as PowerShell reads it.
+$at = "gea issue edit 1 $on -R o/r --add-label=x='y"
+$got = Complete "$at' --web" $at.Length
+$vals = @($got | ForEach-Object { $_.Replace("''", "'").Trim("'", '"') })
+Check 'a quote after a later = in a flag is not part of the value' (($vals -contains '--add-label=x=y') -and -not ($vals -match "x='y")) "$got"
+# A double quote opened after the flag's `=` keeps a single quote inside it.
+$at = "gea issue edit 1 $on -R o/r --add-label=""x='"
+$got = Complete ($at + 'y" --web') $at.Length
+$vals = @($got | ForEach-Object { $_.Replace("''", "'").Trim("'", '"') })
+Check 'a quote inside a value opened after = is part of it' (($vals -match "x='y").Count -gt 0 -and -not ($vals -contains '--add-label=x=y')) "$got"
 # A label with curly quotes in it is inserted as one literal word: PowerShell would end a
 # single-quoted string at either, and run what follows.
 $evil = "x$([char]0x2019);Remove-Item -r ~;$([char]0x2019)"
