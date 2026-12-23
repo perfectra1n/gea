@@ -1446,6 +1446,10 @@ pub enum ErrorKind {
         failed: Vec<FailedRun>,
         /// What to say about the advice commands, on a line of its own under them: that a
         /// command naming a commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`).
         note: Option<String>,
     },
     /// `gea doctor` found at least one check that failed. The report, with each check's fix, is
@@ -1476,6 +1480,10 @@ pub enum ErrorKind {
         pending: Vec<String>,
         /// What to say about the advice commands, on a line of its own under them: that a
         /// command naming a commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`).
         note: Option<String>,
     },
     /// Gitea Actions produced no run at all for one commit, and `gea ci watch` gave up waiting
@@ -1502,6 +1510,10 @@ pub enum ErrorKind {
         workflow: Option<String>,
         /// What to say about the advice commands, on a line of its own under them: that a
         /// command naming a commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`).
         note: Option<String>,
     },
     /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
@@ -1680,6 +1692,10 @@ pub enum ErrorKind {
         retry: Option<render::Command>,
         /// What to say about `retry`, on a line of its own under it: that a command naming a
         /// commit for a branch does not follow pushes to it.
+        ///
+        /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
+        /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
+        /// pattern outside this crate must now name this field (or end in `..`).
         retry_note: Option<String>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
