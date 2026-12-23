@@ -721,7 +721,8 @@ async fn add_labels(
     api.client().json(Request::post(path).json_body(&body)?.scope("write:issue")).await
 }
 
-/// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`.
+/// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`. An answer for
+/// another milestone ([`same_milestone`]) is refused.
 ///
 /// A patch that leaves the due date alone does not send it: Gitea 28 keeps a due date a `PATCH`
 /// does not name. Gitea up to 1.26 sets it from every `PATCH`
@@ -743,11 +744,53 @@ pub async fn patch_milestone(
     };
     let answered: Milestone =
         cx.api.client().json(Request::patch(path.clone()).json_body(patch)?).await?;
+    same_milestone(existing, &answered, Changed::Yes)?;
     let (Some(had), None) = (had, answered.due_on) else {
         return Ok(answered);
     };
     let restore = MilestonePatch { due_on: Some(had.as_written()), ..MilestonePatch::default() };
-    cx.api.client().json(Request::patch(path).json_body(&restore)?).await
+    let restored: Milestone =
+        cx.api.client().json(Request::patch(path).json_body(&restore)?).await?;
+    same_milestone(existing, &restored, Changed::Yes)?;
+    Ok(restored)
+}
+
+/// Whether the request [`same_milestone`] checks the answer of changed what it reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Changed {
+    /// A read.
+    No,
+    /// A write: the milestone answered is the one it changed.
+    Yes,
+}
+
+/// Refuse `answered`, the server's answer for `existing` by its id, when it is another
+/// milestone: Gitea 28's route reads `{id}` as a title when no milestone has that id, so with
+/// `existing` gone, a milestone titled like its id answers in its place. A write has changed
+/// that one, which is said.
+fn same_milestone(existing: &Milestone, answered: &Milestone, changed: Changed) -> Result<()> {
+    if answered.id == existing.id {
+        return Ok(());
+    }
+    let instead = match changed {
+        Changed::No => String::new(),
+        Changed::Yes => format!(
+            ", and the change went to that one instead: milestone {} (id {})",
+            crate::output::table::defang_quoted_prose(&answered.title),
+            answered.id
+        ),
+    };
+    Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+        resource: Some(format!(
+            "milestone {}",
+            crate::output::table::defang_quoted_prose(&existing.title)
+        )),
+        state: Some("gone".to_owned()),
+        server_message: format!(
+            "milestone {} is no longer there; its id answered with another milestone{instead}",
+            existing.id
+        ),
+    }))
 }
 
 /// `existing`'s due date as the server has it now, by id: what tells a due date this `PATCH`
@@ -765,19 +808,7 @@ async fn due_on_now(
     path: &str,
 ) -> Result<Option<gitea_core::types::Timestamp>> {
     let now: Milestone = cx.api.client().json(Request::get(path.to_owned())).await?;
-    if now.id != existing.id {
-        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
-            resource: Some(format!(
-                "milestone {}",
-                crate::output::table::defang_quoted_prose(&existing.title)
-            )),
-            state: Some("gone".to_owned()),
-            server_message: format!(
-                "milestone {} is no longer there; its id answered with another milestone",
-                existing.id
-            ),
-        }));
-    }
+    same_milestone(existing, &now, Changed::No)?;
     Ok(now.due_on.filter(|at| !at.is_unset()))
 }
 

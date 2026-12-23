@@ -992,6 +992,32 @@ mod tests {
         assert_eq!(patches.len(), 1, "nothing put back");
     }
 
+    /// Bug this prevents: `milestone close 2.0` (id 8), deleted meanwhile, reporting success:
+    /// Gitea 28 reads the `{id}` of `PATCH /milestones/8` as a title when no milestone has that
+    /// id, and closes a milestone titled `8` instead. Its answer is another milestone's: refused,
+    /// saying which one the change went to.
+    #[tokio::test]
+    async fn a_patch_answered_by_another_milestone_is_refused() {
+        let fake = Arc::new(with_milestones().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/milestones/8",
+            Canned::json(200, r#"{"id":12,"title":"8","state":"closed"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx =
+            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let e = set_state(&mut cx, &TitleArgs { title: "2.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap_err();
+        let said = match e.kind() {
+            gitea_core::ErrorKind::StateConflict { server_message, .. } => server_message.clone(),
+            _ => panic!("{e:?}"),
+        };
+        assert!(said.contains("milestone \"8\" (id 12)"), "{said}");
+        assert!(!text(&buf).contains("Closed"), "{}", text(&buf));
+    }
+
     /// Bug this prevents: `create 1.0 --update-existing -e` opening a blank buffer, so saving it
     /// erased the milestone's description. The editor starts from it, and an untouched buffer
     /// changes nothing.
