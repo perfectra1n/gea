@@ -284,12 +284,29 @@ async fn resolve_branch(
     // pull request's number, or the commit. Either pastes back to the same thing and carries
     // nothing that looks like a password, where a masked name would look up another branch.
     let hidden = |s: &String| gitea_core::types::echoed(s) != *s;
-    let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: OPEN_PR_SCAN };
-    if let Some(pr) = support::resolve::pr_for_branch(api, slug, branch, how).await? {
+    // `OWNER:BRANCH` is how Gitea labels a fork's head, and no branch git takes (it refuses a
+    // `:` in a branch name). It names the fork's open pull request, as `gea pr` reads it, so
+    // that pull request is the one looked up, whatever repository its head is in; with none
+    // open, the branch the server has under that name, if any, and otherwise a refusal saying
+    // a fork's branch is reached through its pull request.
+    let fork = branch.contains(':');
+    let how = PrForBranch { states: StateFilter::Open, base_repo_only: !fork, scan: OPEN_PR_SCAN };
+    let scan = if fork {
+        let labelled = |pr: &PullRequest| pr.head.as_ref().is_some_and(|h| h.label == branch);
+        support::resolve::scan_for_branch_where(api, slug, branch, how, labelled).await?
+    } else {
+        support::resolve::scan_for_branch(api, slug, branch, how).await?
+    };
+    if let Some(pr) = scan.pr {
         let selector = selector.map(|s| if hidden(&s) { pr.number.to_string() } else { s });
         return from_pr(slug.clone(), &pr, selector);
     }
-    let sha = resolve::branch_tip(api, slug, branch).await?;
+    let sha = match resolve::branch_tip(api, slug, branch).await {
+        Err(e) if fork && e.answered_not_found() => {
+            return Err(no_fork_pull_request(slug, branch, scan.capped));
+        }
+        tip => tip?,
+    };
     // Looked up as typed; shown as typed too, so a hint pastes back, but masked when it surely
     // holds a password.
     let shown = gitea_core::types::shown(branch, gitea_core::types::echoed);
@@ -301,6 +318,29 @@ async fn resolve_branch(
     });
     let selector = selector.map(|s| if hidden(&s) { sha.to_string() } else { s });
     Ok(Found { slug: slug.clone(), label, sha, selector, note })
+}
+
+/// The refusal of `OWNER:BRANCH` with no open pull request labelled so: a fork's branch is
+/// reached only through its pull request into `slug`. The hint claims only what was checked.
+fn no_fork_pull_request(slug: &RepoSlug, branch: &str, capped: bool) -> gitea_core::Error {
+    let shown = gitea_core::types::shown(branch, gitea_core::types::echoed);
+    let scanned = if capped {
+        format!("none of the {OPEN_PR_SCAN} most recent open pull requests in {slug} has")
+    } else {
+        format!("no open pull request in {slug} has")
+    };
+    gitea_core::Error::new(gitea_core::ErrorKind::ResourceNotFound {
+        kind: gitea_core::error::Resource::PullRequest,
+        id: shown.clone(),
+        slug: Some(slug.clone()),
+        org: None,
+        // Discovered locally: the listing succeeded and nothing in it matched.
+        server_message: None,
+    })
+    .with_hint(format!(
+        "{scanned} the fork's branch {shown} as its head, and OWNER:BRANCH names a fork's branch \
+         only through its open pull request; pass the pull request's number, or the commit SHA"
+    ))
 }
 
 /// A commit, expanded to its full SHA.
@@ -723,6 +763,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
+    }
+
+    /// Bug this prevents: `gea ci alice:feature`, a fork's branch as Gitea labels its pull
+    /// request's head, unreachable: the fork's pull request was dropped as not the base
+    /// repository's, then the branch `alice:feature`, which git refuses as a name, was asked
+    /// for. It is the fork's open pull request, and without one it is refused saying so.
+    #[tokio::test]
+    async fn an_owner_colon_branch_is_the_forks_open_pull_request() {
+        let fork = format!(
+            r#"{{"number":9,"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"feature","label":"alice:feature","sha":"{OTHER}","repo_id":2,"repo":{{"id":2}}}}}}"#
+        );
+        let list = format!("[{},{fork}]", pr_json(7, "feature", SHA));
+        let fake = Arc::new(on(
+            on_fn(
+                with_settings(testing::transport()),
+                "GET",
+                "/api/v1/repos/o/r/pulls",
+                move |c| paged(c, &list),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/branches/bob%3Afeature",
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
+        ));
+        let api = testing::api(fake);
+        let r = resolve_branch(&api, &slug(), "alice:feature", Some("alice:feature".into()))
+            .await
+            .unwrap();
+        assert_eq!((r.sha.as_str(), r.label.as_str()), (OTHER, "PR #9 (alice:feature)"));
+        let e = resolve_branch(&api, &slug(), "bob:feature", Some("bob:feature".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let said = gitea_core::error::render::error_line(&e);
+        assert!(said.contains("fork") && said.contains("bob:feature"), "{said}");
     }
 
     #[tokio::test]
