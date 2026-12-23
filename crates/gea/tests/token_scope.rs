@@ -2055,3 +2055,31 @@ fn the_helper_says_gea_user_was_passed_over_only_when_it_was() {
     assert!(said.contains("password=me-token\n"), "{said}");
     assert!(why.contains("GEA_USER"), "{why}");
 }
+
+/// Bug this prevents: `repo set-default o/r` with `GEA_HOST` in the environment recording the
+/// variable's instance in the checkout's pin, where it stays when the variable is gone. A host
+/// is recorded only when the repository or `--host` names one.
+#[test]
+fn a_pin_records_no_host_the_environment_named() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@work-forge:whatever/thing.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("GEA_HOST", &name)
+        .args(["repo", "set-default", "o/r"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let pinned = std::process::Command::new("git")
+        .args(["config", "--get", "remote.origin.gea-resolved"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), "o/r");
+}

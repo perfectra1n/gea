@@ -98,8 +98,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let candidates = candidates(rt)?;
     match &args.repo {
         // A host named, in the repository or with `--host`, is recorded with it: how a checkout
-        // whose remote may be on either of two saved instances says which.
-        Some(arg) if arg.owner().is_some() && (arg.host().is_some() || rt.host_named()) => {
+        // whose remote may be on either of two saved instances says which. Not `GEA_HOST`'s, an
+        // environment's choice that a pin would outlive.
+        Some(arg)
+            if arg.owner().is_some()
+                && (arg.host().is_some()
+                    || matches!(rt.host_source(), crate::runtime::HostSource::Flag)) =>
+        {
             let host = match arg.host() {
                 Some(named) => {
                     // A host named twice, in the repository and with `--host`, is one host, as
