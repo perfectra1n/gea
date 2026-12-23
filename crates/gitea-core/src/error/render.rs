@@ -2534,9 +2534,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(format!(
                 "say which instance {endpoint} is: an SSH remote names neither a port nor a path."
             )))
-            .todo(Line::step(1, "gea repo set-default HOST/OWNER/NAME").and_text("  (pin it for this checkout)"))
-            .todo(Line::step(2, command("config set ssh_host ALIAS", Some("HOST"), None)).and_text("  (write the remote through an SSH alias for it)"))
-            .todo(Line::step(3, "--host HOST").and_text("  (choose for one command)")),
+            .todo(Line::step(1, blank("gea repo set-default HOST/OWNER/NAME")).and_text("  (pin it for this checkout)"))
+            .todo(Line::step(2, blank(command("config set ssh_host ALIAS", Some("HOST"), None))).and_text("  (write the remote through an SSH alias for it)"))
+            .todo(Line::step(3, blank("--host HOST")).and_text("  (choose for one command)")),
         RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
             .fact("remote", remote)
             .fact("host", host)
@@ -5147,9 +5147,16 @@ mod tests {
         let angled = cmd.match_indices('<').any(|(i, _)| {
             cmd[i + 1..].starts_with(|c: char| c.is_alphabetic()) && cmd[i..].contains('>')
         });
+        // Setting headers replaces them all, a choice to weigh; `NAME:` removes that one header
+        // alone, a command to run.
+        let removes_one_header = cmd
+            .split_whitespace()
+            .skip_while(|w| *w != "headers")
+            .nth(1)
+            .is_some_and(|w| w.trim_matches('\'').ends_with(':'));
         angled
             || cmd.contains("/path/to/")
-            || cmd.contains("config set headers")
+            || cmd.contains("config set headers") && !removes_one_header
             || cmd.split_whitespace().any(|w| {
                 w.starts_with("SHA256:")
                     || BLANKS.contains(
