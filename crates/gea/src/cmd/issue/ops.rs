@@ -1020,23 +1020,25 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
     // an editor is consumed; the flags below then take the copy already read.
     let mut current = Current::of(a.target.number);
-    if a.editor || !assignees.is_empty() {
+    let labels_given = !a.add_label.is_empty() || !a.remove_label.is_empty();
+    let milestone_given = a.milestone.is_some() || a.remove_milestone;
+    if a.editor || !assignees.is_empty() || labels_given || milestone_given {
         current.get(cx).await?;
     }
 
+    // The milestone, the assignees and the labels are looked up before stdin or an editor is
+    // read, as the boards and the ref are: a typo is refused before any text is typed. The
+    // labels are settled now and written after the `PATCH`.
     let mut patch = IssuePatch::default();
-    edit_text(cx, a, &mut current, &mut patch).await?;
-
     let (milestone, before_milestone) = edited_milestone(cx, a, &mut current).await?;
     patch.milestone = milestone;
-
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
     patch.r#ref = issue_ref;
-
-    // Settled now, written after the `PATCH`: every name is resolved before anything is written.
     let (labels, notes) = plan_labels(cx, a, &mut current).await?;
+
+    edit_text(cx, a, &mut current, &mut patch).await?;
 
     let n = a.target.number;
     let mut issue = if patch.is_empty() {
@@ -2759,6 +2761,32 @@ mod tests {
         let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
         assert!(result.unwrap_err().to_string().contains("no branch or tag"));
         assert!(!marker.exists(), "the editor opened before the ref was checked");
+    }
+
+    /// Bug this prevents: `issue edit -e -m nope` (or `--add-label nope`) opening the editor,
+    /// and the text edited there lost to the refusal of the name afterwards. Every name is looked
+    /// up first.
+    #[test]
+    fn an_edits_bad_milestone_or_label_is_refused_before_the_editor_opens() {
+        for flags in [&["-m", "nope"][..], &["--add-label", "nope"][..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("opened");
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", "/api/v1/repos/o/r/milestones", testing::one_page("[]"));
+            let fake = Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page("[]"),
+            ));
+            crate::runtime::testing::configure("editor", &format!("touch {} &&", marker.display()));
+            let mut argv = vec!["issue", "edit", "1", "-e", "-R", "o/r"];
+            argv.extend_from_slice(flags);
+            let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+            assert!(result.is_err(), "{flags:?}");
+            assert!(!marker.exists(), "{flags:?}: the editor opened before the name was checked");
+        }
     }
 
     /// Bug this prevents: `issue create -e --ref nope` opening the editor, and the prose typed
