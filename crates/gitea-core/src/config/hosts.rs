@@ -898,6 +898,22 @@ impl Hosts {
         Ok(&mut self.data.hosts[pos])
     }
 
+    /// The saved entry other than `except` at the address `url`, as a URL reads it: the same
+    /// scheme, host and effective port (`https://h:443` is `https://h`), and the same path but
+    /// for a trailing slash. For a host about to move there, which would be saved twice.
+    pub fn saved_at(&self, url: &str, except: &HostKey) -> Option<&HostEntry> {
+        let at = url::Url::parse(url).ok()?;
+        let same = |u: &str| {
+            url::Url::parse(u).is_ok_and(|u| {
+                u.scheme() == at.scheme()
+                    && u.host() == at.host()
+                    && u.port_or_known_default() == at.port_or_known_default()
+                    && u.path().trim_end_matches('/') == at.path().trim_end_matches('/')
+            })
+        };
+        self.data.hosts.iter().find(|h| &h.name != except && same(&h.url))
+    }
+
     /// Moves the saved entry `input` names to https when `input` is written with `https://` and
     /// the entry is saved over http, as `auth login` does for a new login, and nothing else:
     /// `active` and every other entry are left as they are. The address before and after, when

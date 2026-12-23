@@ -494,8 +494,7 @@ fn move_to_https(
         let cleared = apply_settings(setup, &moved, args)?;
         return Ok((moved, cleared));
     }
-    let at = |u: &str| u.trim_end_matches('/').eq_ignore_ascii_case(https.trim_end_matches('/'));
-    if let Some(other) = setup.hosts.hosts().iter().find(|h| h.name != *key && at(&h.url)) {
+    if let Some(other) = setup.hosts.saved_at(https, key) {
         let other = other.name.clone();
         // raw on purpose: the names hosts.toml saves, which the user gave
         return Err(support::usage(format!(
@@ -788,6 +787,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--with-token"), "{e}");
+    }
+
+    /// Bug this prevents: a saved host moved onto an address another entry is saved at, but
+    /// spelled another way (`https://git.lan:443` for `https://git.lan`), as the two addresses
+    /// were compared as text.
+    #[test]
+    fn a_move_onto_another_spelling_of_a_saved_address_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"http://git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://GIT.lan:443/\"\n",
+        )
+        .unwrap();
+        let mut setup = Setup {
+            config: gitea_core::config::Config::empty_at(dir.path()),
+            hosts: gitea_core::config::Hosts::load_at(&path).unwrap(),
+        };
+        let args = Args {
+            with_token: true,
+            token: None,
+            insecure_storage: false,
+            scopes: Vec::new(),
+            web: false,
+            with_password: false,
+            create_token: false,
+            token_name: None,
+            ssh_key: None,
+            ssh_agent_key: None,
+            no_browser: false,
+            client_id: None,
+            timeout: 120,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
+            headers: Vec::new(),
+        };
+        let key = HostKey::parse("git.lan").unwrap();
+        let e = move_to_https(&mut setup, &key, "https://git.lan", false, &args)
+            .expect_err("box is already there");
+        assert!(e.to_string().contains("box"), "{e}");
     }
 
     /// Gitea's scopes are not GitHub's, and the suggested set must be spelled in Gitea's
