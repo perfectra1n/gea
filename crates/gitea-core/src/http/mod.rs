@@ -853,8 +853,10 @@ impl Client {
 
     /// The same client — instance, credential, transport — that sends each request once, with
     /// no retry after an answer that may have been lost: for a write that is not safe to repeat.
-    /// A `429` is still retried as the policy allows, since a rate limit refuses a request before
-    /// anything is done; a `5xx` or a transport failure is not.
+    /// What reached nothing is still retried as the policy allows: a `429`, since a rate limit
+    /// refuses a request before anything is done, and a transport failure that never reached the
+    /// server (a name that did not resolve, a connection refused before anything was sent, a
+    /// connect timeout). A `5xx`, and a failure once the request may have been sent, are not.
     ///
     /// A `DELETE` is retried by default, as HTTP calls it idempotent, but not every route is: one
     /// that names its target by id *or by name* (Gitea's `DELETE /milestones/{id}` falls back to
