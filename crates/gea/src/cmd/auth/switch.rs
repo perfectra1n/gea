@@ -57,13 +57,9 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         )));
     }
 
-    // `--login`, else the environment's user among the host's saved logins, as every command
-    // selects one ([`GlobalOpts::login_for`]).
-    let choice = globals.login_for(common::env(), &setup.hosts, &key);
-    if let Some(note) = &choice.note {
-        support::warn(note);
-    }
-    let login = match choice.login.as_deref() {
+    // `--login`, or asked: switching is choosing, and `GEA_USER` set in a shell for every
+    // command is not a choice made here.
+    let login = match globals.login.as_deref() {
         Some(u) => setup.hosts.resolve_login(&key, Some(u))?,
         None => support::interact::choose(
             support::interact::may_prompt_for(&setup.config, Some(key.as_str())),

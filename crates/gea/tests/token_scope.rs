@@ -1975,11 +1975,12 @@ fn a_configured_credential_username_is_no_binding_name() {
 }
 
 /// Bug this prevents: `GEA_USER` selecting the login every command uses but not the one
-/// `auth logout` and `auth switch` act on, so `GEA_USER=bob gea auth logout` logged out the
-/// active login instead. Both select through the same rule: the environment's user among the
-/// host's saved logins.
+/// `auth logout` acts on, so `GEA_USER=bob gea auth logout` logged out the active login instead;
+/// and the environment's pick unsaid. Logout selects as every command does and names the login,
+/// `--yes` or not; `auth status` marks the login the environment selects. `auth switch` is a
+/// choice made there, by `--login` or the question, never by `GEA_USER`.
 #[test]
-fn the_environment_user_selects_the_login_logout_and_switch_act_on() {
+fn the_environment_user_selects_the_login_logout_acts_on_and_status_shows() {
     let dir = tmp();
     let entry = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n\
                  active_login = \"me\"\ncredential_store = \"file\"\n\n\
@@ -1991,15 +1992,21 @@ fn the_environment_user_selects_the_login_logout_and_switch_act_on() {
         .args(["auth", "switch", "--host", "127.0.0.1:9"])
         .output()
         .expect("runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "switched by GEA_USER");
     let hosts = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
-    assert!(hosts.contains("active_login = \"bob\""), "{hosts}");
+    assert!(hosts.contains("active_login = \"me\""), "{hosts}");
+    let out = cmd(dir.path()).env("GEA_USER", "BOB").args(["auth", "status"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    let bob = said.split("account bob").nth(1).unwrap_or_default();
+    assert!(bob.contains("Selected by GEA_USER"), "{said}");
     let out = cmd(dir.path())
         .env("GEA_USER", "me")
         .args(["auth", "logout", "--host", "127.0.0.1:9", "--yes"])
         .output()
         .expect("runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let note = String::from_utf8_lossy(&out.stderr);
+    assert!(note.contains("GEA_USER selects me"), "{note}");
     let hosts = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
     assert!(!hosts.contains("me-token") && hosts.contains("bob-token"), "{hosts}");
 }

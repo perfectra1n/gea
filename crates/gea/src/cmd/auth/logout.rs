@@ -64,6 +64,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
     let login = setup.hosts.resolve_login(&key, choice.login.as_deref())?;
     let shown = crate::output::table::defang_line(&login);
+    // Chosen by the environment, not on this command line: said, `--yes` or not.
+    if let Some(var) = choice.by.as_deref().filter(|by| *by != "--login") {
+        support::warn(&format!("note: {var} selects {shown} on {key}; logging it out"));
+    }
     support::confirm(args.yes, support::Action::Question(&format!("Log {shown} out of {key}?")))?;
 
     let mut creds = setup.credentials(Some(&key));
