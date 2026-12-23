@@ -736,6 +736,10 @@ pub struct Config {
     dir: PathBuf,
     path: PathBuf,
     table: toml::Table,
+    /// The file as it was read, for a save to apply only what this run changed to it as it is
+    /// then (see `save::merged`), and its text, to tell whether it changed meanwhile.
+    base: toml::Table,
+    read_text: Option<String>,
 }
 
 impl Config {
@@ -752,19 +756,26 @@ impl Config {
     /// settings the user believes are in effect.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join(CONFIG_FILE);
-        let table = match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        let (table, read_text) = match std::fs::read_to_string(&path) {
+            Ok(text) => (
+                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?,
+                Some(text),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (toml::Table::new(), None),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { dir: dir.to_owned(), path, table })
+        Ok(Self { dir: dir.to_owned(), path, base: table.clone(), table, read_text })
     }
 
     /// An empty in-memory config rooted at `dir`. Used by tests and by `gea config init`.
     pub fn empty_at(dir: &Path) -> Self {
-        Self { dir: dir.to_owned(), path: dir.join(CONFIG_FILE), table: toml::Table::new() }
+        Self {
+            dir: dir.to_owned(),
+            path: dir.join(CONFIG_FILE),
+            table: toml::Table::new(),
+            base: toml::Table::new(),
+            read_text: None,
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -780,9 +791,36 @@ impl Config {
         self.dir.join(HOSTS_FILE)
     }
 
+    /// Writes `config.toml`. Another gea may have saved it since this one read it: under the
+    /// file's lock it is read again, and only what this run changed is applied to it (see
+    /// `save::merged`), as [`Hosts::save`](hosts::Hosts::save) does. One that changed and no
+    /// longer reads is left as it is, and the save refused.
     pub fn save(&self) -> Result<()> {
-        let text = toml::to_string_pretty(&self.table)
-            .map_err(|e| local_failure("cannot serialize config", e))?;
+        let serialize = |t: &toml::Table| {
+            toml::to_string_pretty(t).map_err(|e| local_failure("cannot serialize config", e))
+        };
+        let _lock = save::lock(&through_links(&self.path)?, save::PATIENCE)?;
+        let now = match std::fs::read_to_string(&self.path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let text = if now == self.read_text {
+            serialize(&self.table)?
+        } else {
+            let theirs = match &now {
+                None => toml::Table::new(),
+                Some(text) => toml::from_str::<toml::Table>(text).map_err(|e| {
+                    usage(format!(
+                        "not saved: config.toml changed since gea read it, and {}; fix it, then \
+                         run this again",
+                        crate::error::render::error_headline(&invalid_toml(&self.path, text, &e))
+                    ))
+                })?,
+            };
+            // `config.toml` has no list of named entries, so nothing it holds is "gone".
+            serialize(&save::merged(&self.base, &self.table, theirs).0)?
+        };
         write_atomic(&self.path, &text, None)
     }
 
@@ -1100,6 +1138,30 @@ fn render_scalar(v: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: two gea saving `config.toml` at once (`alias set` in one shell,
+    /// `config set pager` in another), the later writing back the file as it had read it, so
+    /// the other's change was lost. A save applies only what this run changed to the file as it
+    /// is now.
+    #[test]
+    fn a_config_save_keeps_what_another_gea_saved_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        std::fs::write(&path, "pager = \"less\"\n").unwrap();
+        let mut config = Config::load_from_dir(dir.path()).unwrap();
+        // Another gea sets an editor meanwhile.
+        std::fs::write(&path, "pager = \"less\"\neditor = \"vi\"\n").unwrap();
+        config.set(None, "pager", "cat").unwrap();
+        config.save().unwrap();
+        let saved = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(saved.get(None, "pager").as_deref(), Some("cat"));
+        assert_eq!(saved.get(None, "editor").as_deref(), Some("vi"));
+        // One that no longer reads is never written over.
+        std::fs::write(&path, "pager = [\n").unwrap();
+        config.set(None, "pager", "more").unwrap();
+        assert!(config.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pager = [\n");
+    }
 
     /// Bug this prevents: the first test to ask for save notes keeping them for the whole test
     /// binary, so each later test's collector heard nothing and its result hung on test order.
