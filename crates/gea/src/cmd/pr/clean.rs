@@ -210,19 +210,19 @@ async fn tidy(
     }
     // Done, but in conflict (exit 1); what and how to recover is in the warning already said.
     match left_in_conflict {
-        Some((base, true)) => Err(Error::new(ErrorKind::StateConflict {
+        Some((base, true)) => Err(Error::new(ErrorKind::WorkTreeConflict {
             resource: Some(defang_line(&format!("branch {base}"))),
             state: Some("in conflict".to_owned()),
-            server_message: defang_line(&format!(
+            found: defang_line(&format!(
                 "#{n} is cleaned up, but fast-forwarding {base} left the uncommitted changes in \
                  conflict: see the warning above"
             )),
         })),
         // Moved, unchecked (exit 1): not said to be fine when it may not be.
-        Some((base, false)) => Err(Error::new(ErrorKind::StateConflict {
+        Some((base, false)) => Err(Error::new(ErrorKind::WorkTreeConflict {
             resource: Some(defang_line(&format!("branch {base}"))),
             state: Some("unchecked for conflicts".to_owned()),
-            server_message: defang_line(&format!(
+            found: defang_line(&format!(
                 "#{n} is cleaned up and {base} fast-forwarded, but git could not say whether \
                  the uncommitted changes are in conflict: look with `git status`"
             )),

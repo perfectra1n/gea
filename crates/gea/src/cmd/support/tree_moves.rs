@@ -155,10 +155,10 @@ pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
     }
     // Done, but in conflict: the state it left refuses to be called done (exit 1), which is no
     // fault of the command line (a usage error's 2).
-    Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+    Err(gitea_core::Error::new(gitea_core::ErrorKind::WorkTreeConflict {
         resource: Some(defang_line(&format!("branch {branch}"))),
         state: Some("in conflict".to_owned()),
-        server_message: defang_line(&format!(
+        found: defang_line(&format!(
             "{branch} was moved, but the uncommitted changes git put back afterwards \
          (merge.autoStash) clash with it, and are now conflicts in {}; they are kept in \
          `git stash list` too. Resolve them and `git stash drop`; or put the branch back where it \

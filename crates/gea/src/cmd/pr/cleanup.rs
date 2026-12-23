@@ -981,8 +981,8 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
             // Conflicts only when that is what was found; git failing to say is a fast-forward
             // done that could not be checked.
             Err(e) => match e.kind() {
-                gitea_core::ErrorKind::StateConflict { server_message, .. } => {
-                    FastForward::Conflicts(server_message.clone())
+                gitea_core::ErrorKind::WorkTreeConflict { found, .. } => {
+                    FastForward::Conflicts(found.clone())
                 }
                 _ => FastForward::Unchecked(e.to_string()),
             },
