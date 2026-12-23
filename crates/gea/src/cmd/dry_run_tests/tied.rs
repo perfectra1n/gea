@@ -61,13 +61,19 @@ const PATHS: &[&[&str]] = &[
     &["package", "list", "acme"],
 ];
 
-/// Whether `call` (`METHOD /path`) is about one repository.
+/// Whether `call` (`METHOD /path`) is about the repository these cases name (`o/r`), by id, or
+/// an owner's packages: what a porcelain command must not ask a guessed instance.
 fn names_a_repository(call: &str) -> bool {
     let (method, path) = call.split_once(' ').expect("METHOD PATH");
-    match path.strip_prefix("/api/v1") {
-        Some(path) => crate::api::names_repository(method, path),
-        None => path.starts_with("/o/r"),
-    }
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    // A write that makes a repository (`POST /orgs/acme/repos`, `/repos/migrate`, a fork).
+    let makes_one = method != "GET"
+        && (path.ends_with("/repos") || path.ends_with("/forks") || path == "/repos/migrate");
+    makes_one
+        || path.contains("/o/r")
+        || path.starts_with("/repositories/")
+        || path.starts_with("/packages/")
+        || path.contains("/unadopted/")
 }
 
 /// What `argv` asked for in a tied checkout, and how it ended: as a dry run, which asks what it
@@ -139,12 +145,49 @@ fn no_command_asks_a_guessed_instance_for_a_repository() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// What no repository is about goes to the active instance, as it does anywhere.
+/// What names nobody's data (the instance's version and settings, the signed-in user) still
+/// goes to the active instance, as it does anywhere.
 #[test]
-fn what_names_no_repository_still_goes_to_the_active_instance() {
-    for argv in [&["api", "user"][..], &["api", "repos/search"]] {
+fn what_names_nobody_still_goes_to_the_active_instance() {
+    for argv in
+        [&["api", "user"][..], &["api", "version"], &["api", "settings/api"], &["api", "nodeinfo"]]
+    {
         let (calls, result) = asked(argv, &[]);
         result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         assert!(!calls.is_empty(), "{argv:?}");
     }
+    // Through `gea web` too: not refused for the guess (here it needs a web session instead).
+    let (_, result) = asked(&["web", "api/v1/version"], &[]);
+    assert!(
+        !result.is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. })),
+        "web api/v1/version refused for the guess"
+    );
+}
+
+/// Bug this prevents: one owner-scoped route after another (`orgs/{org}`, `admin/users`,
+/// `user/settings/repos`) slipping past a route-by-route test of what names a repository or an
+/// owner, and going to the guessed instance. Every operation the API has, through `gea api` and
+/// as `gea raw` decides it, is refused there but the few that name nobody.
+#[test]
+fn every_api_operation_but_those_naming_nobody_is_refused() {
+    let mut wrong = Vec::new();
+    for op in gitea_client::meta::OPS {
+        let path: String = op
+            .path
+            .split('/')
+            .map(|s| if s.starts_with('{') { "x1" } else { s })
+            .collect::<Vec<_>>()
+            .join("/");
+        let nobody = crate::api::names_nobody(op.method, &path);
+        if nobody != crate::api::names_nobody(op.method, op.path) {
+            wrong.push(format!("raw {} {}: decided otherwise than api", op.method, op.path));
+        }
+        let (calls, result) = asked(&["api", "-X", op.method, &path], &[]);
+        let refused =
+            result.is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }));
+        if nobody == refused || (refused && !calls.is_empty()) {
+            wrong.push(format!("api -X {} {path}: refused {refused}, {calls:?}", op.method));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

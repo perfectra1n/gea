@@ -677,11 +677,11 @@ impl Runtime {
         Ok(self.repo.get_or_init(|| ctx))
     }
 
-    /// Refuses a request about a repository on this runtime's host when that host is only a
-    /// guess: nothing named it (`--host`, the environment), and the checkout's remote may be on
-    /// either of two saved instances ([`ErrorKind::RemoteOnSeveralHosts`]), of which this is only
-    /// the active one. For the commands that take a path (`api`, `raw`, `web`) and so name a
-    /// repository without resolving one.
+    /// Refuses a request on this runtime's host when that host is only a guess: nothing named it
+    /// (`--host`, the environment), and the checkout's remote may be on either of two saved
+    /// instances ([`ErrorKind::RemoteOnSeveralHosts`]), of which this is only the active one. The
+    /// commands that take a path (`api`, `raw`, `web`) ask it of every request but the few that
+    /// name nobody's data (`crate::api::names_nobody`).
     pub fn refuse_a_guessed_host(&self, globals: &GlobalOpts) -> Result<()> {
         if matches!(self.source, HostSource::Flag | HostSource::Env(_)) {
             return Ok(());

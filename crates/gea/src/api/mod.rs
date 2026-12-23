@@ -452,99 +452,34 @@ async fn endpoint_path(
         None => (trimmed, Vec::new()),
     };
     let path = strip_api_prefix(&as_sent(path)?);
-    // A repository's route on a host that is only a guess goes nowhere.
-    if names_repository(method, &path) {
+    // On a host that is only a guess, only what names nobody's data goes anywhere.
+    if !names_nobody(method, &path) {
         rt.refuse_a_guessed_host(globals)?;
     }
     Ok((path, query))
 }
 
-/// Whether `method path`, an API request (`GET /repos/o/r/issues`, `POST /orgs/acme/repos`), is
-/// about one repository: the operation it is, matched as Gitea routes it (the method, a literal
-/// word where the operation has one, any segment for a parameter, the most literal operation
-/// winning), names or makes one ([`op_names_repository`]). A path under `/repos/OWNER/NAME`
-/// that matches no operation (a route newer than this build) is taken for one as well.
-pub(crate) fn names_repository(method: &str, path: &str) -> bool {
-    let segments: Vec<&str> = path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let best = gitea_client::meta::OPS
-        .iter()
-        .filter_map(|op| {
-            let template: Vec<&str> = op.path.split('/').filter(|s| !s.is_empty()).collect();
-            if template.len() != segments.len() {
-                return None;
-            }
-            let mut literal = 0;
-            for (t, s) in template.iter().zip(&segments) {
-                if t.starts_with('{') {
-                    continue;
-                }
-                if !t.eq_ignore_ascii_case(s) {
-                    return None;
-                }
-                literal += 1;
-            }
-            // The operation of this method first; another of the path's, where none is.
-            Some((op.method.eq_ignore_ascii_case(method), literal, op))
-        })
-        .max_by_key(|(same, literal, _)| (*same, *literal));
-    match best {
-        Some((true, _, op)) => op_names_repository(op),
-        // Another method's operation says what the path is about, never what this request's
-        // body makes: `PATCH /repos/migrate` is no migration.
-        Some((false, _, op)) => {
-            template_names_repository(op.path) || template_names_packages(op.path)
-        }
-        None => {
-            let first = |word: &str| segments.first().is_some_and(|s| s.eq_ignore_ascii_case(word));
-            first("repos") && segments.len() >= 3 || first("packages") && segments.len() >= 2
-        }
-    }
-}
+/// The requests that name nobody's data: the instance's own version, settings and NodeInfo, and
+/// the signed-in user, read with `GET`. In a checkout whose remote may be on either of two saved
+/// instances, every other request (a repository's, an organization's, a user's, an admin's, one
+/// newer than this build) goes nowhere until `--host` says which instance: deciding route by
+/// route what names an owner let one owner-scoped route after another through.
+const NAMES_NOBODY: &[&str] = &[
+    "/version",
+    "/nodeinfo",
+    "/settings/api",
+    "/settings/attachment",
+    "/settings/repository",
+    "/settings/ui",
+    "/user",
+];
 
-/// Whether the operation `op` is about one repository, or one owner's packages
-/// ([`template_names_packages`]): its path names one ([`template_names_repository`]), or it is
-/// a write that makes one, by the body the
-/// specification gives it (`POST /orgs/{org}/repos`, `/user/repos`, `/repos/migrate`, a fork, a
-/// repository from a template): made on a guessed instance, it would be made on the wrong one.
-pub(crate) fn op_names_repository(op: &gitea_client::meta_types::OpMeta) -> bool {
-    const MAKES_A_REPOSITORY: &[&str] =
-        &["CreateRepoOption", "MigrateRepoOptions", "CreateForkOption", "GenerateRepoOption"];
-    template_names_repository(op.path)
-        || template_names_packages(op.path)
-        || (!op.method.eq_ignore_ascii_case("GET")
-            && op.body.is_some_and(|b| MAKES_A_REPOSITORY.contains(&b.type_name)))
-}
-
-/// Whether an operation's path `template` is about one owner's packages (`/packages/{owner}/…`):
-/// read or written on a guessed instance, they may be another owner's of that name, as the
-/// package commands refuse them.
-pub(crate) fn template_names_packages(template: &str) -> bool {
-    let mut segments = template.split('/').filter(|s| !s.is_empty());
-    segments.next().is_some_and(|s| s.eq_ignore_ascii_case("packages")) && segments.next().is_some()
-}
-
-/// Whether an operation's path `template` is about one repository, by its shape: a parameter
-/// naming one (`{repo}`, `{template_repo}`, `{repo_name}`), a route under
-/// `/repos/{owner}/{name}`, or one repository by id (`/repositories/{id}`).
-pub(crate) fn template_names_repository(template: &str) -> bool {
-    let segments: Vec<&str> = template.split('/').filter(|s| !s.is_empty()).collect();
-    fn param(s: &str) -> Option<&str> {
-        s.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-    }
-    let names_one = segments
-        .iter()
-        .copied()
-        .filter_map(param)
-        .any(|name| name.ends_with("repo") || name.ends_with("repo_name"));
-    let under_one = matches!(segments.as_slice(), ["repos", o, n, ..] if param(o).is_some() && param(n).is_some());
-    let by_id = matches!(segments.as_slice(), ["repositories", id] if param(id).is_some());
-    names_one || under_one || by_id
+/// Whether `method path`, an API request (`/version`, as after `/api/v1`), is one of
+/// [`NAMES_NOBODY`]: a `GET` of exactly that path, in any case, with or without a trailing `/`.
+pub(crate) fn names_nobody(method: &str, path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = format!("/{}", path.trim_matches('/'));
+    method.eq_ignore_ascii_case("GET") && NAMES_NOBODY.iter().any(|p| p.eq_ignore_ascii_case(&path))
 }
 
 /// `endpoint` with every `\` in its path (in front of any `?`) read as the `/` a URL parser reads
@@ -1014,45 +949,26 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: a route whose repository parameter has another name
-    /// (`/repos/{template_owner}/{template_repo}/generate`, a package's `{repo_name}`, a
-    /// repository by id) taken for one about no repository, and sent to a guessed instance.
+    /// The requests that name nobody's data are those few `GET`s, spelled any way the path
+    /// may be; anything else, another method on them included, names somebody's.
     #[test]
-    fn every_route_about_a_repository_names_one() {
-        for path in [
-            "/repos/o/r",
-            "/repos/o/r/issues/3",
-            "/repos/o/t/generate",
-            "/packages/acme/generic/tool/-/link/r",
-            "/repositories/12",
-            "/user/starred/o/r",
-            "/repos/o/r/a-route-newer-than-this-build",
-            // Gitea's router matches the path in any case.
-            "/Repos/o/r/a-route-newer-than-this-build",
+    fn only_a_few_reads_name_nobody() {
+        for path in ["/version", "version", "/VERSION/", "/settings/api", "/nodeinfo", "/user"] {
+            assert!(names_nobody("GET", path), "{path}");
+            assert!(names_nobody("get", path), "{path}");
+        }
+        for (method, path) in [
+            ("PATCH", "/user"),
+            ("GET", "/user/repos"),
+            ("GET", "/user/settings"),
+            ("GET", "/orgs/acme"),
+            ("GET", "/admin/users"),
+            ("GET", "/repos/search"),
+            ("GET", "/repos/o/r"),
+            ("GET", "/a-route-newer-than-this-build"),
+            ("POST", "/markdown"),
         ] {
-            assert!(names_repository("GET", path), "{path}");
-        }
-        for path in
-            ["/user", "/repos/search", "/repos/issues/search", "/orgs/acme/repos", "/version"]
-        {
-            assert!(!names_repository("GET", path), "{path}");
-        }
-        // A route that makes a repository only with its own method: another method there is
-        // no such write, whatever the route's POST takes.
-        for path in ["/repos/migrate", "/orgs/acme/repos"] {
-            assert!(!names_repository("PATCH", path), "{path}");
-        }
-        // A write that makes a repository is about it too, by the operation's body: on a guessed
-        // instance it would make it on the wrong one.
-        for path in [
-            "/orgs/acme/repos",
-            "/user/repos",
-            "/repos/migrate",
-            "/admin/users/ann/repos",
-            "/repos/o/r/forks",
-            "/repos/o/t/generate",
-        ] {
-            assert!(names_repository("POST", path), "{path}");
+            assert!(!names_nobody(method, path), "{method} {path}");
         }
     }
 

@@ -173,12 +173,9 @@ async fn execute(
     let method = method(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
-    // A page of a repository or its owner, on a host that is only a guess, is asked nowhere; nor
-    // is an API route about a repository, reached through here as `gea api` reaches it.
-    if names_an_owner(&path)
-        || api_route_names_a_repository(&method, &path)
-        || admin_route_names_repositories(&path)
-    {
+    // On a host that is only a guess, only what names nobody's data goes anywhere: the API's
+    // few such reads, reached through here as `gea api` reaches them.
+    if !names_nobody(&method, &path) {
         rt.refuse_a_guessed_host(globals)?;
     }
     // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
@@ -589,34 +586,14 @@ fn classify(
     }))
 }
 
-/// Whether `path` is a site administrator's page of repositories (`admin/repos…`, also under
-/// `-/admin/`): adopting, deleting or listing an instance's repositories, which a guessed
-/// instance is no place for, as `admin repo` and `admin adopt` refuse it.
-fn admin_route_names_repositories(path: &str) -> bool {
+/// Whether `path`, a web route, is one of the API's requests that name nobody's data
+/// ([`crate::api::names_nobody`]), under `api/v1/`.
+fn names_nobody(method: &str, path: &str) -> bool {
     let path = path.trim_start_matches('/');
-    let path = path.strip_prefix("-/").unwrap_or(path);
-    let mut segments = path.split(['/', '?', '#']);
-    segments.next().is_some_and(|s| s.eq_ignore_ascii_case("admin"))
-        && segments.next().is_some_and(|s| s.eq_ignore_ascii_case("repos"))
-}
-
-/// Whether `path` is an API route about one repository (`api/v1/…`, as
-/// [`crate::api::names_repository`] decides it for `gea api`) or one owner's packages
-/// (`api/packages/{owner}/…`, a registry's routes).
-fn api_route_names_a_repository(method: &str, path: &str) -> bool {
-    let path = path.trim_start_matches('/');
-    let mut segments = path.split(['/', '?', '#']);
-    let (api, packages, owner) = (segments.next(), segments.next(), segments.next());
-    if api.is_some_and(|s| s.eq_ignore_ascii_case("api"))
-        && packages.is_some_and(|s| s.eq_ignore_ascii_case("packages"))
-        && owner.is_some_and(|o| !o.is_empty())
-    {
-        return true;
-    }
     path.get(..7)
         .filter(|p| p.eq_ignore_ascii_case("api/v1/"))
         .and_then(|_| path.get(6..))
-        .is_some_and(|rest| crate::api::names_repository(&method.to_ascii_uppercase(), rest))
+        .is_some_and(|rest| crate::api::names_nobody(method, rest))
 }
 
 /// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`): every
@@ -625,7 +602,8 @@ fn api_route_names_a_repository(method: &str, path: &str) -> bool {
 /// accounts (`ghost`, `gitea-actions`), whose pages are an owner's, and less `org` and `repo`,
 /// whose pages act on an organization's or a new repository; with the routes Gitea serves
 /// at the top level outside it (`admin`, `-`, `healthz`, `devtest`, …) and the icons a browser
-/// asks for there.
+/// asks for there. For reading where a write's redirect led ([`leads_to_the_routes_own_page`]);
+/// what goes to a guessed instance at all is [`names_nobody`]'s to say.
 fn names_an_owner(path: &str) -> bool {
     const GITEA_S_OWN: &[&str] = &[
         // models/user/user.go, reservedUsernames.
