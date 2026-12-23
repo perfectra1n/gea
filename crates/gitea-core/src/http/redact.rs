@@ -973,7 +973,8 @@ pub fn secrets_in_json_text(s: &str) -> Cow<'_, str> {
     let mut spans = Vec::new();
     // One frame a nesting level: the key its next value is under, and whether it is a list,
     // whose items are all under the key the list is (`"tokens": ["…", {…}, "…"]`).
-    let mut frames: Vec<(&str, bool)> = Vec::new();
+    // The first is the text around any braces (a fragment of a body), and is never closed.
+    let mut frames: Vec<(&str, bool)> = vec![("", false)];
     let mut at = 0;
     while let Some(open) = s[at..].find('"').map(|i| at + i) {
         for b in s[at..open].bytes() {
@@ -984,7 +985,9 @@ pub fn secrets_in_json_text(s: &str) -> Cow<'_, str> {
                 }
                 b'{' => frames.push(("", false)),
                 b'}' | b']' => {
-                    frames.pop();
+                    if frames.len() > 1 {
+                        frames.pop();
+                    }
                     // The value the closed one was is done: an object's next key is to come.
                     if let Some(top) = frames.last_mut().filter(|f| !f.1) {
                         top.0 = "";
@@ -1050,6 +1053,10 @@ mod tests {
                 r#"{"tokens":["<redacted>",{"id":1},"<redacted>"],"n":"c"}"#,
             ),
             (r#"{"a":{"token":"t"},"b":"x"}"#, r#"{"a":{"token":"<redacted>"},"b":"x"}"#),
+            // Bug this prevents: a key and its value quoted outside any braces (a fragment of a
+            // body, or text around it) left unmasked once the masking kept a frame per level.
+            (r#""token":"abc", "n":"x""#, r#""token":"<redacted>", "n":"x""#),
+            (r#"cut: "sha1": "abc"#, r#"cut: "sha1": "<redacted>"#),
             (
                 r#"{"token":["x",["y"]],"z":"q"}"#,
                 r#"{"token":["<redacted>",["<redacted>"]],"z":"q"}"#,
