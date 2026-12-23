@@ -1026,12 +1026,18 @@ pub(crate) async fn resolve_file(
         };
     }
     // A name that looks like an address with a password is the workflow of that name, when one
-    // has it (ignoring case, as any name is matched); otherwise it is refused as the address it looks like, before it is quoted
-    // or matched loosely.
+    // has it (exactly, else ignoring case, as any name is matched); otherwise it is refused as
+    // the address it looks like, before it is quoted or matched loosely.
     if gitea_core::types::carries_credentials(given) {
-        // Ignoring case, as any name is matched; more than one is refused, as `pick` refuses.
-        let hits: Vec<&(String, &ContentsResponse)> =
-            named.iter().filter(|(name, _)| name.eq_ignore_ascii_case(given)).collect();
+        // Exactly first, then ignoring case, as `pick` matches; more than one is refused, as
+        // `pick` refuses.
+        let exact: Vec<&(String, &ContentsResponse)> =
+            named.iter().filter(|(name, _)| name == given).collect();
+        let hits = if exact.is_empty() {
+            named.iter().filter(|(name, _)| name.eq_ignore_ascii_case(given)).collect()
+        } else {
+            exact
+        };
         return match hits.as_slice() {
             [(_, entry)] => Ok((*entry).clone()),
             [] => Err(address_refused(given).into()),
@@ -1775,6 +1781,48 @@ mod tests {
                 assert!(!e.contains("forge.test") && !e.contains("s3cret"), "{e}");
             }
         }
+    }
+
+    /// Bug this prevents: two workflows whose names look like an address with a password and
+    /// differ only in case refused as ambiguous, though one has the name exactly. As any name
+    /// is matched: exactly first, then ignoring case.
+    #[tokio::test]
+    async fn a_name_like_an_address_is_matched_exactly_before_ignoring_case() {
+        let get = || "GET".parse().unwrap();
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"a.yml","path":".gitea/workflows/a.yml","type":"file"},{"name":"b.yml","path":".gitea/workflows/b.yml","type":"file"}]"#,
+                    ),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/a.yml",
+                    Canned::text(200, "name: docker:latest@ghcr.io/acme/app\non: push\n"),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/b.yml",
+                    Canned::text(200, "name: Docker:Latest@ghcr.io/acme/app\non: push\n"),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist","url":"https://git.example.org/api/swagger"}"#)),
+        );
+        let api = api_for(fake);
+        let slug = RepoSlug::new("o", "r");
+        for (name, file) in [
+            ("docker:latest@ghcr.io/acme/app", "a.yml"),
+            ("Docker:Latest@ghcr.io/acme/app", "b.yml"),
+        ] {
+            assert_eq!(resolve_file(&api, &slug, name, None).await.unwrap().name, file, "{name}");
+        }
+        // Neither exactly: both ignoring case, which only the file name tells apart.
+        let e =
+            resolve_file(&api, &slug, "DOCKER:LATEST@ghcr.io/acme/app", None).await.unwrap_err();
+        assert!(e.to_string().contains("pass the file name"), "{e}");
     }
 
     /// Bug this prevents: a workflow whose `name:` looks like an address with a password
