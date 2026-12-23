@@ -242,7 +242,9 @@ pub async fn run(
             // Publishing forks is asked, and off a terminal needs `--yes`; making them private
             // is said and done.
             let publishes = sending.private == Some(false);
-            if args.yes.given() || (!publishes && !support::interact::can_prompt(rt)) {
+            // A dry run asks nothing, and says it all.
+            let previews = crate::session::previews_writes();
+            if args.yes.given() || previews || (!publishes && !support::interact::can_prompt(rt)) {
                 support::warn(&format!("warning: {forks}"));
             } else {
                 let question = format!("{forks} Go ahead?");
@@ -1014,6 +1016,21 @@ mod tests {
         let (result, _, sent) = edit_from(&["--visibility", "private"], &repo(false), &repo(true));
         result.expect("forks made private");
         assert_eq!(sent, Some(serde_json::json!({"private": true})));
+        // Bug this prevents: a dry run, which asks nothing, saying nothing of the forks either.
+        let mut out = None;
+        let said = crate::cmd::support::testing::warnings(|| {
+            out = Some(edit_from(
+                &["--visibility", "public", "--dry-run"],
+                &repo(true),
+                &repo(false),
+            ));
+        });
+        let (result, _, sent) = out.unwrap();
+        // A dry run ends with the write it withheld.
+        let withheld = result.expect_err("withheld");
+        assert!(gitea_core::dry_run::withheld(&withheld), "{withheld:?}");
+        assert_eq!(sent, None, "nothing sent");
+        assert!(said.iter().any(|w| w.contains("its 2 forks become public")), "{said:?}");
     }
 
     /// Bug this prevents: `gea repo rename other/thing` being read as a rename *to* `other/thing`,

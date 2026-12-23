@@ -473,6 +473,28 @@ pub fn asides(run: impl FnOnce()) -> Vec<String> {
     ASIDES.with(|a| a.borrow_mut().take().unwrap_or_default())
 }
 
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What [`super::warn`] said while `run` ran on this thread, as it would be printed.
+pub fn warnings(run: impl FnOnce()) -> Vec<String> {
+    WARNINGS.with(|w| *w.borrow_mut() = Some(Vec::new()));
+    run();
+    WARNINGS.with(|w| w.borrow_mut().take().unwrap_or_default())
+}
+
+/// Record `message` when a test is collecting warnings; whether it did.
+pub(super) fn warned(message: &str) -> bool {
+    WARNINGS.with(|w| match w.borrow_mut().as_mut() {
+        Some(said) => {
+            said.push(crate::output::table::inert(message).into_owned());
+            true
+        }
+        None => false,
+    })
+}
+
 /// Record `message` when a test is collecting asides; whether it did.
 pub(super) fn aside(message: &str) -> bool {
     ASIDES.with(|a| match a.borrow_mut().as_mut() {
