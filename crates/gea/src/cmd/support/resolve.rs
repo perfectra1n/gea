@@ -1070,18 +1070,19 @@ pub async fn in_checkout_of(
 /// Whether `rt`'s checkout is one of `repo`: the one verdict every command that reads the
 /// checkout for `repo` (its branch, its HEAD, its objects, its working directory) uses.
 ///
-/// A remote here ties it ([`crate::cmd::repo::is_checkout_of`]), or `repo` was pinned with
-/// `gea repo set-default` on a remote whose own repository is a fork of it, as the server says
-/// (the fork whose `origin` is `me/r`, pinned to the upstream `o/r`). A pin the server says is
-/// on no fork of it is no tie: `set-default p/q` in a checkout of `o/r` does not make what is
-/// checked out here p/q's.
+/// A remote here ties it ([`crate::cmd::repo::is_checkout_of`]). So does a `gea repo
+/// set-default` pin of `repo` on a remote whose own repository (`me/r`, pinned to the upstream
+/// `o/r`) is, as the server answers when asked for it:
 ///
-/// When the server cannot say, the pin counts: the user said this checkout is the
-/// repository's, and a server failing is no reason to doubt it. A 404 for the remote's own
-/// repository is such a case on purpose: a copy pushed somewhere the token cannot see, or not
-/// pushed at all, is still the checkout the pin was made in. A token the server refuses (401,
-/// 403) is no such case: it is said, as the command's error. Git that cannot be run is no
-/// checkout.
+/// - `repo` itself, or a fork of it: tied;
+/// - another repository, a fork of something else or of nothing: not tied (`set-default p/q`
+///   in a checkout of `o/r` does not make what is checked out here p/q's);
+/// - not shown (a 404: a copy pushed somewhere the token cannot see, or not pushed at all), or
+///   not answered (the server down): tied, on purpose, since the user said this checkout is
+///   the repository's and nothing the server said contradicts it;
+/// - refused (401, 403): the token is bad, and that is the command's error.
+///
+/// Git that cannot be run is no checkout.
 pub async fn checkout_is_of(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
