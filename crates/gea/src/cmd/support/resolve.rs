@@ -628,22 +628,33 @@ pub async fn listed_label_names(
             pick(&repo, name, label_name, Matching::IgnoreCase).ok().map(|l| l.name.clone())
         });
         if let Some(spelled) = spelled {
-            // Names that differ in case alone are one on MySQL, whose collation ignores case.
-            let shared: Vec<String> = repo
-                .iter()
-                .filter(|l| same_name_ci(&l.name, &spelled))
-                .map(|l| l.id.to_string())
-                .collect();
-            if let [_, _, ..] = shared.as_slice() {
+            let exact: Vec<String> =
+                repo.iter().filter(|l| l.name == spelled).map(|l| l.id.to_string()).collect();
+            if let [_, _, ..] = exact.as_slice() {
                 // raw on purpose: the name the user typed, quoted
                 return Err(usage(format!(
-                    "{spelled:?} is the name of {} labels of {slug} (ids {}), in one case or \
-                     another, and Gitea lists only the issues that carry every label of a name, \
-                     which it takes by name alone (in any case on MySQL): rename all but one of \
-                     them to filter by it",
-                    shared.len(),
-                    shared.join(", ")
+                    "{spelled:?} is the name of {} labels of {slug} (ids {}), and Gitea lists \
+                     only the issues that carry every label of a name, which it takes by name \
+                     alone: rename all but one of them to filter by it",
+                    exact.len(),
+                    exact.join(", ")
                 )));
+            }
+            // Names that differ in case alone are one on MySQL, whose collation ignores case,
+            // and two elsewhere: the one typed is sent, and the others named.
+            let twins: Vec<String> = repo
+                .iter()
+                .filter(|l| l.name != spelled && same_name_ci(&l.name, &spelled))
+                // raw on purpose: quoted, and `warn` makes its line inert
+                .map(|l| format!("{:?}", l.name))
+                .collect();
+            if !twins.is_empty() {
+                // raw on purpose: names the repository holds, quoted
+                super::warn(&format!(
+                    "warning: on MySQL Gitea also matches {} for the label {spelled:?}, and then \
+                     lists only the issues that carry all of them",
+                    twins.join(" and ")
+                ));
             }
             out.push(spelled);
             continue;
