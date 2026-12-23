@@ -203,14 +203,18 @@ pub struct BodySource<'a> {
 }
 
 impl BodySource<'_> {
-    /// Refuse both flags at once, as [`BodySource::read`] does, without reading anything: for a
-    /// command that reads the text only once what it is for is checked.
+    /// Refuse both flags at once, as [`BodySource::read`] does, and a file that cannot be
+    /// opened, without reading anything: for a command that reads the text only once what it is
+    /// for is checked. Standard input (`-`) is left for the read.
     pub fn check(&self) -> Result<()> {
         let BodyNames { text, file, what } = self.names;
         match (self.text, self.file) {
             (Some(_), Some(_)) => {
                 Err(usage(format!("{text} and {file} both set the {what}; use one of them")))
             }
+            (None, Some(path)) if path != "-" => std::fs::File::open(path)
+                .map(drop)
+                .map_err(|e| usage(format!("{file} {path}: {e}"))),
             _ => Ok(()),
         }
     }

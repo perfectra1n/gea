@@ -2844,16 +2844,19 @@ mod tests {
         let e = create(&mut c, &create_args("V1.0.0")).await.unwrap_err();
         assert!(e.to_string().contains("the repository has a tag v1.0.0"), "{e}");
         assert!(fake.calls().iter().all(|c| c.method.as_str() != "POST"), "nothing created");
-        // Bug this prevents: the notes read (standard input drained, an editor opened) before
-        // the tag was refused. A notes file that cannot be read shows which comes first.
+        // Bug this prevents: a notes file that cannot be read found only once the tags were
+        // listed, where the assets are checked before any request. Standard input (`-F -`) is
+        // read only once the tag is good.
         let args = CreateArgs {
             notes: None,
             notes_file: Some("/nonexistent/gea-notes.md".to_owned()),
             ..create_args("V1.0.0")
         };
+        let fake = Arc::new(FakeTransport::new().on(method!("GET"), REFS, refs(&["v1.0.0"])));
         let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
         let e = create(&mut c, &args).await.unwrap_err();
-        assert!(e.to_string().contains("the repository has a tag v1.0.0"), "{e}");
+        assert!(e.to_string().starts_with("-F/--notes-file /nonexistent/gea-notes.md: "), "{e}");
+        assert!(fake.calls().is_empty(), "nothing asked before the notes file is known readable");
     }
 
     /// Bug this prevents: the check for a tag in another case skipped whenever the tags could
@@ -3939,10 +3942,7 @@ mod output_contract {
                 "{verb}"
             );
             let argv = ["release", verb, "v1.0.0", "-F", "/nonexistent/notes.md"];
-            // `create` reads the notes once the tags show no other differs in case alone.
-            let tags =
-                t::on(t::transport(), "GET", "/api/v1/repos/o/r/git/refs/tags", t::one_page("[]"));
-            let (result, _) = t::run_captured(&argv, Arc::new(tags), t::checkout);
+            let (result, _) = t::run_captured(&argv, Arc::new(t::transport()), t::checkout);
             let e = result.expect_err("an unreadable notes file").to_string();
             assert!(e.starts_with("-F/--notes-file /nonexistent/notes.md: "), "{verb}: {e}");
         }
