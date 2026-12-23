@@ -184,10 +184,15 @@ async fn execute(
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
     let client = rt.web_client()?;
     let mut reached = Reached::No;
+    // The form's fields, for where a write that made a repository may have led.
+    let form = match &body {
+        WebBody::Form(pairs) => pairs.clone(),
+        _ => Vec::new(),
+    };
     let sent = request(rt, m.clone(), &path, body, &mut reached).await;
     let resp = after_request(rt.term(), globals, sent, reached)?;
     outcome(rt.term(), globals, args, &triad, &resp)?;
-    if let Some(note) = classify(&resp, &path, &m, &client)? {
+    if let Some(note) = classify(&resp, &path, &m, &client, &form)? {
         crate::cmd::support::warn(&note);
     }
     Ok(())
@@ -506,6 +511,7 @@ fn classify(
     path: &str,
     method: &Method,
     client: &WebClient,
+    form: &[(String, String)],
 ) -> Result<Option<String>> {
     // Not Modified is no redirect: the page is as the client already has it.
     if resp.status.is_success() || resp.status.as_u16() == 304 {
@@ -544,7 +550,7 @@ fn classify(
         // proxy's sign-in, another application) is no "done": refused, saying the write may
         // have happened.
         if done && let Some(at) = client.origin_path(location) {
-            if leads_to_the_routes_own_page(path, &at) {
+            if leads_to_the_routes_own_page(path, &at, form) {
                 return Ok(Some(format!(
                     "note: {} {path}: done, most likely; the server pointed to {shown}, outside \
                      the instance's web root (a proxy in front that strips its path?), which gea \
@@ -639,10 +645,10 @@ fn names_an_owner(path: &str) -> bool {
 /// (or the owner alone) the web route `path` is about: where Gitea, behind a proxy that strips
 /// its web root, sends a write it took (`o/r/projects/new` to `/o/r/projects/3`).
 ///
-/// Gitea's own `repo/…` routes (create, migrate, fork) make a repository, and lead to its page,
-/// whoever's it is: any owner's repository. `org/NAME/…` is `NAME`'s, and leads to its pages,
-/// under `org/` or not.
-fn leads_to_the_routes_own_page(path: &str, at: &str) -> bool {
+/// Gitea's own `repo/…` routes (create, migrate, fork) make a repository, and lead to its page:
+/// the one the form (`form`) named by `repo_name`, under its `owner` when it gives one, or that
+/// owner's page. `org/NAME/…` is `NAME`'s, and leads to its pages, under `org/` or not.
+fn leads_to_the_routes_own_page(path: &str, at: &str, form: &[(String, String)]) -> bool {
     let route: Vec<&str> = path
         .split(['?', '#'])
         .next()
@@ -653,7 +659,20 @@ fn leads_to_the_routes_own_page(path: &str, at: &str) -> bool {
     let mut page: Vec<&str> = at.split('/').filter(|s| !s.is_empty()).collect();
     let is = |s: Option<&&str>, word: &str| s.is_some_and(|s| s.eq_ignore_ascii_case(word));
     if is(route.first(), "repo") {
-        return page.len() >= 2 && names_an_owner(page[0]);
+        // The repository the form named (`repo_name`, under `owner` when the form gives one),
+        // or that owner's own page; nothing else, an SSO proxy's `/oauth2/start` included.
+        let field = |name: &str| {
+            form.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim()).filter(|v| !v.is_empty())
+        };
+        let (repo, owner) = (field("repo_name"), field("owner"));
+        let owner_is = |p: &str| owner.is_none_or(|o| o.eq_ignore_ascii_case(p));
+        return match page.as_slice() {
+            [o] => owner.is_some_and(|w| w.eq_ignore_ascii_case(o)),
+            [o, r, ..] => {
+                names_an_owner(o) && repo.is_some_and(|n| n.eq_ignore_ascii_case(r)) && owner_is(o)
+            }
+            [] => false,
+        };
     }
     let route = if is(route.first(), "org") {
         if is(page.first(), "org") {
@@ -681,11 +700,11 @@ mod tests {
     /// sign-in page, still does not.
     #[test]
     fn a_redirect_to_the_routes_owner_alone_is_its_own_page() {
-        assert!(leads_to_the_routes_own_page("o/r/settings", "/o"));
-        assert!(leads_to_the_routes_own_page("o/r/projects/new", "/O/r/projects/3"));
-        assert!(!leads_to_the_routes_own_page("o/r/settings", "/p"));
-        assert!(!leads_to_the_routes_own_page("o/r/settings", "/sso/login"));
-        assert!(!leads_to_the_routes_own_page("o/r/settings", "/"));
+        assert!(leads_to_the_routes_own_page("o/r/settings", "/o", &[]));
+        assert!(leads_to_the_routes_own_page("o/r/projects/new", "/O/r/projects/3", &[]));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/p", &[]));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/sso/login", &[]));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/", &[]));
     }
 
     /// Bug this prevents: a write under Gitea's own `repo/` (create, migrate, fork) or `org/NAME`
@@ -694,16 +713,28 @@ mod tests {
     /// repository; `org/NAME/…` to `NAME`'s pages, under `org/` or not.
     #[test]
     fn a_route_of_gitea_s_own_leads_to_the_page_it_made() {
-        assert!(leads_to_the_routes_own_page("repo/create", "/me/new"));
-        assert!(leads_to_the_routes_own_page("repo/migrate", "/acme/imported"));
-        assert!(leads_to_the_routes_own_page("repo/fork/12", "/me/r"));
-        assert!(!leads_to_the_routes_own_page("repo/create", "/me"));
-        assert!(!leads_to_the_routes_own_page("repo/create", "/user/login"));
-        assert!(leads_to_the_routes_own_page("org/acme/settings", "/org/acme/settings"));
-        assert!(leads_to_the_routes_own_page("org/acme/teams/new", "/org/acme/teams/devs"));
-        assert!(leads_to_the_routes_own_page("org/acme/settings", "/acme"));
-        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/org/other"));
-        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/other"));
+        let form = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let named = form(&[("uid", "1"), ("repo_name", "new")]);
+        assert!(leads_to_the_routes_own_page("repo/create", "/me/new", &named));
+        assert!(leads_to_the_routes_own_page("repo/migrate", "/acme/new", &named));
+        let owned = form(&[("owner", "acme"), ("repo_name", "new")]);
+        assert!(leads_to_the_routes_own_page("repo/fork/12", "/acme/new", &owned));
+        assert!(leads_to_the_routes_own_page("repo/fork/12", "/acme", &owned));
+        assert!(!leads_to_the_routes_own_page("repo/fork/12", "/other/new", &owned));
+        // Bug this prevents: any `/X/Y` taken for the repository made, an oauth2-proxy's
+        // `/oauth2/start` among them, so a write it never let through was "done".
+        assert!(!leads_to_the_routes_own_page("repo/create", "/oauth2/start", &named));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/me/other", &named));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/me/new", &[]));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/me", &named));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/user/login", &named));
+        assert!(leads_to_the_routes_own_page("org/acme/settings", "/org/acme/settings", &[]));
+        assert!(leads_to_the_routes_own_page("org/acme/teams/new", "/org/acme/teams/devs", &[]));
+        assert!(leads_to_the_routes_own_page("org/acme/settings", "/acme", &[]));
+        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/org/other", &[]));
+        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/other", &[]));
     }
 
     /// Bug this prevents: a page of Gitea's own outside an owner's namespace (`.well-known/…`,
@@ -979,7 +1010,7 @@ mod tests {
         };
         let client = WebClient::new("https://h.example/gitea", "gea/test").unwrap();
         let (get, post) = (Method::GET, Method::POST);
-        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, &client);
+        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, &client, &[]);
         assert_eq!(ok(200, None, &get).unwrap(), None);
         // Not Modified is no redirect: the page is as the client has it.
         assert_eq!(ok(304, None, &get).unwrap(), None);
@@ -1036,7 +1067,7 @@ mod tests {
         ] {
             let mut refused = answer(303, Some("/gitea/o/r/projects/new"));
             refused.headers.insert("set-cookie", cookie.parse().unwrap());
-            let e = classify(&refused, "o/r/projects/new", &post, &client).unwrap_err();
+            let e = classify(&refused, "o/r/projects/new", &post, &client, &[]).unwrap_err();
             assert_eq!(e.exit_code(), 1, "{cookie}");
             let shown = gitea_core::error::render::render(
                 &e,
@@ -1046,7 +1077,7 @@ mod tests {
         }
         let mut done = answer(303, Some("/gitea/o/r/projects/3"));
         done.headers.insert("set-cookie", "gitea_flash=success%3DCreated; Path=/".parse().unwrap());
-        assert!(classify(&done, "o/r/projects/new", &post, &client).unwrap().is_some());
+        assert!(classify(&done, "o/r/projects/new", &post, &client, &[]).unwrap().is_some());
     }
 
     #[test]
