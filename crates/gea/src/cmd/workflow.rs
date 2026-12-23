@@ -1103,26 +1103,16 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 }
 
 /// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`, which may hold
-/// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL, `git`'s login in it
-/// included (`Mirror to https://git@github.com/acme/x`). Refused here when written as a URL,
-/// punctuation around it aside, which would be matched by its last segment; when it holds a URL
-/// no parser reads where a password could hide ([`gitea_core::types::url_readings`]); when it
-/// holds a URL the display masking would hide any of ([`gitea_core::types::masked`]: a user
-/// other than `git`, a password, or an `@` that may hide one); or when a file (which is sent as
-/// typed when it cannot be read) holds a URL with any userinfo, or surely a password
+/// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL with no `@`
+/// (`Mirror to https://github.com/acme/x`). Refused here when written as a URL, punctuation
+/// around it aside, which would be matched by its last segment; when it holds both an `@` and
+/// a `//`, an address that may hide a password; or when a file (which is sent as typed when it
+/// cannot be read) holds a URL with any userinfo, or surely a password
 /// ([`gitea_core::types::carries_credentials`]). Each refusal names the file name, which always
-/// works. A display name that only looks like an address, with no URL in it, is compared with
+/// works. A display name that only looks like an address, with no `//` in it, is compared with
 /// the repository's names first, in [`resolve_file`], and refused there only when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    use gitea_core::types::{UrlReading, masked, unwrapped};
-    // A URL no parser reads cannot be said to hold no credential, and the masking may not see
-    // where its password ends (one with a space in it): the value is not quoted.
-    if gitea_core::types::url_readings(raw).contains(&UrlReading::Unreadable) {
-        return Err(crate::args::Refusal::new(
-            "the workflow holds an address that can't be read safely; name the workflow by its \
-             file name (ci.yml), which always works, or by its path",
-        ));
-    }
+    use gitea_core::types::unwrapped;
     if gitea_core::types::written_as_url(unwrapped(raw))
         || (looks_like_file(unwrapped(raw))
             && (gitea_core::types::written_as_address(raw)
@@ -1130,16 +1120,17 @@ pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args
     {
         return Err(address_refused(raw));
     }
-    // A display name holding a URL (`://`, or scheme-relative `//`) that the display masking
-    // would hide any of: a user other than `git`, a password, or an `@` a server reads as a
-    // path or a fragment, which may still hide one. A name with no URL in it (one that only
-    // looks like `USER:PASS@HOST/…`) is compared with the repository's names first instead.
-    if raw.contains("//") && masked(raw) != raw {
-        return Err(crate::args::Refusal::new(format!(
-            "{} is not a workflow: it holds an '@', which may hide a password; name the \
-             workflow by its file name (ci.yml), which always works, or by its path",
-            masked(raw)
-        )));
+    // A display name with an `@` and a `//` anywhere in it, bluntly: an address with an `@` may
+    // hide a password in more shapes than any reading tells apart (a space in it, a port-like
+    // start, an ssh token for a user). It is not quoted, as what it hides cannot be told either.
+    // A name with no `//` (one that only looks like `USER:PASS@HOST/…`) is compared with the
+    // repository's names first instead.
+    if raw.contains('@') && raw.contains("//") {
+        return Err(crate::args::Refusal::new(
+            "that value is not a workflow: it holds an address with an '@', which may hide a \
+             password; name the workflow by its file name (ci.yml), which always works, or by its \
+             path",
+        ));
     }
     Ok(raw.to_owned())
 }
@@ -1730,43 +1721,31 @@ mod tests {
         ] {
             assert_eq!(workflow_arg(ok).unwrap(), ok);
         }
-        // A display name is held to the broad masking too, beyond what a server reads: a URL
-        // with an `@` the masking would hide behind (a password up to a `#`, or a scoped
-        // package in a path) is refused, as the file name always works.
-        for masked in [
+        // A display name with an `@` and a `//` anywhere in it is refused, bluntly: an address
+        // with an `@` may hide a password in more shapes than any reading tells apart. It is not
+        // quoted, since what it hides cannot be told either; the file name always works.
+        for blunt in [
             "Mirror to https://ada:2024#Winter@forge.test/o/r",
-            "Mirror to https://ada:1234/x@forge.test/o/r",
-            "Publish to https://npm.example:4873/@acme.io/widgets",
-            "Notify https://jenkins:8080/job/x?to=ops@acme.io",
-            "Mirror to https://forge.test/o/r/@types/node",
-            // Under https any user may be a token, `git` included.
-            "Mirror to https://git@github.com/acme/x",
-        ] {
-            let e = workflow_arg(masked).unwrap_err().to_string();
-            assert!(e.contains("not a workflow") && e.contains("always works"), "{e}");
-            // And it says why: the `@`, not a password it could see.
-            assert!(e.contains("holds an '@', which may hide a password"), "{e}");
-            assert!(!e.contains("Winter") && !e.contains("1234/x"), "{e}");
-        }
-        // A URL no parser reads (a password holding a `/`, `?` or `#`) cannot be read safely,
-        // and is refused, masked, pointing at the file name.
-        for unreadable in [
+            "Mirror to https://ada:2024 Winter@forge.test/o/r",
             "Mirror to https://ada:s3/cret@forge.test/acme/x",
-            "Mirror to https://ada:s3?cret@forge.test/acme/x",
-            "Mirror to https://ada:s3#cret@forge.test/acme/x",
-            // A password with a space in it, past where the URL stops.
             "Mirror to https://ada:my s3cret@forge.test/acme/x",
+            "Mirror to ssh://ghp_s3cret0123@github.com/acme/x",
+            "Mirror to https://git@github.com/acme/x",
+            "Lint //forge.test/o?code=style@acme.io",
+            "Notify // notify:team@example.com",
+            "Check http:// links and ping @ops",
+            "Publish to https://npm.example:4873/@acme.io/widgets",
+            "Mirror to //ada:s3cret@forge.test/o/r",
         ] {
-            let e = workflow_arg(unreadable).unwrap_err().to_string();
-            assert!(e.contains("can't be read safely") && e.contains("file name"), "{e}");
-            assert!(!e.contains("cret"), "{e}");
+            let e = workflow_arg(blunt).unwrap_err().to_string();
+            assert!(
+                e.contains(
+                    "is not a workflow: it holds an address with an '@', which may hide a password"
+                ) && e.contains("file name (ci.yml), which always works"),
+                "{e}"
+            );
+            assert!(!e.contains("cret") && !e.contains("Winter"), "{e}");
         }
-        // A scheme-relative URL with a password, anywhere in the name.
-        let e = workflow_arg("Mirror to //ada:s3cret@forge.test/o/r").unwrap_err().to_string();
-        assert!(
-            e.contains("holds an '@', which may hide a password") && !e.contains("s3cret"),
-            "{e}"
-        );
         let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
         for argv in [
             &["workflow", "view", url][..],
