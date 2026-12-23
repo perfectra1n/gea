@@ -208,6 +208,10 @@ async fn tidy(
         };
         support::note(term, &defang_line(&said));
     }
+    // What `-f` set aside over time stays until dropped: said here, where things are tidied.
+    if let Some(said) = support::kept_refs_note(git) {
+        support::note(term, &defang_line(&said));
+    }
     // Done, but in conflict (exit 1); what and how to recover is in the warning already said.
     match left_in_conflict {
         Some((base, true)) => Err(Error::new(ErrorKind::WorkTreeConflict {

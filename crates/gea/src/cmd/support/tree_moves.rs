@@ -205,14 +205,15 @@ fn unmerged_paths(status: &str) -> Vec<&str> {
     paths
 }
 
-/// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, nor
-/// a remote-tracking branch), newest first: what moving it to `tip`
+/// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, a
+/// remote-tracking branch, nor a tip [`set_aside`] kept), newest first: what moving it to `tip`
 /// by force would lose for good. Kept on another branch (`git branch NAME`), a commit is not lost.
 pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String, String)>> {
     let full = format!("refs/heads/{branch}");
     // `--exclude` before `--branches` matches the name `--branches` lists, without `refs/heads/`.
     let not_itself = format!("--exclude={branch}");
-    git.commits_only_in(&full, &[tip, &not_itself, "--branches", "--tags", "--remotes"])
+    let kept = format!("--glob={KEPT}/*");
+    git.commits_only_in(&full, &[tip, &not_itself, "--branches", "--tags", "--remotes", &kept])
 }
 
 /// Where `-f` sets aside a branch's old tip before moving it ([`set_aside`]).
@@ -270,6 +271,21 @@ pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<()> {
         last.map_or_else(|| "no free name".to_owned(), |e| e.to_string()),
         git_hint(&["branch", "NAME", &old])
     ))))
+}
+
+/// How many tips [`set_aside`] keeps under [`KEPT`], and how to list and drop them, for `pr
+/// clean` to say; `None` when there are none, or git cannot say.
+pub fn kept_refs_note(git: &dyn GitCtx) -> Option<String> {
+    let listed = git.stdout_of(&["for-each-ref", "--format=%(refname)", KEPT]).ok()?;
+    let count = listed.lines().filter(|l| !l.trim().is_empty()).count();
+    (count > 0).then(|| {
+        format!(
+            "{count} branch tip(s) `-f` set aside are kept under {KEPT}/: list them with `{}`, \
+             and drop one no longer needed with `{}`",
+            git_hint(&["for-each-ref", &format!("{KEPT}/")]),
+            git_hint(&["update-ref", "-d", "REF"])
+        )
+    })
 }
 
 /// `commits`, newest first, as a list a message can carry: each one's short id and subject, the
@@ -422,6 +438,21 @@ mod tests {
                  refs/gea/kept/feature-2 {other}\nrefs/gea/kept/feature@2 {second}"
             )
         );
+        // Bug this prevents: commits a kept ref holds already set aside again, under a new
+        // name, at every forced reset. Held there, they are not lost.
+        let before = kept();
+        sh(&["update-ref", "refs/heads/feature", &second]);
+        set_aside(&git, "feature", &main).unwrap();
+        assert_eq!(kept(), before);
+        // And `pr clean` says how many there are, and how to drop them.
+        let said = kept_refs_note(&git).expect("four kept");
+        assert!(said.contains("4 branch tip(s)") && said.contains("refs/gea/kept/"), "{said}");
+        assert!(said.contains("git for-each-ref refs/gea/kept/"), "{said}");
+        assert!(said.contains("git update-ref -d"), "{said}");
+        for name in sh(&["for-each-ref", "--format=%(refname)", KEPT]).lines() {
+            sh(&["update-ref", "-d", name]);
+        }
+        assert_eq!(kept_refs_note(&git), None);
     }
 
     /// Bug this prevents: a ref force-pushed between `ls-remote` and the fetch, so the id gea
