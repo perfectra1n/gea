@@ -2859,6 +2859,46 @@ mod tests {
         assert!(out.contains("Updated issue #1"), "{out}");
     }
 
+    /// Bug this prevents: `issue edit -m 1.0` answered with the issue in a third milestone, put
+    /// there by somebody else at the same moment, said as "Updated" though nothing asked was
+    /// applied. It is found, and the milestone is said as somebody else's change.
+    #[test]
+    fn an_edit_whose_milestone_somebody_else_changed_is_found_not_updated() {
+        let issue = |id: u8, title: &str| {
+            format!(
+                r#"{{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","milestone":{{"id":{id},"title":"{title}"}}}}"#
+            )
+        };
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(200, issue(4, "2.0")),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":5,"title":"1.0","state":"open"}]"#),
+        );
+        let moved = issue(9, "3.0");
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(201, moved),
+        ));
+        let argv = ["issue", "edit", "1", "-m", "1.0", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was found");
+        assert!(out.contains("Found issue #1") && !out.contains("Updated"), "{out}");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "change the milestone");
+        assert!(failed[0].1.reason.contains(r#"now in milestone "3.0""#), "{failed:?}");
+    }
+
     /// The same for a create: an author without write access gets the issue, without its
     /// labels, and the command fails naming `-l/--label` once the issue is shown.
     #[test]

@@ -247,8 +247,18 @@ fn delete_refuses_a_branch_open_pull_requests_use_unless_forced() {
 /// `p/mid` (a fork of `p/root`, whose other fork is `s/sib`): its branch `topic`, and its
 /// network's open pull requests, `mid`, `root` and `sib`, each by a listing of its own.
 fn renamed_fork(mid: &'static str, root: &'static str, sib: &'static str) -> Arc<FakeTransport> {
+    renamed_fork_on(t::transport(), mid, root, sib)
+}
+
+/// [`renamed_fork`], on top of `fake`, whose routes win.
+fn renamed_fork_on(
+    fake: FakeTransport,
+    mid: &'static str,
+    root: &'static str,
+    sib: &'static str,
+) -> Arc<FakeTransport> {
     let me = r#"{"id":7,"full_name":"me/new","default_branch":"main","fork":true,"forks_count":0,"parent":{"id":2,"full_name":"p/mid"}}"#;
-    let fake = t::on(t::transport(), "GET", "/api/v1/repos/me/old", Canned::json(200, me));
+    let fake = t::on(fake, "GET", "/api/v1/repos/me/old", Canned::json(200, me));
     let fake = t::on(
         fake,
         "GET",
@@ -300,6 +310,111 @@ fn delete_refuses_a_branch_a_pull_request_across_the_fork_network_comes_from() {
     let (result, _) = t::run_captured(&argv, free.clone(), t::checkout);
     result.unwrap();
     assert_eq!(writes(&free), ["DELETE /api/v1/repos/me/old/branches/topic"]);
+}
+
+/// Bug this prevents: `branch delete topic next` walking the fork network once per branch,
+/// every parent and every list of forks read again, and what could not be looked into said for
+/// each. The network is read once, each branch is found in it, and the note is said once,
+/// naming both.
+#[test]
+fn delete_walks_the_fork_network_once_for_all_its_branches() {
+    let fake = || {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/me/old/branches/next",
+            Canned::json(200, branch("next", false)),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/me/old/branches/next", t::empty());
+        let boom = Canned::json(500, r#"{"message":"x"}"#);
+        renamed_fork_on(t::on(fake, "GET", "/api/v1/repos/s/sib/pulls", boom), "[]", "[]", "[]")
+    };
+    let (one, both) = (fake(), fake());
+    let (result, _) = t::run_captured(
+        &["branch", "delete", "topic", "--yes", "-R", "me/old"],
+        one.clone(),
+        t::checkout,
+    );
+    result.unwrap();
+    let argv = ["branch", "delete", "topic", "next", "--yes", "-R", "me/old"];
+    let said = t::warnings(|| t::run_captured(&argv, both.clone(), t::checkout).0.unwrap());
+    let said = said.join("\n");
+    for path in [
+        "/api/v1/repos/p/mid",
+        "/api/v1/repos/p/root",
+        "/api/v1/repos/p/mid/forks",
+        "/api/v1/repos/p/root/forks",
+        "/api/v1/repos/p/root/pulls",
+        "/api/v1/repos/s/sib/pulls",
+    ] {
+        let calls = |f: &FakeTransport| t::calls(f, "GET", path).len();
+        assert_eq!(calls(&both), calls(&one), "{path}, read once for both");
+    }
+    assert_eq!(said.matches("not looked into").count(), 1, "{said}");
+    assert!(said.contains("from branches topic, next"), "{said}");
+    assert_eq!(
+        writes(&both),
+        ["DELETE /api/v1/repos/me/old/branches/topic", "DELETE /api/v1/repos/me/old/branches/next"]
+    );
+}
+
+/// Bug this prevents: the note about what the shared walk did not look into naming every
+/// branch typed, a missing one too, whose network was never looked at; and one parent unread
+/// for the first branch (a moment's server error) taken as unread for every later one. The note
+/// names only the branches looked for, and a walk that left a parent unread is made again.
+#[test]
+fn delete_names_only_the_branches_looked_for_and_walks_again_after_an_unread_parent() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/me/old/branches/next",
+        Canned::json(200, branch("next", false)),
+    );
+    let boom = Canned::json(500, r#"{"message":"x"}"#);
+    let fake = t::on(fake, "GET", "/api/v1/repos/s/sib/pulls", boom);
+    let fake = renamed_fork_on(fake, "[]", "[]", "[]");
+    let argv = ["branch", "delete", "topic", "nope", "next", "--yes", "-R", "me/old"];
+    let said = t::warnings(|| {
+        let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+        assert!(result.is_err(), "nope is not there");
+    });
+    let said = said.join("\n");
+    assert!(said.contains("from branches topic, next,"), "{said}");
+    assert!(!said.contains("nope,") && !said.contains("next, nope"), "{said}");
+    // Bug this prevents: "which deleting them would close" said of branches none of which was
+    // deleted (the command refused them all).
+    assert!(!said.contains("deleting them"), "{said}");
+
+    // The root's open pull requests unread at first, read the next time.
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let flaky = t::on_fn(t::transport(), "GET", "/api/v1/repos/p/root/pulls", move |c| match reads
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    {
+        0 => Canned::json(500, r#"{"message":"x"}"#),
+        _ => t::paged(c, "[]"),
+    });
+    let flaky = t::on(
+        flaky,
+        "GET",
+        "/api/v1/repos/me/old/branches/next",
+        Canned::json(200, branch("next", false)),
+    );
+    let boom = Canned::json(500, r#"{"message":"x"}"#);
+    let flaky =
+        renamed_fork_on(t::on(flaky, "GET", "/api/v1/repos/s/sib/pulls", boom), "[]", "[]", "[]");
+    let argv = ["branch", "delete", "topic", "next", "--yes", "-R", "me/old"];
+    let mut result = None;
+    let said = t::warnings(|| result = Some(t::run_captured(&argv, flaky.clone(), t::checkout).0));
+    // Bug this prevents: the notes of the walk made again said of every branch, or the first
+    // walk's lost; and the same note said once for each walk. Each walk's are said with the
+    // branches it was read for, and one the walks share once, naming the branches of both.
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("from branches topic, next,"), "{said:?}");
+    assert!(said[0].contains("s/sib"), "{said:?}");
+    let e = result.expect("ran").expect_err("topic is kept, its network unread");
+    let gitea_core::ErrorKind::TargetsFailed { failed, .. } = e.kind() else { panic!("{e:?}") };
+    let failed: Vec<&str> = failed.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(failed, ["topic"], "next was walked again, and is free");
 }
 
 /// Bug this prevents: `branch delete` failing outright in a repository whose pull requests are

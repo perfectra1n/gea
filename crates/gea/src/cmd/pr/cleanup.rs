@@ -318,7 +318,7 @@ pub fn prune(
             if gitea_core::dry_run::withheld(&e) {
                 return Err(e);
             }
-            let why = if let Some(blocked) = Blocked::of(&e) {
+            let why = if let Some(blocked) = Blocked::of_in(git, &e)? {
                 KeptBecause::InTheWay(blocked)
             } else if let Ok(Some(path)) = git.branch_in_use(&base) {
                 KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
@@ -568,11 +568,30 @@ pub struct Network {
     /// `--debug`: say what was not looked into even for a repository that is no fork.
     pub debug: bool,
     found: Option<super::state::Elsewhere>,
+    /// One command's branches of one repository ([`Network::for_branches`]).
+    shared: Option<Shared>,
+}
+
+/// The walk [`Network::for_branches`] makes once for all of its branches.
+#[derive(Debug, Default)]
+struct Shared {
+    /// Each walk made, the last the one in use, with the branches looked for in it (each once,
+    /// in the order asked): what its notes name.
+    walks: Vec<(super::state::Walk, Vec<String>)>,
 }
 
 impl Network {
     pub fn new(debug: bool) -> Self {
         Self { debug, ..Self::default() }
+    }
+
+    /// For the branches of one repository one command looks at (`branch delete a b c`): the
+    /// fork network is walked once for them all (again only after a walk that left a parent
+    /// unread, which would keep every one of them), each is found in what it read, and what was
+    /// not looked into is said once, by [`Network::tell`] after the last, naming each branch
+    /// looked for.
+    pub fn for_branches(debug: bool) -> Self {
+        Self { debug, found: None, shared: Some(Shared::default()) }
     }
 
     /// What the last walk did not look into, the first time it is asked after that walk; `None`
@@ -583,9 +602,44 @@ impl Network {
         (notes != super::state::Notes::default()).then_some(notes)
     }
 
-    /// Say [`Network::untold`] with `say`, its `--debug` note too under `--debug`.
+    /// Say [`Network::untold`] with `say`, its `--debug` note too under `--debug`. For
+    /// [`Network::for_branches`], what its walk did not look into, once, naming the branches.
     pub fn tell(&mut self, say: impl Fn(&str)) {
         let debug = self.debug;
+        if let Some(shared) = &mut self.shared {
+            // Each walk's notes with the branches it was read for, a note two walks share said
+            // once with the branches of both. Not "which deleting it would close": a branch
+            // looked for need not be one that is deleted.
+            type Unread = (Vec<String>, Vec<String>);
+            let mut said: Vec<(Unread, Vec<String>)> = Vec::new();
+            for (walk, names) in std::mem::take(&mut shared.walks) {
+                if names.is_empty() {
+                    continue;
+                }
+                let unread = walk.not_looked_into();
+                let at = match said.iter().position(|(u, _)| *u == unread) {
+                    Some(at) => at,
+                    None => {
+                        said.push((unread, Vec::new()));
+                        said.len() - 1
+                    }
+                };
+                for name in names {
+                    if !said[at].1.contains(&name) {
+                        said[at].1.push(name);
+                    }
+                }
+            }
+            for ((unread, quiet), names) in said {
+                let what = match names.as_slice() {
+                    [one] => format!("branch {one}"),
+                    many => format!("branches {}", many.join(", ")),
+                };
+                let closes = "which Gitea closes when the branch it comes from is deleted";
+                super::state::notes_of(&what, closes, &unread, &quiet).tell(debug, &say);
+            }
+            return;
+        }
         if let Some(notes) = self.untold() {
             notes.tell(debug, say);
         }
@@ -744,7 +798,21 @@ pub async fn used_by(
         }
     };
     let known = network.found.take();
+    let shared = network.shared.as_mut();
     let walk = || async move {
+        if let Some(shared) = shared {
+            // One walk for every branch of the command, made again only when it left a parent
+            // unread; its notes are said once, after the last ([`Network::tell`]).
+            if shared.walks.last().is_none_or(|(walk, _)| walk.left_a_parent_unread()) {
+                shared.walks.push((super::state::walk(api, slug).await, Vec::new()));
+            }
+            if let Some((walk, names)) = shared.walks.last_mut() {
+                if !names.iter().any(|n| n == branch) {
+                    names.push(branch.to_owned());
+                }
+                return walk.for_branch_quietly(branch);
+            }
+        }
         match known {
             // The parents again: a pull request may have been opened there meanwhile.
             Some(found) => super::state::refresh_parents(api, slug, branch, found).await,
@@ -1024,7 +1092,7 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> Result<FastFo
             },
         },
         Ok(false) => FastForward::Failed,
-        Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),
+        Err(e) => Blocked::of_in(git, &e)?.map_or(FastForward::Failed, FastForward::InTheWay),
     })
 }
 
@@ -1477,6 +1545,52 @@ mod tests {
         assert_eq!(sh(&["branch", "--show-current"]), "topic");
     }
 
+    /// Bug this prevents: on the merged branch, the switch to the base refused because a
+    /// directory holding untracked files would become a file, kept with git's words alone,
+    /// which name only the directory. The files are named, as ones the switch would remove.
+    #[test]
+    fn a_switch_refused_over_untracked_files_in_a_directory_names_them() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = gea_testenv::git();
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a"), "a file\n").unwrap();
+        sh(&["add", "a"]);
+        sh(&["commit", "-q", "-m", "a is a file"]);
+        sh(&["checkout", "-q", "-b", "topic"]);
+        sh(&["rm", "-q", "a"]);
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::write(root.join("a/tracked"), "x\n").unwrap();
+        sh(&["add", "a/tracked"]);
+        sh(&["commit", "-q", "-m", "a is a directory"]);
+        std::fs::write(root.join("a/notes.md"), "mine\n").unwrap();
+        let mut pr = found("them/proj");
+        if let Some(head) = pr.pr.head.as_mut() {
+            head.sha = sh(&["rev-parse", "HEAD"]);
+        }
+        let pruned = prune(&GitCli::in_dir(root), &pr, Some("origin"), Match::Name).unwrap();
+        let Pruned::Kept { why: KeptBecause::InTheWay(blocked), .. } = &pruned else {
+            panic!("{pruned:?}")
+        };
+        assert_eq!(blocked.lose, ["a/notes.md"]);
+        let (_, said) = after_merge(&pruned).expect("said");
+        let removed = "remove 1 untracked or ignored file you have locally: a/notes.md";
+        assert!(said.contains(removed), "{said}");
+    }
+
     /// Bug this prevents: a switch to the base git refused for its own reason (local changes,
     /// say) reported as "uncommitted changes?", a guess. The refusal carries git's own words.
     #[test]
@@ -1564,7 +1678,7 @@ mod tests {
         for why in [
             KeptBecause::HeadUnavailable,
             KeptBecause::Unpushed,
-            KeptBecause::InTheWay(Blocked { overwrite: vec!["a".into()], remove: vec![] }),
+            KeptBecause::InTheWay(Blocked { overwrite: vec!["a".into()], ..Blocked::default() }),
             KeptBecause::BaseElsewhere { base: "main".into(), path: "/w".into() },
         ] {
             let pruned = Pruned::Kept { branch: evil.to_owned(), why: why.clone() };

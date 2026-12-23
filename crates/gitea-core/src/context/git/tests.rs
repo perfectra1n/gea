@@ -541,6 +541,16 @@ fn files_in_the_way_reads_gits_refusal() {
     assert!(files_in_the_way(removed).is_none(), "not overwritten");
     assert_eq!(files_git_would_remove(removed).unwrap(), ["old/file"]);
     assert!(files_git_would_remove(said).is_none());
+    // A directory holding untracked files that would become a file: named by the directory.
+    let emptied = "error: Updating the following directories would lose untracked files in \
+                   them:\n\ta\n\nAborting\n";
+    assert_eq!(dirs_git_would_empty(emptied).unwrap(), ["a"]);
+    assert!(dirs_git_would_empty(removed).is_none() && files_git_would_remove(emptied).is_none());
+    // Bug this prevents: a fast-forward refused so taken for a divergence (`Ok(false)`), and
+    // the files never named. It is the refusal, as the other two kinds are.
+    let git = FakeGit::repo().with_emptied_in_the_way(&["a"]);
+    let e = git.merge_ff_only("origin/main").expect_err("in the way, not diverged");
+    assert_eq!(emptied_in_the_way(&e).unwrap(), ["a"]);
 
     let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
     let e = git.merge_ff_only("origin/main").expect_err("not a divergence");

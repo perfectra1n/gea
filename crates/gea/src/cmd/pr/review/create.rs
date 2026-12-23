@@ -543,12 +543,12 @@ async fn send(
     Ok(())
 }
 
-/// Say whether `review`, an approval Gitea filed as stale (pinned with `--commit` to a commit
-/// older than the head), counts toward the required approvals. Gitea 28.4 counts an approval
-/// that is official (its author on the approvals whitelist, which `official` already reflects),
-/// not dismissed, and, only when the base branch's protection sets `ignore_stale_approvals`, not
-/// stale (`GetGrantedApprovalsCount`). Read from the branch's effective protection when it can
-/// be; said either way.
+/// Say what being stale does to whether `review`, an approval Gitea filed as stale (pinned with
+/// `--commit` to a commit older than the head), counts toward the required approvals. Gitea 28.4
+/// counts an approval that is official (its author on the approvals whitelist, which `official`
+/// already reflects), not dismissed, and, only when the base branch's protection sets
+/// `ignore_stale_approvals`, not stale (`GetGrantedApprovalsCount`). Read from the branch's
+/// effective protection when it can be; said either way.
 async fn stale_note(api: &Api, found: &common::Found, review: &PullReview) {
     let n = found.pr.number;
     let base = found.pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
@@ -575,9 +575,11 @@ async fn stale_note(api: &Api, found: &common::Found, review: &PullReview) {
                     "{base}'s protection ({rule}) sets ignore_stale_approvals, so it does not \
                      count toward the required approvals"
                 ),
+                // Whether it counts is more than that (the approvals whitelist, how many are
+                // required): only what being stale does is said.
                 Ok(_) => format!(
-                    "{base}'s protection ({rule}) leaves ignore_stale_approvals off, so it \
-                     counts toward the required approvals"
+                    "{base}'s protection ({rule}) leaves ignore_stale_approvals off, so being \
+                     stale alone does not keep it from counting toward the required approvals"
                 ),
                 Err(_) => unreadable(&base),
             }
@@ -1463,14 +1465,19 @@ mod tests {
         me: Canned,
         head: Canned,
     ) -> Arc<gitea_core::http::FakeTransport> {
+        build_fake_over(testing::transport(), (first, then), me, head)
+    }
+
+    /// [`build_fake`] on top of `base`, whose routes win.
+    fn build_fake_over(
+        base: gitea_core::http::FakeTransport,
+        (first, then): (&str, &str),
+        me: Canned,
+        head: Canned,
+    ) -> Arc<gitea_core::http::FakeTransport> {
         let lists = std::sync::atomic::AtomicUsize::new(0);
         let (first, then) = (first.to_owned(), then.to_owned());
-        let fake = testing::on(
-            testing::transport(),
-            "GET",
-            "/api/v1/repos/o/r/pulls/42",
-            Canned::json(200, PR),
-        );
+        let fake = testing::on(base, "GET", "/api/v1/repos/o/r/pulls/42", Canned::json(200, PR));
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", head);
         let fake = testing::on(fake, "GET", "/api/v1/user", me);
         let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls/42/reviews", move |_| {
@@ -1769,7 +1776,9 @@ mod tests {
     fn a_stale_approval_says_whether_it_counts() {
         for (ignore, official, protected, says) in [
             (true, true, true, "does not count"),
-            (false, true, true, "counts toward"),
+            // Bug this prevents: said to count, though whether it does is also the whitelist
+            // and how many approvals are required; only staleness is spoken for.
+            (false, true, true, "stale alone does not keep it from counting"),
             // Bug this prevents: an approval that is not official (the reviewer is not on the
             // approvals whitelist) said to count; Gitea counts only official approvals.
             (false, false, true, "not an official approval"),
@@ -1852,6 +1861,45 @@ mod tests {
                 assert!(note.contains("ignore_stale_approvals"), "{note}");
             }
         }
+    }
+
+    /// Bug this prevents: inline comments sent after a question that was not about the head
+    /// (a `--commit` that moves a draft written on another commit), the head read again only for
+    /// a question about it, so a push while the question was open put the comments on lines
+    /// nobody saw: Gitea places them on the head's. With inline comments, the head is read again
+    /// after any question, and a move refuses the review.
+    #[test]
+    fn inline_comments_refuse_a_head_moved_during_any_question() {
+        let draft = r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"old","comments_count":1,"user":{"login":"me"}}]"#;
+        let full = "abc1234000000000000000000000000000000000";
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let moving = testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/git/refs/pull/42/head",
+            move |_| {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                pull_ref(if n < 2 { full } else { "pushed" })
+            },
+        );
+        let me = Canned::json(200, r#"{"login":"me"}"#);
+        let fake = build_fake_over(moving, (draft, draft), me, pull_ref(full));
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--commit",
+            "abc1234",
+            "--line",
+            "README.md:1=x",
+            "--yes",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("moved"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
     /// Bug this prevents: a refusal of a review whose verdict came only from `--line` said to run

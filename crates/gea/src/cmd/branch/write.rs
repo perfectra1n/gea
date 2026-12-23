@@ -174,6 +174,9 @@ pub async fn delete(
     let slug = ctx.slug.clone();
     let api = support::api(rt);
     let default = resolve::default_branch(&api, &slug).await?;
+    // The fork network is walked once for all of them, and what it did not look into said once,
+    // after the last.
+    let mut network = crate::cmd::pr::cleanup::Network::for_branches(rt.is_debug());
     let plan = Plan::resolve(
         &a.branches,
         async |b: &RefName| {
@@ -192,9 +195,7 @@ pub async fn delete(
             // whose head it is, wherever their base: `--force` is the only way past them.
             if !globals.force {
                 use crate::cmd::pr::cleanup;
-                let mut network = cleanup::Network::new(rt.is_debug());
                 let used = cleanup::used_by(&api, &slug, b.as_str(), None, &mut network).await;
-                network.tell(support::warn);
                 let used = used.map_err(|u| u.into_error(b.as_str()))?;
                 if !used.is_empty() {
                     return Err(in_use(b.as_str(), rt.host(), &slug, &used));
@@ -204,7 +205,9 @@ pub async fn delete(
         },
         |b: &Branch| b.name.clone(),
     )
-    .await?;
+    .await;
+    network.tell(support::warn);
+    let plan = plan?;
     plan.confirm(a.yes, |b| format!("delete branch {} of {slug}", defang_line(&b.name)))?;
     plan.run(async |b| {
         api.repo().delete_branch(&slug.owner, &slug.name, &b.name).await.map_err(|e| {

@@ -857,7 +857,7 @@ mod tests {
             cleanup::fast_forward(&git, "main", "origin").unwrap(),
             cleanup::FastForward::InTheWay(Blocked {
                 overwrite: vec!["local.toml".to_owned()],
-                remove: vec![]
+                ..Blocked::default()
             })
         );
         let diverged = advertised().with_diverged_branch();
@@ -874,8 +874,18 @@ mod tests {
         assert_eq!(
             cleanup::fast_forward(&removes, "main", "origin").unwrap(),
             cleanup::FastForward::InTheWay(Blocked {
-                overwrite: vec![],
-                remove: vec!["f".to_owned()]
+                remove: vec!["f".to_owned()],
+                ..Blocked::default()
+            })
+        );
+        // Bug this prevents: a directory the fast-forward would replace with a file, refused
+        // over the files in it, taken for a fast-forward that failed: named, as in the way.
+        let emptied = advertised().with_emptied_in_the_way(&["a"]);
+        assert_eq!(
+            cleanup::fast_forward(&emptied, "main", "origin").unwrap(),
+            cleanup::FastForward::InTheWay(Blocked {
+                dirs: vec!["a/".to_owned()],
+                ..Blocked::default()
             })
         );
         // The remote has no such branch any more: nothing to fast-forward to.
