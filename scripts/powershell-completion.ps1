@@ -259,7 +259,8 @@ $server = Start-ThreadJob -ScriptBlock {
                 '[{"id":1,"name":"a go","description":""},{"id":2,"name":"bug","description":""},' +
                 '{"id":3,"name":"x\u2019;Remove-Item -r ~;\u2019","description":""},' +
                 '{"id":4,"name":"gr\u00f6\u00dfe","description":""},' +
-                '{"id":5,"name":"x=y","description":""},{"id":6,"name":"''tick","description":""}]'
+                '{"id":5,"name":"x=y","description":""},{"id":6,"name":"''tick","description":""},' +
+                '{"id":7,"name":"x=''y","description":""}]'
             }
             default { '[]' }
         }
@@ -310,6 +311,12 @@ Check 'a quote opened after the first = is not part of the value' (@($got | Wher
 $line = "gea issue edit 1 $on -R o/r --add-label '''tick' --web"
 $got = Complete $line ("gea issue edit 1 $on -R o/r --add-label '''t".Length)
 Check 'a quote doubled after the opening quote is part of the value' (@($got | Where-Object { $_ -match 'tick' }).Count -gt 0) "$got"
+# A word that opened with a quote is a value, not a flag: a quote after its `=` is the value's.
+$line = "gea issue edit 1 $on -R o/r --add-label ""x='y"" --web"
+$got = Complete $line ("gea issue edit 1 $on -R o/r --add-label ""x='".Length)
+$hit = @($got | Where-Object { $_.Replace("''", "'") -match "x='y" }).Count -gt 0
+$miss = @($got | Where-Object { $_ -match '^[''"]?x=y[''"]?$' }).Count -eq 0
+Check 'a quote after = in a quoted value is part of it' ($hit -and $miss) "$got"
 # A label with curly quotes in it is inserted as one literal word: PowerShell would end a
 # single-quoted string at either, and run what follows.
 $evil = "x$([char]0x2019);Remove-Item -r ~;$([char]0x2019)"
