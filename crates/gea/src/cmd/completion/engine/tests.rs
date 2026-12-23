@@ -1002,6 +1002,13 @@ fn fish_is_not_offered_a_leading_tilde() {
     assert_eq!(for_shell(Shell::Elvish, "~root", true), None);
     assert_eq!(for_shell(Shell::PowerShell, "~root", true).as_deref(), Some("'~root'"));
     assert_eq!(for_shell(Shell::Fish, "~/", true).as_deref(), Some("~/"));
+    // `~` alone is the user's home, in every shell.
+    for shell in [Shell::Bash, Shell::Elvish, Shell::PowerShell, Shell::Fish] {
+        assert_eq!(for_shell(shell, "~", true).as_deref(), Some("~"), "{shell:?}");
+    }
+    // A non-ASCII name needs no quoting in PowerShell, so a path from home with one stays bare.
+    let umlaut = "~/Dokumente/größe/";
+    assert_eq!(for_shell(Shell::PowerShell, umlaut, true).as_deref(), Some(umlaut));
     // PowerShell expands a bare `~/…` for a native command, never a quoted one: the `~` and
     // what follows are left bare, and a path it could only quote is not offered.
     assert_eq!(for_shell(Shell::PowerShell, "~/Documents/", true).as_deref(), Some("~/Documents/"));

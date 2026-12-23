@@ -328,14 +328,19 @@ fn for_shell(shell: Shell, value: &str, typed_tilde: bool) -> Option<std::borrow
         Shell::Fish => (theirs || !value.starts_with('~')).then_some(Cow::Borrowed(value)),
         Shell::Zsh => Some(Cow::Borrowed(value)),
         Shell::Bash | Shell::Elvish => {
-            let rest = if theirs { &value[1..] } else { value };
-            (!rest.is_empty() && !splits_or_expands(rest)).then_some(Cow::Borrowed(value))
+            // `~` alone is the user's home, and needs no more than that.
+            let ok = if theirs {
+                value == "~" || !splits_or_expands(&value[1..])
+            } else {
+                !splits_or_expands(value)
+            };
+            ok.then_some(Cow::Borrowed(value))
         }
         // PowerShell expands a bare `~/…` for a native command (not on Windows, where it leaves
         // it as typed), and never a quoted one: a path the user started with `~` is offered bare,
         // or not at all when what follows would need quoting.
         Shell::PowerShell if theirs => {
-            matches!(powershell_word(&value[1..]), Cow::Borrowed(_)).then_some(Cow::Borrowed(value))
+            (!value[1..].chars().any(powershell_special)).then_some(Cow::Borrowed(value))
         }
         Shell::PowerShell => Some(powershell_word(value)),
     }
@@ -351,6 +356,16 @@ fn splits_or_expands(value: &str) -> bool {
     value.is_empty()
         || value.starts_with(['~', '#'])
         || value.chars().any(|c| c.is_whitespace() || c.is_control() || SPECIAL.contains(c))
+}
+
+/// Whether PowerShell reads `c` in a bare word as anything but itself: whitespace, a quote of
+/// any kind it takes for one, a variable or splat, an array's `,`, a subexpression, a statement's
+/// end, a pipe or redirect, a comment, or its escape. Letters of any script are themselves.
+fn powershell_special(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || "'\"`$@,;(){}|&<>#".contains(c)
+        || ('\u{2018}'..='\u{201E}').contains(&c)
 }
 
 /// `value` as one PowerShell word: bare when PowerShell reads it as itself, else single-quoted.
