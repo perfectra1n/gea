@@ -1094,7 +1094,6 @@ fn a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there() {
 #[cfg(unix)]
 #[test]
 fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
-    use std::os::unix::fs::PermissionsExt;
     let real = String::from_utf8(
         gea_testenv::command("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
     )
@@ -1106,8 +1105,7 @@ fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
         real.trim()
     );
     let git = stub.path().join("git");
-    std::fs::write(&git, script).unwrap();
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gea_testenv::write_program(&git, script);
     let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
 
     let gea = env!("CARGO_BIN_EXE_gea");
@@ -1149,7 +1147,6 @@ fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
 /// it does (exit 129), and runs the real git otherwise; and `PATH` with it first.
 #[cfg(unix)]
 fn older_git(unknown: &[&str]) -> (tempfile::TempDir, String) {
-    use std::os::unix::fs::PermissionsExt;
     let real = String::from_utf8(
         gea_testenv::command("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
     )
@@ -1168,8 +1165,7 @@ fn older_git(unknown: &[&str]) -> (tempfile::TempDir, String) {
         format!("#!/bin/sh\nfor a in \"$@\"; do {checks}done\nexec {} \"$@\"\n", real.trim());
     let stub = tmp();
     let git = stub.path().join("git");
-    std::fs::write(&git, script).unwrap();
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gea_testenv::write_program(&git, script);
     let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
     (stub, path)
 }
@@ -1329,15 +1325,13 @@ fn a_helper_set_outside_any_file_gets_advice_git_can_take() {
 #[cfg(unix)]
 #[test]
 fn a_slow_ssh_configuration_never_hangs_a_command() {
-    use std::os::unix::fs::PermissionsExt;
     let (base, _) = recording_host();
     let name = base.trim_start_matches("http://").to_owned();
     let dir = tmp();
     write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
     let stub = tmp();
     let ssh = stub.path().join("ssh");
-    std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gea_testenv::write_program(&ssh, "#!/bin/sh\nsleep 30\n");
     let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
     let work = tmp();
     let clone = checkout(work.path(), "git@alias-only.invalid:o/r.git");
@@ -1359,7 +1353,6 @@ fn a_slow_ssh_configuration_never_hangs_a_command() {
 #[cfg(unix)]
 #[test]
 fn ssh_is_asked_once_per_alias() {
-    use std::os::unix::fs::PermissionsExt;
     let (base, _) = recording_host();
     let name = base.trim_start_matches("http://").to_owned();
     let dir = tmp();
@@ -1367,7 +1360,7 @@ fn ssh_is_asked_once_per_alias() {
     let stub = tmp();
     let log = stub.path().join("asked");
     let ssh = stub.path().join("ssh");
-    std::fs::write(
+    gea_testenv::write_program(
         &ssh,
         format!(
             "#!/bin/sh
@@ -1376,9 +1369,7 @@ echo 'hostname not-it.invalid'
 ",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
     let work = tmp();
     let clone = checkout(work.path(), "git@alias-only.invalid:o/r.git");

@@ -602,12 +602,10 @@ mod tests {
         use gitea_core::context::git::{Checkout, GitCli};
         let (repo, main, topic) = topic_ahead();
         let hook = repo.path().join(".git/hooks/post-checkout");
-        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        gea_testenv::write_program(&hook, "#!/bin/sh\nexit 1\n");
+        #[cfg(not(unix))]
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         let git = GitCli::in_dir(repo.path());
         let kept = set_aside(&git, "topic", &topic, &main).unwrap();
         let to = Checkout::new_branch("topic").from_point(&main).forced(true);

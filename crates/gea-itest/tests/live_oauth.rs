@@ -119,14 +119,10 @@ LOC=$(curl -sS -c "$JAR" -b "$JAR" -o /dev/null -D - -X POST   -d "client_id=$(f
 curl -sS -o /dev/null "$LOC" || true
 "#
     );
-    std::fs::write(&path, script).expect("write the stand-in browser");
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).expect("the script exists").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("make the script executable");
-    }
+    gea_testenv::write_program(&path, script);
+    #[cfg(not(unix))]
+    std::fs::write(&path, script).expect("write the stand-in browser");
     path
 }
 

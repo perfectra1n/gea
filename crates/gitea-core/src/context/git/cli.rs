@@ -1181,13 +1181,10 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let gpg = root.join("fake-gpg");
-        std::fs::write(
+        gea_testenv::write_program(
             &gpg,
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --verify ] && { echo 'gpg: Signature made by nobody' >&2; echo '[GNUPG:] GOODSIG 0 t'; exit 0; }; done\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED D 1 8 00 0 X' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&gpg, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        );
         let tree = root.join("r");
         std::fs::create_dir(&tree).unwrap();
         git_ok(&tree, &["init", "-q", "-b", "main"]);

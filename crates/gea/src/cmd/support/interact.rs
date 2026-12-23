@@ -1366,11 +1366,7 @@ mod tests {
         let bin = dir.path().join("my editors");
         std::fs::create_dir(&bin).unwrap();
         let script = bin.join("ed it");
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s|' \"$@\" >> \"$3\"\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        gea_testenv::write_program(&script, "#!/bin/sh\nprintf '%s|' \"$@\" >> \"$3\"\n");
         let editor = format!("'{}' --wait 'two words'", script.display());
         let text = edit_on(&EditorStdio::Inherit, &editor, "", "md").unwrap();
         let (args, file) = text.split_at(text.find("/").unwrap_or(0));

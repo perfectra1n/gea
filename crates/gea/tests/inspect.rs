@@ -727,7 +727,6 @@ fn completion_reads_no_credential_when_it_will_not_ask() {
 #[cfg(unix)]
 #[test]
 fn programs_completion_runs_do_not_inherit_the_request() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::healthy();
     write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
@@ -740,16 +739,14 @@ fn programs_completion_runs_do_not_inherit_the_request() {
     std::fs::create_dir_all(&bin).unwrap();
     let seen = dir.path().join("seen");
     let shim = bin.join("git");
-    std::fs::write(
+    gea_testenv::write_program(
         &shim,
         format!(
             "#!/bin/sh\necho \"[${{GEA_COMPLETE-unset}}]\" >> '{}'\nexec '{}' \"$@\"\n",
             seen.display(),
             real_git.trim()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let out = cmd(dir.path())
         .current_dir(&repo)

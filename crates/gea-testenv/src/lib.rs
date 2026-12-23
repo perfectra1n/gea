@@ -45,6 +45,43 @@ pub fn git() -> Command {
     command("git")
 }
 
+/// Write `contents` to `path` as a program anyone may run, ready to be started at once.
+///
+/// Written by a child process, never by this one. Starting a program fails with "Text file
+/// busy" (`ETXTBSY`) while any process holds it open for writing, and a process forked while
+/// this one held it (another test's `git` or `gea`, under `cargo test`, which runs the tests as
+/// threads of one process) keeps that until it starts its own program: one written here with
+/// `std::fs::write` could be refused when the test ran it, now and then. No other process can
+/// hold what the child wrote, as nothing forks from it.
+///
+/// # Panics
+///
+/// When the program cannot be written: `sh` failed, with what it said.
+#[cfg(unix)]
+pub fn write_program(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let path = path.as_ref();
+    let mut child = command("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("sh runs");
+    // A `sh` that stopped early closes the pipe: what it said, and its status, are the report.
+    let handed = child.stdin.take().expect("its stdin").write_all(contents.as_ref());
+    let out = child.wait_with_output().expect("sh ends");
+    assert!(
+        out.status.success() && handed.is_ok(),
+        "could not write {} ({}, handing it over: {handed:?}): {}",
+        path.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Run the calling test binary's tests whose names contain one of `filters` again, one at a
 /// time, with the [`REPOSITORY_VARS`] that name a repository pointing at a throwaway one, and
 /// those that hand git settings (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) set to values git

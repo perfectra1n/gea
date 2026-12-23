@@ -454,14 +454,14 @@ fn asks_for_a_password() -> String {
 #[cfg(unix)]
 #[test]
 fn no_input_stops_git_asking_for_a_password() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let marker = dir.path().join("asked");
     let askpass = dir.path().join("askpass.sh");
-    std::fs::write(&askpass, format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()))
-        .unwrap();
-    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gea_testenv::write_program(
+        &askpass,
+        format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()),
+    );
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     for how in ["GIT_ASKPASS", "SSH_ASKPASS", "core.askPass"] {
@@ -507,14 +507,14 @@ fn no_input_stops_git_asking_for_a_password() {
 #[cfg(unix)]
 #[test]
 fn a_piped_gea_leaves_git_its_askpass_program() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let marker = dir.path().join("asked");
     let askpass = dir.path().join("askpass.sh");
-    std::fs::write(&askpass, format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()))
-        .unwrap();
-    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gea_testenv::write_program(
+        &askpass,
+        format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()),
+    );
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     let out = cmd(dir.path())
@@ -547,12 +547,11 @@ fn a_piped_gea_leaves_git_its_askpass_program() {
 #[cfg(unix)]
 #[test]
 fn no_input_has_ssh_ask_an_askpass_that_answers_no() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let log = dir.path().join("asked");
     let ssh = dir.path().join("ssh");
-    std::fs::write(
+    gea_testenv::write_program(
         &ssh,
         format!(
             "#!/bin/sh\nif [ \"$SSH_ASKPASS_REQUIRE\" = force ] && [ -n \"$SSH_ASKPASS\" ]; then\n  \
@@ -560,9 +559,7 @@ fn no_input_has_ssh_ask_an_askpass_that_answers_no() {
              else echo 'no askpass' >> '{log}'; fi\nexit 255\n",
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     for (flag, want) in [(&["--no-input"][..], "rc=1 out=[]"), (&[], "no askpass")] {
         let _ = std::fs::remove_file(&log);
         let work = tempfile::tempdir().unwrap();
@@ -690,20 +687,17 @@ fn auth_logout_resolves_its_host_as_every_command_does() {
 #[cfg(unix)]
 #[test]
 fn the_refusing_askpass_is_false() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let log = dir.path().join("env");
     let ssh = dir.path().join("ssh");
-    std::fs::write(
+    gea_testenv::write_program(
         &ssh,
         format!(
             "#!/bin/sh\necho \"$GIT_ASKPASS|$SSH_ASKPASS|$SSH_ASKPASS_REQUIRE\" > '{}'\nexit 255\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let work = tempfile::tempdir().unwrap();
     let _ = cmd(dir.path())
         .env("GEA_HOST", &host)
