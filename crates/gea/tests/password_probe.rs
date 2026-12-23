@@ -51,6 +51,9 @@ const SHAPES: &[&str] = &[
     "https://h.example/a?next=https://u:PW@h.example/o/r",
     "https://u:PW@h.example:3000",
     "o/r@https://u:PW@h.example",
+    // A login with a dot and a password that starts as a port would: no host and port.
+    "john.doe:2024/PW@h.example/o/r",
+    "https://john.doe:2024/PW@h.example/o/r",
 ];
 
 /// A token where a login goes, as Gitea's are: no separator can be in one, so it is one shape.
@@ -381,7 +384,7 @@ fn answer(stream: TcpStream) {
     let path = target.split('?').next().unwrap_or_default();
     let (status, body) = match path {
         "/api/v1/version" => ("200 OK", r#"{"version":"1.24.0"}"#.to_owned()),
-        "/api/v1/user" => ("200 OK", r#"{"id":1,"login":"u","full_name":"U"}"#.to_owned()),
+        "/api/v1/user" => ("200 OK", r#"{"id":1,"login":"admin","full_name":"U"}"#.to_owned()),
         _ => (
             "404 Not Found",
             r#"{"message":"The target couldn't be found.","errors":[]}"#.to_owned(),
@@ -540,6 +543,22 @@ fn a_run_that_times_out_ends_with_whatever_it_started() {
     assert!(status.is_none());
     assert_eq!(out, b"started\n");
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+/// Bug this prevents: `GEA_HOST=http://admin:admin@…` masking `admin`, a word of the document
+/// a command printed on stdout: the login. A short password is masked there in its address alone.
+#[test]
+fn a_short_password_is_no_word_of_what_stdout_says() {
+    let port = serve();
+    let home = tmp();
+    let mut c = gea_testenv::command(env!("CARGO_BIN_EXE_gea"));
+    common_env(&mut c, home.path(), port);
+    c.env("GEA_HOST", format!("http://admin:admin@127.0.0.1:{port}"));
+    c.args(["api", "user", "--jq", ".login"]);
+    let (out, err, status) = bounded(c, Duration::from_secs(20));
+    let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    assert!(status.is_some_and(|s| s.success()), "{out}{err}");
+    assert_eq!(out, "admin\n", "{err}");
 }
 
 /// How many tests the runs are dealt out to, so that each ends well within a test's time limit
