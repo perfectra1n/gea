@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 
 use gitea_core::Error;
 use gitea_core::error::usage;
+use gitea_core::http::redact::Typed;
 use serde_json::Value;
 
 pub use color::{display_width, strip_ansi, truncate_visible};
@@ -286,16 +287,11 @@ impl<'a> Pipeline<'a> {
         }
         if self.jq.is_some() {
             // jq's own output rules: strings raw, everything else compact JSON, one per line.
-            // A filter's string literal is typed, as a template's text is.
-            if hides_typed() {
-                let mut said = Vec::new();
-                jq::write_results(&results, &mut said)?;
-                out.write_all(
-                    without_typed(String::from_utf8_lossy(&said).into_owned()).as_bytes(),
-                )?;
-            } else {
-                jq::write_results(&results, out)?;
-            }
+            // A filter's string literal is typed, as a template's text is: each string of what
+            // it answers is masked, so JSON stays JSON.
+            let mut results = results;
+            results.iter_mut().for_each(without_typed_value);
+            jq::write_results(&results, out)?;
             return Ok(());
         }
         if let (Encoding::Csv, Some(fields)) = (self.encoding, self.fields) {
@@ -431,7 +427,7 @@ pub fn open_dest_as(dest: &Dest, secrecy: Secrecy) -> io::Result<Box<dyn Write>>
         Dest::Stdout => Ok(stdout()),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
-        Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
+        Dest::File(path) if crate::session::report_owns_output(path) => Ok(stderr()),
         Dest::File(path) => match secrecy {
             Secrecy::Plain => Ok(Box::new(create_file(path)?)),
             Secrecy::Secret => secret_dest(path),
@@ -457,7 +453,7 @@ pub fn stdout() -> Box<dyn Write> {
     }
     match Stream::current() {
         Stream::Stdout => Box::new(io::stdout()),
-        Stream::Stderr => Box::new(io::stderr()),
+        Stream::Stderr => stderr(),
     }
 }
 
@@ -477,38 +473,96 @@ impl Stream {
     }
 }
 
-static TYPED: std::sync::OnceLock<gitea_core::http::redact::Typed> = std::sync::OnceLock::new();
+static TYPED: std::sync::OnceLock<Typed> = std::sync::OnceLock::new();
 
 /// From now on, mask the credentials in `values` (the command line, and the addresses in the
 /// environment) in everything this process writes to standard error, in every spelling a message
 /// gives them. Each message masks what it quotes; this has what no message can tell, the value as
 /// it was typed. The first call wins.
 pub fn hide_typed<S: AsRef<str>>(values: impl IntoIterator<Item = S>) {
-    let typed = gitea_core::http::redact::Typed::of(values);
+    let typed = Typed::of(values);
     if !typed.is_empty() {
         let _ = TYPED.set(typed);
     }
 }
 
-/// `text` without the credentials [`hide_typed`] was given: for a report on standard output that
-/// quotes a refusal, as `doctor` does, where nothing else masks what was typed.
+/// `text` without the whole credentials [`hide_typed`] was given, and not without a piece of
+/// one: for standard output, where `doctor` quotes a refusal and a template or a jq filter its own
+/// text, and where a word is the output a program asked for, not a password.
 pub fn without_typed(text: String) -> String {
     match TYPED.get() {
-        Some(typed) => typed.masked(&text).into_owned(),
+        Some(typed) => typed.masked_whole(&text).into_owned(),
         None => text,
     }
 }
 
-/// Standard error: the one way anything reaches it (a source scan in this module's tests keeps
-/// it that way), with what was typed masked ([`hide_typed`]).
+/// [`without_typed`] for a JSON document: each string in it, key or value, so the document stays
+/// one.
+pub fn without_typed_value(value: &mut Value) {
+    if let Some(typed) = TYPED.get() {
+        typed_value(typed, value);
+    }
+}
+
+fn typed_value(typed: &Typed, value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if let std::borrow::Cow::Owned(masked) = typed.masked_whole(s) {
+                *s = masked;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| typed_value(typed, item)),
+        Value::Object(map) => {
+            // Rebuilt in its order: the keys of a document are printed as they came.
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(key, mut item)| {
+                    typed_value(typed, &mut item);
+                    (typed.masked_whole(&key).into_owned(), item)
+                })
+                .collect();
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// `text` as [`stderr`] would say it, pieces of a password included: for what is drawn on the
+/// terminal past it, a prompt's question and help.
+pub fn as_stderr_says(text: &str) -> String {
+    #[cfg(test)]
+    if let Some(said) =
+        TYPED_IN_TEST.with(|t| t.borrow().as_ref().map(|t| t.masked(text).into_owned()))
+    {
+        return said;
+    }
+    match TYPED.get() {
+        Some(typed) => typed.masked(text).into_owned(),
+        None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`as_stderr_says`] masks on this test's thread, in place of [`hide_typed`]'s, which a
+    /// test cannot set for itself alone.
+    pub static TYPED_IN_TEST: std::cell::RefCell<Option<Typed>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Standard error: the one way anything reaches it (a source scan, `tests/source_stderr.rs`,
+/// keeps it that way), with what was typed masked ([`hide_typed`]).
 ///
 /// What is written is held a line at a time, since a credential is never split across lines but
 /// may be across writes, and the rest is passed on when the writer is flushed or dropped.
 pub fn stderr() -> Box<dyn Write> {
     match TYPED.get() {
-        Some(typed) => Box::new(Hiding { typed, held: Vec::new(), to: Box::new(io::stderr()) }),
-        None => Box::new(io::stderr()),
+        Some(typed) => Box::new(Hiding::new(typed, Box::new(raw_stderr()))),
+        None => Box::new(raw_stderr()),
     }
+}
+
+/// The process's standard error, as nothing masks it: for [`stderr`] alone.
+fn raw_stderr() -> io::Stderr {
+    io::stderr()
 }
 
 /// [`stderr`] for text styled with ANSI escapes, which are dropped where stderr is no terminal
@@ -522,26 +576,65 @@ pub fn hides_typed() -> bool {
     TYPED.get().is_some()
 }
 
+/// Write a panic through [`stderr`] as the standard hook would, so a password typed on the
+/// command line is masked in it too: installed by `main` once [`hide_typed`] has something to
+/// hide.
+pub fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
+    let thread = std::thread::current();
+    let message = panic_text(thread.name(), info.location(), info.payload());
+    let _ = stderr().write_all(message.as_bytes());
+}
+
+/// What the standard panic hook says.
+fn panic_text(
+    thread: Option<&str>,
+    location: Option<&std::panic::Location<'_>>,
+    payload: &(dyn std::any::Any + Send),
+) -> String {
+    let said = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("Box<dyn Any>");
+    let at = location.map_or_else(String::new, |l| format!(" at {l}"));
+    let mut text = format!("\nthread '{}' panicked{at}:\n{said}\n", thread.unwrap_or("<unnamed>"));
+    let backtrace = std::backtrace::Backtrace::capture();
+    match backtrace.status() {
+        std::backtrace::BacktraceStatus::Captured => text.push_str(&format!("{backtrace}\n")),
+        _ => text.push_str(
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+        ),
+    }
+    text
+}
+
 /// Passes what is written on to `to` a line at a time, without the credentials of `typed`.
-struct Hiding {
-    typed: &'static gitea_core::http::redact::Typed,
+struct Hiding<'a> {
+    typed: &'a Typed,
     held: Vec<u8>,
     to: Box<dyn Write>,
 }
 
-impl Hiding {
+impl<'a> Hiding<'a> {
+    fn new(typed: &'a Typed, to: Box<dyn Write>) -> Self {
+        Self { typed, held: Vec::new(), to }
+    }
+
+    /// The first `upto` bytes held, masked as bytes: what is not UTF-8 passes unchanged.
     fn pass(&mut self, upto: usize) -> io::Result<()> {
-        let said: Vec<u8> = self.held.drain(..upto).collect();
-        let said = String::from_utf8_lossy(&said);
-        self.to.write_all(self.typed.masked(&said).as_bytes())
+        let said = self.typed.masked_bytes(&self.held[..upto]);
+        self.held.drain(..upto);
+        self.to.write_all(&said)
     }
 }
 
-impl Write for Hiding {
+impl Write for Hiding<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let before = self.held.len();
         self.held.extend_from_slice(buf);
-        if let Some(last) = self.held.iter().rposition(|&b| b == b'\n') {
-            self.pass(last + 1)?;
+        // Only what came now can hold a newline: what was held had none.
+        if let Some(last) = buf.iter().rposition(|&b| b == b'\n') {
+            self.pass(before + last + 1)?;
         }
         Ok(buf.len())
     }
@@ -552,7 +645,7 @@ impl Write for Hiding {
     }
 }
 
-impl Drop for Hiding {
+impl Drop for Hiding<'_> {
     fn drop(&mut self) {
         let _ = self.flush();
     }
@@ -1333,63 +1426,13 @@ mod tests {
         );
     }
 
-    /// **Security.** Bug this prevents: a message written to standard error past [`stderr`],
-    /// which masks a password typed in an address however the message spelled it
-    /// ([`hide_typed`]). Only this module names the process's stderr to write to it; asking
-    /// whether it is a terminal, or how wide, is no write.
-    #[test]
-    fn nothing_outside_the_output_module_writes_to_stderr_itself() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut offenders = Vec::new();
-        let mut stack = vec![src.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
-                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
-                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                let lines: Vec<&str> = text.lines().collect();
-                for (n, line) in lines.iter().enumerate() {
-                    let next = lines.get(n + 1).map_or("", |l| l.trim());
-                    if line.trim() == "#[cfg(test)]"
-                        && next.starts_with("mod ")
-                        && next.ends_with('{')
-                    {
-                        break;
-                    }
-                    let code = line.split("//").next().unwrap_or("");
-                    let asks = [concat!(".is_", "terminal()"), ".as_fd()", "terminal_size_of("];
-                    let names =
-                        code.contains("io::stderr()") && !asks.iter().any(|a| code.contains(a));
-                    if names || code.contains("eprint") || code.contains("anstream::stderr") {
-                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
-                    }
-                }
-            }
-        }
-        assert!(
-            offenders.is_empty(),
-            "write to stderr through crate::output::stderr:\n{}",
-            offenders.join("\n")
-        );
-    }
-
     /// Bug this prevents: what was typed masked in a message however it is spelled, and left
     /// alone in one that does not hold it.
     #[test]
     fn stderr_masks_a_typed_password_split_across_writes() {
-        let typed = Box::leak(Box::new(gitea_core::http::redact::Typed::of([
-            "https://u:s3cr3t z9tail@h.example/o/r",
-        ])));
+        let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
         let (mut reader, writer) = std::io::pipe().unwrap();
-        let mut hiding = Hiding { typed, held: Vec::new(), to: Box::new(writer) };
+        let mut hiding = Hiding::new(&typed, Box::new(writer));
         write!(hiding, "no repository u%3As3cr").unwrap();
         write!(hiding, "3t%20z9tail%40h.example\nnothing here\npartial s3cr3t").unwrap();
         drop(hiding);
@@ -1397,6 +1440,48 @@ mod tests {
         reader.read_to_string(&mut said).unwrap();
         assert!(!said.contains("s3cr3t") && !said.contains("z9tail"), "{said}");
         assert!(said.contains("\nnothing here\npartial "), "{said}");
+    }
+
+    /// Bug this prevents: a line on stderr that is not UTF-8 (a file name, git's output) changed
+    /// by masking it, every byte that is not text replaced.
+    #[test]
+    fn stderr_passes_bytes_that_are_not_text_unchanged() {
+        let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut hiding = Hiding::new(&typed, Box::new(writer));
+        hiding.write_all(b"\xff name \xfe\ns3cr3t z9tail \xff\n").unwrap();
+        drop(hiding);
+        let mut said = Vec::new();
+        reader.read_to_end(&mut said).unwrap();
+        assert_eq!(said, b"\xff name \xfe\n<redacted> \xff\n".to_vec());
+    }
+
+    /// Bug this prevents: `--jq` output that a program reads broken by masking it as text, a
+    /// password with a `"` in it replaced across the JSON's own quotes.
+    #[test]
+    fn a_typed_password_in_json_is_masked_and_the_json_stays_json() {
+        let typed = Typed::of(["https://u:s3\"cr3t,z9tail@h.example/o/r"]);
+        let mut value = serde_json::json!({
+            "s3\"cr3t,z9tail": ["see https://u:s3\"cr3t,z9tail@h", 1, null, {"k": "z9tail alone"}]
+        });
+        typed_value(&typed, &mut value);
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(!text.contains("s3\\\"cr3t"), "{text}");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["<redacted>"][0], "see https://u:<redacted>@h");
+        // A piece is a word of the document, not a password.
+        assert_eq!(back["<redacted>"][3]["k"], "z9tail alone");
+    }
+
+    /// Bug this prevents: a panic printed past [`stderr`], by the standard hook, with a password
+    /// in its message. The hook `main` installs says what the standard one says.
+    #[test]
+    fn a_panic_reads_as_the_standard_hook_has_it() {
+        let payload: Box<dyn std::any::Any + Send> = Box::new("boom");
+        let text = panic_text(Some("main"), None, payload.as_ref());
+        assert!(text.starts_with("\nthread 'main' panicked:\nboom\n"), "{text}");
+        let payload: Box<dyn std::any::Any + Send> = Box::new(String::from("owned"));
+        assert!(panic_text(None, None, payload.as_ref()).contains("'<unnamed>' panicked:\nowned"));
     }
 
     /// Bug this prevents: a command writing its answer through [`stdout`] itself, which is

@@ -64,22 +64,29 @@ pub fn write_report(
     out: &mut impl Write,
 ) -> Result<()> {
     let entries = dry_run.log().entries();
+    // What would be sent is what was typed: a password in a body or an address is masked, as
+    // everything else gea says is ([`crate::output::hide_typed`]), and JSON stays JSON.
     let document = || {
         let mut v = to_json(&entries);
         if outcome == Outcome::Failed {
             v["partial"] = Value::Bool(true);
         }
+        crate::output::without_typed_value(&mut v);
         v
     };
     match dry_run.report() {
         Report::Text => {
+            let mut text = Vec::new();
             for entry in &entries {
-                write_text(entry, out)?;
+                write_text(entry, &mut text)?;
             }
+            let text = crate::output::without_typed(String::from_utf8_lossy(&text).into_owned());
+            out.write_all(text.as_bytes())?;
         }
         Report::Json { jq: None } => write_json(&document(), term, out)?,
         Report::Json { jq: Some(expr) } => {
-            let results = Filter::compile(expr)?.run(&document())?;
+            let mut results = Filter::compile(expr)?.run(&document())?;
+            results.iter_mut().for_each(crate::output::without_typed_value);
             jq::write_results(&results, out)?;
         }
     }

@@ -44,7 +44,6 @@ const SHAPES: &[&str] = &[
     "see https://u:PW@h.example/o/r ok",
     "https:/u:PW@h.example/o/r",
     "https:///u:PW@h.example/o/r",
-    "https://PW@h.example/o/r",
     "ssh://u:PW@h.example/o/r",
     "'https://u:PW@h.example/o/r'",
     "\"https://u:PW@h.example/o/r\"",
@@ -54,8 +53,11 @@ const SHAPES: &[&str] = &[
     "o/r@https://u:PW@h.example",
 ];
 
+/// A token where a login goes, as Gitea's are: no separator can be in one, so it is one shape.
+const TOKEN: &str = "s3cr3t0123456789abcdef0123456789z9tail";
+
 fn shapes() -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = vec![format!("https://{TOKEN}@h.example/o/r")];
     for between in BETWEEN {
         for shape in SHAPES {
             out.push(shape.replace("PW", &format!("{HEAD}{between}{TAIL}")));
@@ -434,11 +436,29 @@ fn common_env(c: &mut Command, home: &Path, port: u16) {
 }
 
 /// What a run printed, or `None` when it said nothing of the password.
-fn leaked(home: &Path, port: u16, run: &Run, json: bool) -> Option<String> {
+/// How a run says what it says: errors as text or as JSON, in colour or not.
+#[derive(Debug, Clone, Copy)]
+enum Said {
+    Text,
+    Json,
+    /// `CLICOLOR_FORCE`: colours on a pipe, so a password next to an escape sequence is looked
+    /// for there too.
+    Coloured,
+}
+
+/// What a run printed of the password, or `None` when it printed nothing of it. A run that does
+/// not end in time is a failure too: what it would have said is not known.
+fn leaked(home: &Path, port: u16, run: &Run, said: Said) -> Option<String> {
     let mut c = gea_testenv::command(env!("CARGO_BIN_EXE_gea"));
     common_env(&mut c, home, port);
-    if json {
-        c.env("GEA_ERROR_FORMAT", "json");
+    match said {
+        Said::Text => {}
+        Said::Json => {
+            c.env("GEA_ERROR_FORMAT", "json");
+        }
+        Said::Coloured => {
+            c.env("CLICOLOR_FORCE", "1").env_remove("NO_COLOR");
+        }
     }
     c.envs(run.env.iter().map(|(k, v)| (k, v)));
     c.args(&run.argv).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -466,16 +486,13 @@ fn leaked(home: &Path, port: u16, run: &Run, json: bool) -> Option<String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    if std::env::var_os("GEA_PROBE_SLOW").is_some() && started.elapsed() > Duration::from_secs(1) {
-        eprintln!("slow {:?}: {:?} {:?}", started.elapsed(), run.env, run.argv);
-    }
     let out = String::from_utf8_lossy(&reading.join().unwrap_or_default()).into_owned();
     let err = String::from_utf8_lossy(&erring.join().unwrap_or_default()).into_owned();
     let has = |said: &str| said.contains(HEAD) || said.contains(TAIL);
-    (has(&out) || has(&err)).then(|| {
+    (has(&out) || has(&err) || status.is_none()).then(|| {
         let env: Vec<String> = run.env.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
         let (env, argv) = (env.join(" "), &run.argv);
-        format!("{env} gea {argv:?} ({status:?}, json={json}):\n-- stdout\n{out}-- stderr\n{err}")
+        format!("{env} gea {argv:?} ({status:?}, {said:?}):\n-- stdout\n{out}-- stderr\n{err}")
     })
 }
 
@@ -497,7 +514,8 @@ fn probe(shard: usize) {
                 while let Some((i, run)) = runs.get(at.fetch_add(1, Ordering::Relaxed)) {
                     // A home of its own: what one run saves is no other run's.
                     let home = tmp();
-                    if let Some(said) = leaked(home.path(), port, run, i % 3 == 2) {
+                    let said = [Said::Text, Said::Json, Said::Coloured][i % 3];
+                    if let Some(said) = leaked(home.path(), port, run, said) {
                         let leaf = run.argv.iter().take_while(|w| !w.contains(HEAD)).take(3);
                         let leaf = leaf.cloned().collect::<Vec<_>>().join(" ");
                         leaks.lock().expect("the leaks").entry(leaf).or_default().push(said);

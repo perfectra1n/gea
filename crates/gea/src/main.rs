@@ -41,6 +41,10 @@ fn main() -> ExitCode {
     // Whatever reads an address wrongly, no part of a password typed in one reaches stderr.
     let typed = argv.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned());
     gea::output::hide_typed(typed.chain(gea::env::addresses(&gea::env::PROCESS)));
+    // A panic, too: the standard hook writes to stderr past the writer that masks it.
+    if gea::output::hides_typed() {
+        std::panic::set_hook(Box::new(gea::output::report_panic));
+    }
     exit::report(dispatch(&argv))
 }
 

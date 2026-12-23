@@ -7,10 +7,11 @@
 //! each credential on the command line is looked for, in every spelling a message, a request's
 //! path, a JSON report or a command to paste gives it, and masked wherever it is found.
 //!
-//! Only what can be a credential is looked for: what stands before an `@` in an address and has
-//! a `:` in it, or follows a `//` and is no host. An ordinary link (`https://h.example/a@b`), a
-//! mention (`@bob`), a version (`pkg@1.2`) and ssh's login (`git@h.example:o/r`) are left as
-//! they are, so a comment's text or a command to paste still reads as it was typed.
+//! Only what can be a credential is looked for: what follows the `:` of a login before an `@` in
+//! an address, or a token where a login goes (`https://TOKEN@h`). A login alone
+//! (`https://alice@h`), an ordinary link (`https://h.example/a@b`), a mention (`@bob`), a version
+//! (`pkg@1.2`) and ssh's login (`git@h.example:o/r`) are left as they are, so a comment's text or
+//! a command to paste still reads as it was typed. Nothing is masked inside a longer word.
 
 use std::borrow::Cow;
 
@@ -20,19 +21,28 @@ use crate::http::encode;
 /// The credentials in the arguments of a command line and the addresses in its environment.
 #[derive(Debug, Default, Clone)]
 pub struct Typed {
-    /// Spellings looked for anywhere, longest first.
-    anywhere: Vec<String>,
-    /// Pieces of a password, looked for only where they stand as a word of their own: a reader
-    /// that split the password at one of its characters prints a piece alone.
-    words: Vec<String>,
+    /// Every spelling of each whole credential, longest first.
+    whole: Vec<String>,
+    /// Pieces of a password, as a reader that split it at one of its characters prints one
+    /// alone: masked on standard error only ([`Typed::masked`]).
+    pieces: Vec<String>,
 }
 
 /// The shortest piece of a password looked for on its own. A shorter one is too likely to be
 /// some other word of a message, and says too little of the password to matter.
-const SHORTEST_PIECE: usize = 3;
+const SHORTEST_PIECE: usize = 6;
 
-/// The shortest credential looked for anywhere, rather than as a word of its own.
+/// The shortest credential looked for in every spelling; a shorter one is looked for as typed.
 const SHORTEST_NEEDLE: usize = 4;
+
+/// The longest stretch before an `@` read as a login and a password: a longer one is prose.
+const LONGEST_SPAN: usize = 1024;
+
+/// The most `:` in one span read as the end of a login.
+const MOST_COLONS: usize = 16;
+
+/// The most places in one word an address may start at, read for each `@`.
+const MOST_STARTS: usize = 4;
 
 /// What a reader of a value may split a password at.
 const SPLITS: &[char] =
@@ -50,145 +60,283 @@ impl Typed {
                 secrets_in(value, &mut found);
             }
         }
-        let mut anywhere = Vec::new();
-        let mut words = Vec::new();
-        for login in &found.logins {
-            for variant in variants(login) {
-                anywhere.extend(spellings(&variant));
-            }
-        }
+        let mut whole = Vec::new();
+        let mut pieces = Vec::new();
         for secret in &found.passwords {
-            // A password of a character or two, looked for everywhere, would mask half of every
-            // message: it is looked for as a word.
+            // A password of a character or three is looked for as typed, as a word: in every
+            // spelling it would be in half of every message.
             if secret.chars().count() < SHORTEST_NEEDLE {
-                words.push(secret.clone());
+                whole.push(secret.clone());
                 continue;
             }
             for variant in variants(secret) {
-                let pieces = variant.split(SPLITS).filter(|p| p.chars().count() >= SHORTEST_PIECE);
-                words.extend(pieces.map(str::to_owned));
-                anywhere.extend(spellings(&variant));
+                let long = |p: &&str| {
+                    p.chars().count() >= SHORTEST_PIECE && !p.bytes().all(|b| b.is_ascii_digit())
+                };
+                pieces.extend(variant.split(SPLITS).filter(long).map(str::to_owned));
+                whole.extend(spellings(&variant));
             }
         }
-        for list in [&mut anywhere, &mut words] {
+        for list in [&mut whole, &mut pieces] {
             list.retain(|s| !s.is_empty() && s != MASK);
             list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
             list.dedup();
         }
-        Self { anywhere, words }
+        Self { whole, pieces }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.anywhere.is_empty() && self.words.is_empty()
+        self.whole.is_empty() && self.pieces.is_empty()
     }
 
-    /// `text` with every spelling of a credential masked.
+    /// `text` with every spelling of a credential masked, and every long piece of a password:
+    /// for standard error, where a message may have split one.
     pub fn masked<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let mut out = Cow::Borrowed(text);
-        for needle in &self.anywhere {
-            if out.contains(needle.as_str()) {
-                out = Cow::Owned(out.replace(needle.as_str(), MASK));
-            }
+        self.masked_str(text, true)
+    }
+
+    /// `text` with every spelling of a whole credential masked, and no piece: for standard
+    /// output, where what is printed is what was asked for, and a word of it is not a password.
+    pub fn masked_whole<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.masked_str(text, false)
+    }
+
+    /// [`Typed::masked`] on bytes, which need not be UTF-8: what is not a credential passes
+    /// unchanged.
+    pub fn masked_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        self.masked_in(bytes, true).into_owned()
+    }
+
+    fn masked_str<'a>(&self, text: &'a str, pieces: bool) -> Cow<'a, str> {
+        match self.masked_in(text.as_bytes(), pieces) {
+            Cow::Borrowed(_) => Cow::Borrowed(text),
+            // A needle is UTF-8 and so starts on a character, and the mask is ASCII.
+            Cow::Owned(bytes) => Cow::Owned(
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            ),
         }
-        for word in &self.words {
-            if out.contains(word.as_str()) {
-                out = Cow::Owned(masked_as_a_word(&out, word));
+    }
+
+    fn masked_in<'a>(&self, text: &'a [u8], pieces: bool) -> Cow<'a, [u8]> {
+        let lists: &[&Vec<String>] =
+            if pieces { &[&self.whole, &self.pieces] } else { &[&self.whole] };
+        let mut out = Cow::Borrowed(text);
+        for needle in lists.iter().copied().flatten() {
+            if let Some(masked) = masked_as_a_word(&out, needle.as_bytes()) {
+                out = Cow::Owned(masked);
             }
         }
         out
     }
 }
 
-/// `text` with `word` masked where neither side of it is a letter or a digit.
-fn masked_as_a_word(text: &str, word: &str) -> String {
-    let alone = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(word) {
-        let (before, after) = (&rest[..at], &rest[at + word.len()..]);
-        out.push_str(before);
-        let edges = alone(before.chars().next_back()) && alone(after.chars().next());
-        // The `%XX` before it: a hex digit is no word's edge there.
-        let encoded = before.len() >= 3 && before.as_bytes()[before.len() - 3] == b'%';
-        if edges || encoded {
-            out.push_str(MASK);
-        } else {
-            out.push_str(word);
-        }
-        rest = after;
+/// A byte of a word: a letter, a digit, or a byte of a character beyond ASCII.
+fn in_a_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b >= 0x80
+}
+
+/// Whether what `before` ends with leaves a word starting after it: nothing, no letter or digit,
+/// a `%XX` escape or a terminal's escape sequence (`ESC [ … m`).
+fn ends_a_word(before: &[u8]) -> bool {
+    let Some(&last) = before.last() else { return true };
+    if !in_a_word(last) {
+        return true;
     }
-    out.push_str(rest);
-    out
+    if let [.., b'%', hi, lo] = before
+        && hi.is_ascii_hexdigit()
+        && lo.is_ascii_hexdigit()
+    {
+        return true;
+    }
+    if last == b'm' {
+        let params = before[..before.len() - 1]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_digit() || **b == b';')
+            .count();
+        let lead = before.len() - 1 - params;
+        return before[..lead].ends_with(b"\x1b[");
+    }
+    false
+}
+
+/// Whether what `after` starts with leaves a word ending before it.
+fn starts_after_a_word(after: &[u8]) -> bool {
+    after.first().is_none_or(|&b| !in_a_word(b))
+}
+
+/// `text` with `needle` masked where it does not stand inside a longer word, or `None` when it
+/// is nowhere so. Each side is judged by the text itself, a mask already made included.
+fn masked_as_a_word(text: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut found = finder.find_iter(text).peekable();
+    found.peek()?;
+    let starts_word = needle.first().is_some_and(|&b| in_a_word(b));
+    let ends_word = needle.last().is_some_and(|&b| in_a_word(b));
+    let mut out = Vec::with_capacity(text.len());
+    let mut copied = 0;
+    let mut masked = false;
+    for at in found {
+        if at < copied {
+            continue; // inside one just masked
+        }
+        let end = at + needle.len();
+        let alone = (!starts_word || ends_a_word(&text[..at]))
+            && (!ends_word
+                || starts_after_a_word(&text[end..])
+                || text[end..].starts_with(b"\x1b["));
+        if alone {
+            out.extend_from_slice(&text[copied..at]);
+            out.extend_from_slice(MASK.as_bytes());
+            copied = end;
+            masked = true;
+        }
+    }
+    if !masked {
+        return None;
+    }
+    out.extend_from_slice(&text[copied..]);
+    Some(out)
 }
 
 /// What [`secrets_in`] finds.
 #[derive(Default)]
 struct Found {
-    /// Passwords and tokens, whose pieces are secret too.
+    /// Passwords and tokens. A login is no secret.
     passwords: Vec<String>,
-    /// Whole userinfos, `login:password`, looked for whole: a login alone is no secret.
-    logins: Vec<String>,
 }
 
-/// Every credential `value` may hold, however its address is read: from each place an address
-/// may start to each `@` after it.
+/// What ends a word in prose, where an address may start after it.
+fn opens(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '<')
+}
+
+/// Every credential `value` may hold, however its address is read: for each `@`, from each place
+/// an address may start before it. In one pass, each `@` read against a few starts and a bounded
+/// span, so a large body is read in time linear in its size.
 fn secrets_in(value: &str, out: &mut Found) {
-    let ats: Vec<usize> = value.match_indices('@').map(|(at, _)| at).collect();
-    // Where the value itself starts, or what follows a leading `key=`: an address there is the
+    // Where the value itself starts, and what follows a leading `key=`: an address there is the
     // whole of it, and may hold a space. Anywhere else a space ends it, as it does in prose.
-    let whole = |start: usize| {
-        start == 0
-            || value[..start]
-                .strip_suffix('=')
-                .is_some_and(|key| !key.contains(|c: char| c.is_whitespace() || c == '='))
-    };
-    for (start, after_slashes) in starts(value) {
-        let rest = &value[start..];
-        // `https://h.example/src/a@b`: what follows the `//` is a host, and the `@` is in a
-        // path. `// ask @bob` is a comment.
-        if after_slashes && (opens_with_a_host(rest) || rest.starts_with(char::is_whitespace)) {
-            continue;
+    let mut wholes = vec![0];
+    if let Some(eq) = value.find('=')
+        && !value[..eq].contains(char::is_whitespace)
+    {
+        wholes.push(eq + 1);
+    }
+    let mut word = 0;
+    // Each place right after a `//`, or after the `/` of an `https:/` that lacks one.
+    let mut slashes: Vec<usize> = Vec::new();
+    let mut prev = None;
+    for (at, c) in value.char_indices() {
+        let next = at + c.len_utf8();
+        if c == '@' {
+            at_sign(value, at, word, &slashes, &wholes, out);
         }
-        for &at in ats.iter().filter(|&&at| at > start) {
-            let span = &value[start..at];
-            let spaced = span.contains(char::is_whitespace);
-            if spaced && !after_slashes && !whole(start) {
-                // Every later `@` is further on in the same prose.
-                break;
+        if c == '/' {
+            let doubled = prev == Some('/');
+            let lacks_one = prev == Some(':')
+                && !value[next..].starts_with('/')
+                && is_scheme_word(last_word(&value[..at - 1]));
+            if doubled || lacks_one {
+                slashes.push(next);
             }
-            // A login is followed by a host: `ping @bob`, `Note: see @bob` are no address.
-            if (spaced || !after_slashes) && !host_follows(&value[at + 1..], whole(start)) {
-                continue;
-            }
-            let colons: Vec<usize> = span.match_indices(':').map(|(c, _)| c).collect();
-            if colons.is_empty() {
-                // A token alone where a login goes: `https://TOKEN@h`. Not ssh's login, and not
-                // a name with an `@` in it, which has no `//` before it.
-                if after_slashes && !is_ssh(&value[..start]) {
-                    out.passwords.push(span.to_owned());
-                }
-                continue;
-            }
-            if after_slashes {
-                out.logins.push(span.to_owned());
-            }
-            // The password is what follows the login's `:`; which `:` that is depends on the
-            // reading, so each.
-            for colon in colons {
-                let password = &span[colon + 1..];
-                // `Note: ping @bob`: a password neither starts nor ends with a space, and its
-                // login has none.
-                let trimmed = password.trim() == password && !password.is_empty();
-                let login = span[..colon].rsplit("//").next().unwrap_or_default();
-                if trimmed
-                    && !login.contains(char::is_whitespace)
-                    && !is_no_password(&span[..colon], password)
-                {
-                    out.passwords.push(password.to_owned());
-                }
-            }
+        }
+        if opens(c) {
+            word = next;
+        }
+        prev = Some(c);
+    }
+}
+
+/// The credentials an `@` at `at` may end: read from the start of its word, from each `//` in
+/// that word, and, as a whole address with a space in it, from the last `//` before the word and
+/// from the value's start.
+fn at_sign(
+    value: &str,
+    at: usize,
+    word: usize,
+    slashes: &[usize],
+    wholes: &[usize],
+    out: &mut Found,
+) {
+    let floor = at.saturating_sub(LONGEST_SPAN);
+    let in_word = slashes.iter().rev().take_while(|&&s| s >= word).take(MOST_STARTS);
+    let before_word = slashes.iter().rev().find(|&&s| s < word).filter(|&&s| s >= floor);
+    let mut starts: Vec<(usize, bool)> = vec![(word, slashes.contains(&word))];
+    starts.extend(in_word.map(|&s| (s, true)));
+    starts.extend(before_word.map(|&s| (s, true)));
+    starts.extend(wholes.iter().filter(|&&s| s < word && s >= floor).map(|&s| (s, false)));
+    for (start, after_slashes) in starts {
+        if start < at {
+            span(value, start, at, after_slashes, wholes.contains(&start), out);
         }
     }
+}
+
+/// The credentials in `value[start..at]`, read as what stands between the start of an address
+/// and its `@`.
+fn span(value: &str, start: usize, at: usize, after_slashes: bool, whole: bool, out: &mut Found) {
+    let rest = &value[start..];
+    // `https://h.example/src/a@b`: what follows the `//` is a host, and the `@` is in a path.
+    // `// ask @bob` is a comment.
+    if after_slashes && (opens_with_a_host(rest) || rest.starts_with(char::is_whitespace)) {
+        return;
+    }
+    let span = &value[start..at];
+    let spaced = span.contains(char::is_whitespace);
+    if spaced && !after_slashes && !whole {
+        return;
+    }
+    // A login is followed by a host: `ping @bob`, `Note: see @bob` are no address.
+    if (spaced || !after_slashes) && !host_follows(&value[at + 1..], whole) {
+        return;
+    }
+    let mut colons = 0;
+    // Where the login before each `:` starts, and whether it holds a space: from the last `//`.
+    let mut login_start = 0;
+    let mut spaced_login = false;
+    let mut previous = None;
+    for (i, c) in span.char_indices() {
+        if c == '/' && previous == Some('/') {
+            login_start = i + 1;
+            spaced_login = false;
+        } else if c.is_whitespace() && i >= login_start {
+            spaced_login = true;
+        }
+        previous = Some(c);
+        if c != ':' {
+            continue;
+        }
+        colons += 1;
+        if colons > MOST_COLONS {
+            break;
+        }
+        // The password is what follows the login's `:`; which `:` that is depends on the
+        // reading, so each. `Note: ping @bob`: a password neither starts nor ends with a space,
+        // and its login has none.
+        let password = &span[i + 1..];
+        let trimmed = !password.is_empty()
+            && !password.starts_with(char::is_whitespace)
+            && !password.ends_with(char::is_whitespace);
+        if trimmed && !spaced_login && !is_no_password(&span[..i], password) {
+            out.passwords.push(password.to_owned());
+        }
+    }
+    // A token where a login goes: `https://TOKEN@h`. A login alone is no secret.
+    if colons == 0 && after_slashes && !is_ssh(&value[..start]) && looks_like_a_token(span) {
+        out.passwords.push(span.to_owned());
+    }
+}
+
+/// Whether `s`, alone where a login goes, is a token rather than a name: twenty characters or
+/// more of letters, digits, `-` and `_`, with both a letter and a digit in them, as Gitea's
+/// tokens (forty hex digits) and other forges' are.
+fn looks_like_a_token(s: &str) -> bool {
+    s.len() >= 20
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 /// Whether `after`, what follows an `@`, starts with a host: a name with a dot in it, or one a
@@ -216,13 +364,17 @@ fn is_no_password(before: &str, after: &str) -> bool {
     if after.starts_with('/') && is_scheme_word(before) {
         return true;
     }
-    if let Some((scheme, rest)) = after.split_once("://")
-        && !scheme.is_empty()
-        && is_scheme_word(scheme)
-        && scheme.len() == last_word(scheme).len()
-        && opens_with_a_host(rest)
-    {
-        return true;
+    // Only the start of `after` can be a scheme.
+    let lead = &after[..after.len().min(16)];
+    if let Some(scheme_end) = lead.find("://") {
+        let scheme = &after[..scheme_end];
+        if !scheme.is_empty()
+            && is_scheme_word(scheme)
+            && scheme.len() == last_word(scheme).len()
+            && opens_with_a_host(&after[scheme_end + 3..])
+        {
+            return true;
+        }
     }
     let segment = before.rsplit('/').next().unwrap_or_default();
     if segment.starts_with('[') && !segment.contains(']') {
@@ -235,27 +387,6 @@ fn is_no_password(before: &str, after: &str) -> bool {
         || segment.ends_with(']')
         || segment.eq_ignore_ascii_case("localhost");
     port && host && !segment.contains('@')
-}
-
-/// Where an address may start in `value`, and whether it is right after a `//` or the `/` of an
-/// `https:/` that lacks one: the value's start, and after each character that may stand before an
-/// address or a login.
-fn starts(value: &str) -> Vec<(usize, bool)> {
-    let mut out = vec![(0, false)];
-    for (at, c) in value.char_indices() {
-        let next = at + c.len_utf8();
-        if next >= value.len() {
-            break;
-        }
-        let lacks_one = !value[next..].starts_with('/')
-            && value[..at].strip_suffix(':').is_some_and(|b| is_scheme_word(last_word(b)));
-        let after_slashes = c == '/' && (value[..at].ends_with('/') || lacks_one);
-        let opens = c.is_whitespace() || matches!(c, '=' | '"' | '\'' | '(' | '<' | ',');
-        if after_slashes || opens || c == '/' {
-            out.push((next, after_slashes));
-        }
-    }
-    out
 }
 
 fn last_word(s: &str) -> &str {
@@ -271,8 +402,9 @@ fn is_scheme_word(word: &str) -> bool {
 
 /// Whether `lead` ends with a scheme under which a login alone is no credential.
 fn is_ssh(lead: &str) -> bool {
-    let lead = lead.to_ascii_lowercase();
-    ["ssh://", "git+ssh://", "ssh+git://"].iter().any(|scheme| lead.ends_with(scheme))
+    let tail = &lead.as_bytes()[lead.len().saturating_sub(10)..];
+    let tail = String::from_utf8_lossy(tail).to_ascii_lowercase();
+    ["ssh://", "git+ssh://", "ssh+git://"].iter().any(|scheme| tail.ends_with(scheme))
 }
 
 /// Whether `rest` starts with what can only be a host: one with a dot, brackets or a port, or
@@ -369,7 +501,6 @@ mod tests {
         "https:/u:PW@h.test/o/r",
         "https:///u:PW@h.test/o/r",
         "ssh://u:PW@h.test/o/r",
-        "https://PW@h.test/o/r",
         "o/r@https://u:PW@h.test",
         "'https://u:PW@h.test/o/r'",
     ];
@@ -443,8 +574,81 @@ mod tests {
     /// Bug this prevents: a piece of a password masked inside an ordinary word of a message.
     #[test]
     fn a_piece_is_masked_only_as_a_word() {
-        let typed = Typed::of(["https://u:repo page@h.example/o/r"]);
-        let said = typed.masked("check repository access, page 2: repo");
+        let typed = Typed::of(["https://u:reposit pages2@h.example/o/r"]);
+        let said = typed.masked("check repository access, pages2 2: reposit");
         assert_eq!(said, "check repository access, <redacted> 2: <redacted>");
+    }
+
+    /// Bug this prevents: gea stalling before it starts on a large `--body`, a mail log with an
+    /// address and a colon on every line, read once for each pair of them.
+    #[test]
+    fn a_large_body_is_read_in_linear_time() {
+        let line = "Dec 23 10:00:01 mx postfix/smtp[123]: from user@mail.example to: \
+                    other@h.example status: sent, via https://h.example/q@x.example\n";
+        let body = line.repeat(100 * 1024 / line.len());
+        let started = std::time::Instant::now();
+        let _ = Typed::of([format!("--body={body}")]);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+    }
+
+    /// Bug this prevents: `https://alice@h.example/o/r`, a login and no password, taken for a
+    /// secret, so `alice` was masked in everything gea said. A token is one, where it is long
+    /// and looks like one.
+    #[test]
+    fn a_login_alone_is_no_secret_and_a_token_is() {
+        assert!(Typed::of(["https://alice@h.example/o/r"]).is_empty());
+        assert!(Typed::of(["https://alice.smith@h.example/o/r"]).is_empty());
+        let token = "https://0123456789abcdef0123456789abcdef01234567@h.example/o/r";
+        let said =
+            Typed::of([token]).masked("GET https://0123456789abcdef0123456789abcdef01234567@h");
+        assert_eq!(said, "GET https://<redacted>@h");
+    }
+
+    /// Bug this prevents: a password masked inside a longer word: `alice` in `malice`.
+    #[test]
+    fn a_password_is_never_masked_inside_a_word() {
+        let typed = Typed::of(["https://u:alice@h.example/o/r"]);
+        assert_eq!(typed.masked("malice, alice"), "malice, <redacted>");
+        assert_eq!(typed.masked_whole("malices alice."), "malices <redacted>.");
+        assert_eq!(typed.masked("u%3Aalice%40h"), "u%3A<redacted>%40h");
+        // `%` and two letters is no escape: `%zzalice` is a word.
+        assert_eq!(typed.masked("%zzalice"), "%zzalice");
+    }
+
+    /// Bug this prevents: a password next to a colour's escape sequence left unmasked, the
+    /// sequence's last letter taken for a letter of a word.
+    #[test]
+    fn an_escape_sequence_is_a_boundary() {
+        let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
+        let said = typed.masked("\u{1b}[33ms3cr3t\u{1b}[0m and \u{1b}[1mz9tail\u{1b}[0m");
+        assert!(!said.contains("s3cr3t") && !said.contains("z9tail"), "{said:?}");
+    }
+
+    /// Bug this prevents: a piece masked twice in a row only once, its neighbour's edge read
+    /// from what was already masked rather than from the text.
+    #[test]
+    fn pieces_side_by_side_are_each_judged_by_the_text() {
+        let typed = Typed::of(["https://u:s3cr3t,z9tail@h.example/o/r"]);
+        assert_eq!(typed.masked("as3cr3t z9tail"), "as3cr3t <redacted>");
+        assert_eq!(typed.masked("z9tail z9tail"), "<redacted> <redacted>");
+    }
+
+    /// Bug this prevents: standard output, a document a program reads, with a common word or a
+    /// number masked out of it because it is a piece of a password. Only a whole password is
+    /// masked there, and a piece is masked on stderr only when it is long and no number.
+    #[test]
+    fn pieces_are_for_stderr_and_long() {
+        let typed = Typed::of(["https://u:s3cr3t,z9tail,123456,the@h.example/o/r"]);
+        assert_eq!(typed.masked_whole("s3cr3t and z9tail"), "s3cr3t and z9tail");
+        assert_eq!(typed.masked("s3cr3t 123456 the"), "<redacted> 123456 the");
+    }
+
+    /// Bug this prevents: a line that is not UTF-8 changed by masking it.
+    #[test]
+    fn bytes_that_are_not_text_pass_unchanged() {
+        let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
+        let said = typed.masked_bytes(b"\xff\xfe s3cr3t z9tail \xff");
+        assert_eq!(said, b"\xff\xfe <redacted> \xff".to_vec());
     }
 }

@@ -1600,6 +1600,7 @@ dependencies = [
  "insta",
  "jiff",
  "keyring",
+ "memchr",
  "reqwest",
  "rustix",
  "secrecy",

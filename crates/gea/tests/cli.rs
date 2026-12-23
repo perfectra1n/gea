@@ -1173,3 +1173,39 @@ fn the_callers_repository_is_left_alone() {
         "the_client_talks_to_the_host_the_git_remote_names",
     ]);
 }
+
+/// **Security.** Bug this prevents: a dry run's report, on stdout, printing a password typed in a
+/// body or an address the request's own masking did not read as one; and its JSON broken by
+/// masking it.
+#[test]
+fn a_dry_run_report_masks_what_was_typed_and_stays_json() {
+    let dir = tmp();
+    for body in [
+        "body=u:s3cr3t z9tail@h.example/o/r",
+        "body=see //u:s3cr3t,z9tail@h.example/o/r ok",
+        "body=x https:/u:s3cr3t\"z9tail@h.example/o/r",
+    ] {
+        for extra in [&[][..], &["--json"][..], &["--json", "--jq", ".requests"][..]] {
+            let out = cmd(dir.path())
+                .env("GEA_HOST", "http://127.0.0.1:1")
+                .env("GEA_TOKEN", "t")
+                .env("GEA_REPO", "o/r")
+                .args(["--dry-run", "api", "-X", "POST", "repos/o/r/issues", "-f", "title=t"])
+                .args(["-f", body])
+                .args(extra)
+                .output()
+                .expect("gea runs");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{body} {extra:?}: {said}");
+            assert!(
+                !said.contains("s3cr3t") && !said.contains("z9tail"),
+                "{body} {extra:?}: {said}"
+            );
+            if !extra.is_empty() {
+                let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&out.stdout);
+                assert!(parsed.is_ok(), "{body} {extra:?}: {said}");
+            }
+        }
+    }
+}
