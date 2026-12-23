@@ -12,7 +12,7 @@ Arguments:
 
 Options:
   -d, --deadline <DATE>
-          Due date: YYYY-MM-DD, or a full RFC 3339 timestamp
+          Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
 
       --description <TEXT>
           What the milestone is for

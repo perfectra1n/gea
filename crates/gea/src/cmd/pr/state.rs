@@ -17,12 +17,13 @@
 //!    "remove every label".
 //! 2. `--add-label`/`--remove-label` rather than `--label`, because the API replaces the whole set.
 //!    An edit with replace-semantics silently discards labels somebody else added between your read
-//!    and your write; the add/remove pair reads the current set first and sends the union.
+//!    and your write. The labels are not in the `PATCH` at all: they go through the issue label
+//!    routes, as `issue edit`'s do (`shared::side_writes`), because a whole set keeps one
+//!    label per exclusive scope by name order rather than the one added.
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, Result, http::Request, http::encode};
 use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
@@ -97,6 +98,9 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
         |found| found.pr.id,
     )
     .await?;
+    // What the other repositories were found to hold, by repository and branch: two pull
+    // requests from one branch walk its network once.
+    let mut walked = Walked::default();
     plan.run(async |found| {
         // Already closed: neither the comment, which would explain a close that is not happening
         // now, nor the `PATCH` is sent. Said, as `issue close` says it, and counted as done.
@@ -121,7 +125,7 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
 
         if args.delete_branch {
             let since = if was_closed { Since::ClosedBefore } else { Since::JustClosed };
-            delete_head_branch(rt, &api, &found.slug, &found.pr, since).await?;
+            delete_head_branch(rt, &api, &found.slug, &found.pr, (since, &mut walked)).await?;
         }
         Ok(())
     })
@@ -278,7 +282,9 @@ enum Since {
 /// An AGit pull request has no branch, and a fork's branch is not ours to delete, so both are
 /// skipped with a note rather than producing a 403 that looks like a failure of the close. A
 /// branch another open pull request uses, as head or as base, is kept: Gitea closes a pull
-/// request whose base branch is deleted. One closed earlier ([`Since::ClosedBefore`]) is kept too
+/// request whose base branch is deleted, and so is one an open pull request into another
+/// repository comes from ([`pulls_from`]), which Gitea closes too. One
+/// closed earlier ([`Since::ClosedBefore`]) is kept too
 /// when it has moved past `refs/pull/N/head`, which Gitea leaves where the pull request was
 /// (its `head.sha` follows the branch while it exists).
 ///
@@ -289,7 +295,7 @@ async fn delete_head_branch(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
-    since: Since,
+    (since, walked): (Since, &mut Walked),
 ) -> Result<()> {
     if common::is_agit(pr) {
         support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
@@ -306,7 +312,11 @@ async fn delete_head_branch(
         return Ok(());
     }
     let branch = &head.r#ref;
-    let said = match kept(api, slug, pr, branch, since).await {
+    let (kept, elsewhere) = kept(api, slug, pr, branch, (since, walked)).await;
+    if let Some(elsewhere) = &elsewhere {
+        elsewhere.tell(rt.is_debug(), |line| support::note(rt.term(), line));
+    }
+    let said = match kept {
         Some(why) => why,
         None => match api.repo().delete_branch(&slug.owner, &slug.name, branch).await {
             Ok(()) => format!("deleted branch {branch}"),
@@ -318,9 +328,54 @@ async fn delete_head_branch(
     Ok(())
 }
 
-/// Why `branch`, the head of `pr`, is not to be deleted, said as a note; `None` to delete it.
-/// A read that fails keeps the branch: `-d` is a convenience, a lost branch is not.
+/// Why `branch`, the head of `pr`, is not to be deleted, said as a note (`None` to delete it),
+/// and what [`pulls_from`] found elsewhere, for its notes. It is kept when its tip, or this
+/// repository's open pull requests, cannot be read, when it has moved past a pull request
+/// closed earlier, when another open pull request here uses it, when an open pull request in
+/// another repository comes from it, and when a parent, or a parent's open pull requests,
+/// cannot be read. A sibling that cannot be read, or forks too many to read, are notes only:
+/// `-d` is a convenience, a lost branch is not, but a popular upstream must still have one.
 async fn kept(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    branch: &str,
+    (since, walked): (Since, &mut Walked),
+) -> (Option<String>, Option<Elsewhere>) {
+    if let Some(why) = kept_here(api, slug, pr, branch, since).await {
+        return (Some(why), None);
+    }
+    // Walked already for another pull request from this branch: its answer, said once.
+    let key = format!("{}\0{branch}", slug.to_string().to_lowercase());
+    if let Some(why) = walked.0.get(&key) {
+        return (why.clone(), None);
+    }
+    // A pull request from this branch into another repository: Gitea closes every open one
+    // whose head is this repository's branch, wherever its base is
+    // (`AdjustPullsCausedByBranchDeleted`).
+    let elsewhere = pulls_from(api, slug, branch).await;
+    let why = if !elsewhere.from.is_empty() {
+        let from: Vec<String> =
+            elsewhere.from.iter().map(|(repo, n)| format!("{repo}#{n}")).collect();
+        Some(format!("kept branch {branch}: open pull request {} comes from it", from.join(", ")))
+    } else {
+        elsewhere
+            .unread_parent
+            .as_ref()
+            .map(|(what, e)| format!("kept branch {branch}: {what} ({e})"))
+    };
+    walked.0.insert(key, why.clone());
+    (why, Some(elsewhere))
+}
+
+/// What `pr close -d` found of the other repositories for each repository and branch it has
+/// looked at in this run (why it keeps the branch, or `None`), so the walk is made once.
+#[derive(Debug, Default)]
+struct Walked(std::collections::BTreeMap<String, Option<String>>);
+
+/// Why `branch` is kept for what is in `slug` itself: its tip unreadable or moved past the pull
+/// request, or another open pull request here using it.
+async fn kept_here(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
@@ -405,39 +460,277 @@ async fn kept(
             users.join(", ")
         ));
     }
-    // In a fork, a pull request into the parent may come from this branch too.
-    let parent = this.parent.clone().map(|p| p.full_name)?;
-    // Said as the server named it, made inert; read by its name as given.
-    let shown = crate::output::table::defang_line(&parent);
-    let Some((po, pn)) = parent.split_once('/') else {
-        let quoted = crate::output::table::defang_quoted(&parent);
-        return Some(format!("kept branch {branch}: its parent {quoted} is not owner/name"));
-    };
-    let upstream: Vec<PullRequest> = match api
-        .repo()
-        .list_pull_requests(po, pn, &query)
-        .try_collect()
-        .await
-    {
-        Ok(open) => open,
-        Err(e) => {
-            return Some(format!(
-                "kept branch {branch}: the open pull requests of {shown}, which this repository \
-                     is a fork of, could not be read ({e})"
-            ));
+    None
+}
+
+/// How far up a fork's parents [`pulls_from`] climbs, and how many repositories' forks it
+/// reads (a listing longer than this is not read through, and is said in a note instead).
+pub(super) const NETWORK_DEPTH: usize = 8;
+pub(super) const NETWORK_REPOS: usize = 30;
+/// How many repositories' open pull requests [`pulls_from`] reads at once.
+const PARALLEL_READS: usize = 4;
+
+/// The open pull requests in other repositories whose head is `branch` of `slug`, what keeps
+/// the branch without one being found, and the notes about what was not looked into.
+#[derive(Debug, Default)]
+pub(super) struct Elsewhere {
+    /// Each by repository (`owner/name`) and number.
+    pub from: Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>,
+    /// A parent that could not be read, or whose open pull requests could not be (not a `404`):
+    /// the likely place for a pull request from the branch, so it keeps the branch. What failed,
+    /// and the error.
+    pub unread_parent: Option<(String, gitea_core::Error)>,
+    /// What else could not be looked into (a sibling fork, a list of forks too long to read in
+    /// a fork), for a note; it does not keep the branch.
+    pub note: Option<String>,
+    /// The parents read, up to the root: the places [`refresh_parents`] reads again.
+    pub parents: Vec<RepoSlug>,
+    /// The same for a repository that is no fork, whose forks are the only place a pull request
+    /// from it into another repository can be, and rarely is: said under `--debug` only, as it
+    /// would be on every delete in a popular repository.
+    pub debug_note: Option<String>,
+    /// The repository whose branch it is, as its own read named it (by id, so a pull request
+    /// from it is found under a name it was renamed to); named by `slug` alone when unread.
+    this: gitea_model::Repository,
+}
+
+impl Elsewhere {
+    /// Say the notes: [`Elsewhere::note`] with `say`, and [`Elsewhere::debug_note`] with `say`
+    /// too when `debug`.
+    pub fn tell(&self, debug: bool, say: impl Fn(&str)) {
+        if let Some(note) = &self.note {
+            say(&crate::output::table::defang_line(note));
         }
+        if debug && let Some(note) = &self.debug_note {
+            say(&crate::output::table::defang_line(&format!("debug: {note}")));
+        }
+    }
+}
+
+/// The open pull requests of `place` whose head is `branch` of `slug`, each by `place` and
+/// number. A `404` (pull requests switched off, the repository out of sight) is none.
+async fn from_branch(
+    api: &Api,
+    this: &gitea_model::Repository,
+    branch: &str,
+    place: &RepoSlug,
+) -> Result<Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>> {
+    use futures::TryStreamExt;
+
+    let query = gitea_client::query::RepoListPullRequestsQuery::default()
+        .with_state(crate::args::StateFilter::Open.as_query());
+    let listed = api.repo().list_pull_requests(&place.owner, &place.name, &query);
+    let open: Vec<PullRequest> = match listed.try_collect().await {
+        Ok(open) => open,
+        // Gitea's own 404 (pull requests switched off, the repository out of sight) is none; a
+        // route's (a proxy's page) says nothing, and is the error.
+        Err(e)
+            if matches!(
+                e.not_found(),
+                Some(
+                    gitea_core::error::NotFound::Object
+                        | gitea_core::error::NotFound::Unprobed
+                        | gitea_core::error::NotFound::Repository
+                )
+            ) =>
+        {
+            Vec::new()
+        }
+        Err(e) => return Err(e),
     };
-    let from_here: Vec<String> = upstream
+    Ok(open
         .iter()
-        .filter(|other| {
-            other.head.as_ref().is_some_and(|h| h.r#ref == branch)
-                && super::common::head_repo_is(other, &this)
+        .filter(|pr| {
+            pr.head.as_ref().is_some_and(|h| h.r#ref == branch)
+                && super::common::head_repo_is(pr, this)
         })
-        .map(|other| format!("{shown}#{}", other.number))
-        .collect();
-    (!from_here.is_empty()).then(|| {
-        format!("kept branch {branch}: open pull request {} comes from it", from_here.join(", "))
-    })
+        .map(|pr| (place.clone(), pr.number))
+        .collect())
+}
+
+/// `known`, what [`pulls_from`] found a while ago, with the parents' open pull requests read
+/// again: where a pull request from the branch is likely to have been opened meanwhile. The
+/// siblings are taken as they were.
+pub(super) async fn refresh_parents(api: &Api, branch: &str, mut known: Elsewhere) -> Elsewhere {
+    let parents = known.parents.clone();
+    known.from.retain(|(repo, _)| parents.iter().all(|p| !p.same_repo(repo)));
+    use futures::StreamExt;
+    let this = &known.this;
+    let read: Vec<(&RepoSlug, Result<_>)> = futures::stream::iter(&parents)
+        .map(|parent| async move { (parent, from_branch(api, this, branch, parent).await) })
+        .buffered(PARALLEL_READS)
+        .collect()
+        .await;
+    for (parent, found) in read {
+        match found {
+            Ok(found) => known.from.extend(found),
+            Err(e) => {
+                let what = format!("the open pull requests of {parent} could not be read");
+                known.unread_parent.get_or_insert((what, e));
+            }
+        }
+    }
+    known
+}
+
+/// Keep `what`, a place not looked into, for the note (`unread`) in a fork, and for the
+/// `--debug` one (`quiet`) in a repository that is no fork.
+fn unread_here(unread: &mut Vec<String>, quiet: &mut Vec<String>, is_fork: bool, what: String) {
+    if is_fork { unread.push(what) } else { quiet.push(what) }
+}
+
+/// The open pull requests outside `slug` that come from its `branch`, which Gitea closes when
+/// the branch is deleted (`AdjustPullsCausedByBranchDeleted`: every open pull request whose head
+/// repository is this one and head branch this one, whatever its base).
+///
+/// No route asks for pull requests by their head repository, so the places such a pull request
+/// can be are read: every parent of `slug` up to the root (a fork's pull request goes to its
+/// parent: the case that matters), and the forks of each of those and of `slug` itself (a sibling
+/// or a fork of this one, which Gitea allows as a base but which is rare). A pull request found
+/// keeps the branch, and so does a parent, or its open pull requests, that could not be read
+/// ([`Elsewhere::unread_parent`]). What else could not be looked into is a note and keeps
+/// nothing: a sibling that could not be read, a list of forks longer than [`NETWORK_REPOS`] (an
+/// upstream with hundreds of forks would otherwise never have a branch deleted), a lineage
+/// deeper than [`NETWORK_DEPTH`]. A `404` (a parent the token cannot see, a fork with pull
+/// requests switched off) is no pull request, and no note.
+pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Elsewhere {
+    use futures::{StreamExt, TryStreamExt};
+
+    // Any 404: of a repository (the parent out of sight), or of a route (pull requests off).
+    // Gitea's own 404, of the object asked for (a parent out of sight, a fork with pull requests
+    // switched off). Not a route's (an HTML page from a proxy): that says nothing, and a parent
+    // answered so is one unread, which keeps the branch.
+    let gone = |e: &gitea_core::Error| {
+        use gitea_core::error::NotFound;
+        matches!(e.not_found(), Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository))
+    };
+    let mut out = Elsewhere {
+        this: gitea_model::Repository { full_name: slug.to_string(), ..Default::default() },
+        ..Elsewhere::default()
+    };
+    let mut unread: Vec<String> = Vec::new();
+    // What could not be looked into in a repository that is no fork: its forks are the only
+    // place a pull request from it into another can be, and rarely is, so said under `--debug`.
+    let mut quiet: Vec<String> = Vec::new();
+    // Up: each parent read in turn, for its own parent.
+    let mut lineage: Vec<(RepoSlug, i64)> = Vec::new();
+    // Whether `slug` is a fork, as its own read says: its parent may be out of sight.
+    let mut is_fork = false;
+    let mut next = Some(slug.clone());
+    while let Some(repo) = next.take() {
+        if lineage.len() > NETWORK_DEPTH {
+            unread.push(format!("the parents of {repo}, more than {NETWORK_DEPTH} forks up"));
+            break;
+        }
+        match api.repo().get(&repo.owner, &repo.name).await {
+            Ok(read) => {
+                if lineage.is_empty() {
+                    is_fork = read.fork || read.parent.is_some();
+                    out.this = read.clone();
+                }
+                next = match read.parent {
+                    Some(parent) => match parent.full_name.parse::<RepoSlug>() {
+                        Ok(parent) => Some(parent),
+                        // A parent that cannot be named cannot be read: kept, as one unread.
+                        Err(_) => {
+                            let what = format!("the parent of {repo} could not be named");
+                            let e = usage(format!(
+                                "its parent {} is not owner/name",
+                                crate::output::table::defang_quoted(&parent.full_name)
+                            ));
+                            out.unread_parent.get_or_insert((what, e));
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                lineage.push((repo, read.forks_count));
+            }
+            // A parent this token cannot see: nothing of it, or above it, can be read.
+            Err(e) if gone(&e) => {}
+            Err(e) => {
+                out.unread_parent.get_or_insert((format!("{repo} could not be read"), e));
+            }
+        }
+    }
+    // Where to look: the parents, then the forks of each repository of the lineage.
+    let parents: Vec<RepoSlug> = lineage.iter().skip(1).map(|(s, _)| s.clone()).collect();
+    let mut places: Vec<RepoSlug> = parents.clone();
+    for (repo, forks_count) in &lineage {
+        if *forks_count == 0 {
+            continue;
+        }
+        let q = gitea_client::query::ListForksQuery::default();
+        let listed = api.repo().list_forks(&repo.owner, &repo.name, &q);
+        let forks: Vec<gitea_model::Repository> = match listed
+            .take(NETWORK_REPOS + 1)
+            .try_collect()
+            .await
+        {
+            Ok(forks) => forks,
+            Err(e) if gone(&e) => Vec::new(),
+            Err(e) => {
+                unread_here(&mut unread, &mut quiet, is_fork, format!("the forks of {repo} ({e})"));
+                continue;
+            }
+        };
+        if forks.len() > NETWORK_REPOS {
+            // Its count can lag behind the list: what was listed is what is said.
+            let said = format!("the more than {NETWORK_REPOS} forks of {repo}");
+            unread_here(&mut unread, &mut quiet, is_fork, said);
+            continue;
+        }
+        for fork in forks {
+            let itself = fork.id.get() > 0 && fork.id == out.this.id;
+            let Ok(fork) = fork.full_name.parse::<RepoSlug>() else { continue };
+            if !itself && !fork.same_repo(slug) && places.iter().all(|p| !p.same_repo(&fork)) {
+                places.push(fork);
+            }
+        }
+    }
+    // Read a few at a time, each answer kept beside its place, and taken in the order asked.
+    let this = &out.this.clone();
+    let mut read: Vec<(usize, RepoSlug, Result<_>)> =
+        futures::stream::iter(places.into_iter().enumerate())
+            .map(|(i, place)| async move {
+                let found = from_branch(api, this, branch, &place).await;
+                (i, place, found)
+            })
+            .buffer_unordered(PARALLEL_READS)
+            .collect()
+            .await;
+    read.sort_by_key(|(i, ..)| *i);
+    for (_, place, found) in read {
+        let parent = parents.iter().any(|p| p.same_repo(&place));
+        match found {
+            Ok(found) => out.from.extend(found),
+            Err(e) if parent => {
+                let what = format!("the open pull requests of {place} could not be read");
+                out.unread_parent.get_or_insert((what, e));
+            }
+            Err(e) => unread_here(
+                &mut unread,
+                &mut quiet,
+                is_fork,
+                format!("the open pull requests of {place} ({e})"),
+            ),
+        }
+    }
+    out.parents = parents;
+    out.debug_note = (!quiet.is_empty()).then(|| {
+        format!(
+            "not looked into for an open pull request from branch {branch}: {}",
+            quiet.join("; ")
+        )
+    });
+    out.note = (!unread.is_empty()).then(|| {
+        format!(
+            "not looked into for an open pull request from branch {branch}, which deleting it \
+             would close: {}",
+            unread.join("; ")
+        )
+    });
+    out
 }
 
 // ------------------------------------------------------------------------------------------ ready
@@ -570,6 +863,9 @@ Edit a pull request's title, body, base branch, labels, or assignees.
 Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
 Use --title for titles; -t is reserved for output templates.
 
+The labels, --deadline/--remove-deadline and -m \"\" go through the pull request's issue
+routes, so they need a token with write:issue as well as write:repository.
+
   gea pr edit --title 'Teach the parser about tabs'
   gea pr edit 42 --add-label bug --remove-label needs-triage
   gea pr edit 42 -B main
@@ -663,14 +959,17 @@ pub async fn run_edit(
     sets: EditSets<'_>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let (updated, notes, steps) = edit(rt, globals, args, sets).await?;
+    let (updated, notes, steps, changed) = edit(rt, globals, args, sets).await?;
     for line in &notes {
         support::note(rt.term(), line);
     }
     if emit.machine() {
         emit.json(&updated)?;
     } else {
-        support::note(rt.term(), &format!("Updated #{}", updated.number));
+        // "Updated" only for something written: an edit whose every change was refused is
+        // shown as found, with the report of what failed.
+        let verb = if changed { "Updated" } else { "Found" };
+        support::note(rt.term(), &format!("{verb} #{}", updated.number));
         emit.line(&updated.html_url)?;
     }
     steps.finish()
@@ -721,10 +1020,22 @@ async fn edit(
     globals: &GlobalOpts,
     args: &EditArgs,
     sets: EditSets<'_>,
-) -> Result<(PullRequest, Vec<String>, FollowUps)> {
+) -> Result<(PullRequest, Vec<String>, FollowUps, bool)> {
     let EditSets { labels, assignees, reviewers } = sets;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Gitea answers a new base for a merged pull request with a success and leaves it where it
+    // was: refused here, before anything is written.
+    if let Some(base) = &args.base
+        && found.pr.merged
+        && *base != found.pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default()
+    {
+        return Err(usage(format!(
+            "pull request #{} is merged, and a merged pull request keeps its base; --base {base} \
+             was not sent",
+            found.pr.number
+        )));
+    }
     // Every team named, every board and every other issue is found before anything is written.
     let named: Vec<&Principal> = reviewers.add.iter().chain(reviewers.remove).collect();
     super::reviewers::check(&api, &found.slug, &named).await?;
@@ -774,7 +1085,7 @@ async fn edit(
         }
         support::resolve::plan_label_change(&api, &found.slug, &found.pr.labels, labels)
             .await
-            .map(|(change, notes)| Some((change.result, notes)))
+            .map(Some)
     };
     let resolve_assignees = async {
         if assignees.is_empty() {
@@ -798,39 +1109,51 @@ async fn edit(
 
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
-    if let Some(id) = resolved.0? {
-        body.insert("milestone".to_owned(), Value::from(id));
+    let sent_milestone = resolved.0?;
+    let (wants_clear, clear_milestone, said) =
+        milestone_change(sent_milestone, &found.pr, &mut body);
+    // Not in the patch: see `shared::side_writes`.
+    let (labels_change, notes) = resolved.1?.unzip();
+    let mut notes = notes.unwrap_or_default();
+    notes.extend(said);
+    let sent_assignees = resolved.2?;
+    if let Some(names) = &sent_assignees {
+        body.insert("assignees".to_owned(), Value::from(names.clone()));
     }
-    let mut notes = Vec::new();
-    if let Some((ids, label_notes)) = resolved.1? {
-        let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
-        body.insert("labels".to_owned(), Value::from(ids));
-        notes = label_notes;
-    }
-    if let Some(names) = resolved.2? {
-        body.insert("assignees".to_owned(), Value::from(names));
-    }
-    // The same `due_date` / `unset_due_date` an issue edit sends: one serialisation.
-    if let Some(Value::Object(due)) =
-        args.deadline.change().map(|due| support::to_value(&due)).transpose()?
-    {
-        body.extend(due);
-    }
+    // Not in the patch, as an issue edit's is not: see `meta::set_due`.
+    let due = args.deadline.change();
 
-    if body.is_empty() && args.projects.is_empty() && links.is_empty() && reviewers.is_empty() {
+    if body.is_empty()
+        && labels_change.is_none()
+        && due.is_none()
+        && !wants_clear
+        && args.projects.is_empty()
+        && links.is_empty()
+        && reviewers.is_empty()
+    {
         return Err(usage(
             "no changes specified; see `gea pr edit --help` for settings".to_owned(),
         ));
     }
 
     let index = found.index();
-    let (mut updated, what) = if body.is_empty() {
-        (found.pr, format!("pull request #{this} was found"))
+    let patched_nothing = body.is_empty();
+    let (mut updated, what) = if patched_nothing {
+        (found.pr.clone(), format!("pull request #{this} was found"))
     } else {
         let patched = patch(rt, &found.slug, index, Value::Object(body)).await?;
         (patched, format!("pull request #{this} was updated"))
     };
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
+    // After the `PATCH`, each a step: a failed one is reported with what was done, and the
+    // rest still run.
+    let side = shared::SideWrites {
+        labels: labels_change.as_ref().map(|c| (c, &args.add_label[..], &args.remove_label[..])),
+        due,
+        clear_milestone,
+    };
+    let (wrote, cleared) =
+        shared::side_writes(&api, &found.slug, this, "pr", &side, &mut steps).await?;
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
@@ -852,15 +1175,72 @@ async fn edit(
             }
         }
     }
-    if !extras.is_empty() || !reviewers.is_empty() {
-        // Neither the card nor the review-request routes answer with the pull request. A failed
-        // read shows it as the `PATCH` answered, reported with the steps.
+    // A step that went through (a label, a due date, a review request, a board) is an update.
+    if patched_nothing && steps.did_any() {
+        steps.retitle(format!("pull request #{this} was updated"));
+    }
+    let mut read_again = false;
+    if wrote || !extras.is_empty() || !reviewers.is_empty() {
+        // None of the label, deadline, issue, card and review-request routes answers with the
+        // pull request. A failed read shows it as the `PATCH` answered, reported with the steps.
         match api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await {
-            Ok(read) => updated = read,
+            Ok(read) => {
+                updated = read;
+                read_again = true;
+            }
             Err(e) => steps.fail(format!("read pull request #{this} again to show it"), e)?,
         }
     }
-    Ok((updated, notes, steps))
+    // A clear is judged by the pull request read after it, and only once it went through.
+    let milestone = sent_milestone.filter(|id| *id != 0 || (cleared && read_again));
+    let before = found.pr.milestone.as_ref().map_or(0, |m| m.id.get());
+    let sent = sent_fields(args, sent_assignees.as_deref(), (milestone, Some(before)));
+    sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
+    let changed = !patched_nothing || steps.did_any();
+    Ok((updated, notes, steps, changed))
+}
+
+/// What `pr edit`'s milestone `sent` makes of the edit of `pr`: a milestone is put in `body`;
+/// a clear (`-m ""`, milestone 0) is not, since Gitea's `EditPullRequest` skips a milestone of 0
+/// for everybody and the issue route clears it, and one in none already has nothing to clear.
+/// Answers whether a clear was asked for, whether it is to be sent, and a note when it is not.
+fn milestone_change(
+    sent: Option<i64>,
+    pr: &PullRequest,
+    body: &mut Map<String, Value>,
+) -> (bool, bool, Option<String>) {
+    let wants_clear = sent == Some(0);
+    let clear = wants_clear && pr.milestone.is_some();
+    if let Some(id) = sent.filter(|id| *id != 0) {
+        body.insert("milestone".to_owned(), Value::from(id));
+    }
+    let said = (wants_clear && !clear)
+        .then(|| format!("#{} is in no milestone; there is none to clear", pr.number));
+    (wants_clear, clear, said)
+}
+
+/// The flag that sent milestone `id` on `pr edit`, whose clear is an empty `-m`.
+fn pr_milestone_flag(id: i64) -> &'static str {
+    if id == 0 { "-m \"\"" } else { "-m/--milestone" }
+}
+
+/// What `pr edit`'s `PATCH` sent of the fields Gitea skips, with a success, for an author who
+/// may not write to the repository: see [`shared::Asked`].
+fn sent_fields<'a>(
+    args: &EditArgs,
+    assignees: Option<&'a [String]>,
+    (milestone, before): (Option<i64>, Option<i64>),
+) -> shared::Asked<'a> {
+    let flags = crate::cmd::issue::ops::assignee_flags(
+        !args.add_assignee.is_empty(),
+        !args.remove_assignee.is_empty(),
+    );
+    shared::Asked {
+        assignees: assignees.map(|sent| (sent, flags)),
+        milestone: milestone.map(|id| (id, pr_milestone_flag(id))),
+        milestone_before: before,
+        labels: None,
+    }
 }
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.
@@ -1037,45 +1417,134 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: `pr close 9 -d` in a fork deleting a branch that an open pull request
-    /// in the parent repository comes from. The parent's open pull requests are read; when they
-    /// cannot be, the branch is kept too.
-    #[test]
-    fn delete_branch_in_a_fork_keeps_a_branch_the_parent_uses() {
+    /// `o/r`, a fork of `up/r`, whose other fork is `o2/r`: [`closable_fake`] with `up/r`'s and
+    /// `o2/r`'s open pull requests answered by `up` and `o2`, and `up/r`'s forks by `forks`.
+    fn network_with(
+        up: gitea_core::http::transport::Canned,
+        o2: gitea_core::http::transport::Canned,
+        forks: gitea_core::http::transport::Canned,
+    ) -> gitea_core::http::FakeTransport {
         use gitea_core::http::transport::Canned;
 
         use crate::cmd::support::testing;
 
-        let fork = r#"{"full_name":"o/r","fork":true,"parent":{"full_name":"up/r"}}"#;
-        let used = r#"[{"id":70,"number":7,"title":"up","state":"open","head":{"ref":"b9","label":"o:b9","sha":"abc","repo":{"full_name":"o/r"}},"base":{"ref":"main","sha":"def","repo":{"full_name":"up/r"}}}]"#;
-        let in_use = testing::on(
-            closable_fake(Some("abc"), None, fork),
-            "GET",
-            "/api/v1/repos/up/r/pulls",
-            testing::one_page(used),
-        );
-        let unreadable = testing::on(
-            closable_fake(Some("abc"), None, fork),
-            "GET",
-            "/api/v1/repos/up/r/pulls",
-            Canned::json(
-                404,
-                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+        let fork =
+            r#"{"full_name":"o/r","fork":true,"forks_count":0,"parent":{"full_name":"up/r"}}"#;
+        let fake = closable_fake(Some("abc"), None, fork);
+        let root = Canned::json(200, r#"{"full_name":"up/r","forks_count":2}"#);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r", root);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r/forks", forks);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r/pulls", up);
+        testing::on(fake, "GET", "/api/v1/repos/o2/r/pulls", o2)
+    }
+
+    /// `up/r`'s two forks, `o/r` and `o2/r`.
+    fn two_forks() -> gitea_core::http::transport::Canned {
+        crate::cmd::support::testing::one_page(
+            r#"[{"full_name":"o/r","forks_count":0},{"full_name":"o2/r","forks_count":0}]"#,
+        )
+    }
+
+    /// Open pull request 7 into `base`, from `o/r`'s `b9`.
+    fn from_b9(base: &str) -> gitea_core::http::transport::Canned {
+        crate::cmd::support::testing::one_page(&format!(
+            r#"[{{"id":70,"number":7,"title":"up","state":"open","head":{{"ref":"b9","label":"o:b9","sha":"abc","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"main","sha":"def","repo":{{"full_name":"{base}"}}}}}}]"#
+        ))
+    }
+
+    fn none_open() -> gitea_core::http::transport::Canned {
+        crate::cmd::support::testing::one_page("[]")
+    }
+
+    /// Why `kept` keeps `b9`, the head of pull request 9 of `o/r`, just closed, over `fake`.
+    fn kept_b9(fake: gitea_core::http::FakeTransport) -> Option<String> {
+        kept_b9_noting(fake).0
+    }
+
+    /// [`kept_b9`], with the note about what was not looked into.
+    fn kept_b9_noting(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<String>) {
+        let (why, elsewhere) = kept_b9_all(fake);
+        (why, elsewhere.and_then(|e| e.note))
+    }
+
+    /// [`kept_b9`], with all that was found elsewhere.
+    fn kept_b9_all(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<Elsewhere>) {
+        let api = crate::cmd::support::testing::api(std::sync::Arc::new(fake));
+        let pr: PullRequest = serde_json::from_str(
+            r#"{"number":9,"head":{"ref":"b9","sha":"abc","repo":{"full_name":"o/r"}}}"#,
+        )
+        .unwrap();
+        let slug = RepoSlug::new("o", "r");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(kept(&api, &slug, &pr, "b9", (Since::JustClosed, &mut Walked::default())))
+    }
+
+    /// Bug this prevents: `pr close 9 -d` in a fork deleting a branch that an open pull request
+    /// in its parent or in a sibling fork comes from, which Gitea then closes. A pull request
+    /// found keeps it, and so does a parent whose pull requests cannot be read; a sibling that
+    /// cannot be read is a note, and a 404 is none.
+    #[test]
+    fn delete_branch_in_a_fork_keeps_a_branch_the_network_uses() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let gone = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        let boom = || Canned::json(500, r#"{"message":"x"}"#);
+        // (the fake, why it is kept, what the note says was not looked into)
+        let cases = [
+            (
+                network_with(from_b9("up/r"), none_open(), two_forks()),
+                Some("up/r#7 comes from it"),
+                None,
             ),
-        );
-        let unused = testing::on(
-            closable_fake(Some("abc"), None, fork),
-            "GET",
-            "/api/v1/repos/up/r/pulls",
-            testing::one_page("[]"),
-        );
-        for (fake, deleted) in [(in_use, false), (unreadable, false), (unused, true)] {
+            (
+                network_with(none_open(), from_b9("o2/r"), two_forks()),
+                Some("o2/r#7 comes from it"),
+                None,
+            ),
+            // A sibling's read that failed is a note, not a reason to keep it.
+            (
+                network_with(none_open(), boom(), two_forks()),
+                None,
+                Some("the open pull requests of o2/r"),
+            ),
+            // The parent's is: the likely place for a pull request from the branch.
+            (
+                network_with(boom(), none_open(), two_forks()),
+                Some("the open pull requests of up/r could not be read"),
+                None,
+            ),
+            (network_with(none_open(), none_open(), boom()), None, Some("the forks of up/r")),
+            // Pull requests switched off in a fork: none there, and nothing to say.
+            (network_with(none_open(), gone(), two_forks()), None, None),
+            (network_with(none_open(), none_open(), two_forks()), None, None),
+        ];
+        for (fake, kept_for, noted) in cases {
+            let (why, note) = kept_b9_noting(fake);
+            match (kept_for, why.as_deref()) {
+                (None, None) => {}
+                (Some(said), Some(why)) => assert!(why.contains(said), "{said}: {why}"),
+                (said, why) => panic!("{said:?}: {why:?}"),
+            }
+            match (noted, note.as_deref()) {
+                (None, None) => {}
+                (Some(said), Some(note)) => assert!(note.contains(said), "{said}: {note}"),
+                (said, note) => panic!("{said:?}: {note:?}"),
+            }
+        }
+        // And through the command: the branch kept is not deleted, the free one is.
+        let kept = network_with(none_open(), from_b9("o2/r"), two_forks());
+        let free = network_with(none_open(), none_open(), two_forks());
+        for (fake, deleted) in [(kept, false), (free, true)] {
             let fake = std::sync::Arc::new(fake);
             let argv = ["pr", "close", "9", "-d", "-R", "o/r"];
             let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
             result.unwrap();
             let writes: Vec<_> =
-                testing::requests(&fake).into_iter().filter(|r| !r.starts_with("GET")).collect();
+                testing::requests(&fake).into_iter().filter(|r| r.starts_with("DELETE")).collect();
             assert_eq!(writes.is_empty(), !deleted, "{writes:?}");
         }
     }
@@ -1117,7 +1586,15 @@ mod tests {
             side("main")
         ))
         .unwrap();
-        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await;
+        let why = kept(
+            &api,
+            &RepoSlug::new("o", "old"),
+            &pr,
+            "b9",
+            (Since::JustClosed, &mut Walked::default()),
+        )
+        .await
+        .0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
     }
 
@@ -1150,8 +1627,187 @@ mod tests {
             r#"{"number":9,"state":"open","head":{"ref":"b9","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#,
         )
         .unwrap();
-        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await;
+        let why = kept(
+            &api,
+            &RepoSlug::new("o", "old"),
+            &pr,
+            "b9",
+            (Since::JustClosed, &mut Walked::default()),
+        )
+        .await
+        .0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
+    }
+
+    /// A network larger than the walk reads is not guessed at: the branch is kept, saying why.
+    /// Bug this prevents: a branch never deleted, or always refused, in a fork of an upstream
+    /// with more forks than gea reads: every one of them was walked, and past the bound the
+    /// branch was kept. The parents are still read, the forks of a list too long are not, and
+    /// that is a note, not a reason to keep it.
+    #[test]
+    fn too_many_forks_to_read_is_a_note_and_the_branch_goes() {
+        use crate::cmd::support::testing;
+
+        let many: Vec<String> = (0..=NETWORK_REPOS)
+            .map(|i| format!(r#"{{"full_name":"f{i}/r","forks_count":0}}"#))
+            .collect();
+        let forks = testing::one_page(&format!("[{}]", many.join(",")));
+        let (why, note) = kept_b9_noting(network_with(none_open(), none_open(), forks));
+        assert_eq!(why, None);
+        let note = note.expect("a note");
+        // `up/r` counts 2 forks, and lists more: what was listed is said.
+        assert!(note.contains(&format!("the more than {NETWORK_REPOS} forks of up/r")), "{note}");
+        // And the parent's own pull request from it still keeps it.
+        let forks = testing::one_page(&format!("[{}]", many.join(",")));
+        let why = kept_b9(network_with(from_b9("up/r"), none_open(), forks)).expect("kept");
+        assert!(why.contains("up/r#7 comes from it"), "{why}");
+    }
+
+    /// Bug this prevents: a note on every `pr close -d` in a popular repository that is no fork,
+    /// whose forks are too many to read. There, it is said under `--debug` only; in a fork the
+    /// same is a note.
+    #[test]
+    fn too_many_forks_of_a_root_repository_are_a_debug_note() {
+        use crate::cmd::support::testing;
+
+        let many: Vec<String> = (0..=NETWORK_REPOS)
+            .map(|i| format!(r#"{{"full_name":"f{i}/r","forks_count":0}}"#))
+            .collect();
+        let root = r#"{"full_name":"o/r","fork":false,"forks_count":500}"#;
+        let fake = closable_fake(Some("abc"), None, root);
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/forks",
+            testing::one_page(&format!("[{}]", many.join(","))),
+        );
+        let (why, elsewhere) = kept_b9_all(fake);
+        let elsewhere = elsewhere.expect("read");
+        assert_eq!((why, elsewhere.note.clone()), (None, None));
+        let debug = elsewhere.debug_note.expect("for --debug");
+        assert!(debug.contains(&format!("the more than {NETWORK_REPOS} forks of o/r")), "{debug}");
+    }
+
+    /// Two pull requests from one branch, closed with `-d` in one run, walk its network once:
+    /// the second takes the first's answer, and nothing is said twice.
+    #[test]
+    fn one_branch_walks_its_network_once_per_run() {
+        let fake = std::sync::Arc::new(network_with(none_open(), none_open(), two_forks()));
+        let api = crate::cmd::support::testing::api(fake.clone());
+        let pr: PullRequest = serde_json::from_str(
+            r#"{"number":9,"head":{"ref":"b9","sha":"abc","repo":{"full_name":"o/r"}}}"#,
+        )
+        .unwrap();
+        let slug = RepoSlug::new("o", "r");
+        let mut walked = Walked::default();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let first = rt.block_on(kept(&api, &slug, &pr, "b9", (Since::JustClosed, &mut walked)));
+        let second = rt.block_on(kept(&api, &slug, &pr, "b9", (Since::JustClosed, &mut walked)));
+        assert_eq!((first.0, second.0.clone()), (None, None));
+        assert!(second.1.is_none(), "nothing to say twice");
+        let forks = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/up/r/forks");
+        assert_eq!(forks.len(), 1);
+    }
+
+    /// In a repository that is no fork, a fork of it whose pull requests cannot be read is said
+    /// under `--debug` only, as forks too many to read are: not on every delete.
+    #[test]
+    fn an_unread_fork_of_a_root_repository_is_a_debug_note() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let root = r#"{"full_name":"o/r","fork":false,"forks_count":1}"#;
+        let fake = closable_fake(Some("abc"), None, root);
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/forks",
+            testing::one_page(r#"[{"full_name":"f1/r","forks_count":0}]"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/f1/r/pulls",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let (why, elsewhere) = kept_b9_all(fake);
+        let elsewhere = elsewhere.expect("read");
+        assert_eq!((why, elsewhere.note.clone()), (None, None));
+        assert!(elsewhere.debug_note.is_some_and(|n| n.contains("f1/r")));
+    }
+
+    /// A fork whose parent is out of sight is still a fork: forks of it too many to read are a
+    /// note, not the `--debug` one a repository that is no fork gets.
+    #[test]
+    fn a_fork_with_its_parent_out_of_sight_is_still_a_fork() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let many: Vec<String> = (0..=NETWORK_REPOS)
+            .map(|i| format!(r#"{{"full_name":"f{i}/r","forks_count":0}}"#))
+            .collect();
+        let fork =
+            r#"{"full_name":"o/r","fork":true,"forks_count":40,"parent":{"full_name":"up/r"}}"#;
+        let fake = closable_fake(Some("abc"), None, fork);
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/up/r",
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/forks",
+            testing::one_page(&format!("[{}]", many.join(","))),
+        );
+        let (why, elsewhere) = kept_b9_all(fake);
+        let elsewhere = elsewhere.expect("read");
+        assert_eq!(why, None);
+        let said = format!("the more than {NETWORK_REPOS} forks of o/r");
+        assert!(elsewhere.note.is_some_and(|n| n.contains(&said)));
+        assert_eq!(elsewhere.debug_note, None);
+    }
+
+    /// A parent whose name cannot be read as owner/name cannot be looked into: the branch is
+    /// kept, as for a parent that could not be read, not deleted as for one with no parent.
+    #[test]
+    fn a_parent_that_cannot_be_named_keeps_the_branch() {
+        let fork =
+            r#"{"full_name":"o/r","fork":true,"forks_count":0,"parent":{"full_name":"no-slash"}}"#;
+        let why = kept_b9(closable_fake(Some("abc"), None, fork)).expect("kept");
+        assert!(why.contains("could not be named"), "{why}");
+    }
+
+    /// Bug this prevents: a head branch deleted though the parent's open pull request comes
+    /// from it, because a proxy's HTML 404 for the parent's pull requests counted as "none". Only
+    /// Gitea's own 404 is no pull request; a route's is a parent unread, which keeps the branch.
+    #[test]
+    fn a_proxys_404_for_the_parents_pull_requests_keeps_the_branch() {
+        use gitea_core::http::transport::Canned;
+
+        let page = Canned::html(404, "<html><body>Not Found</body></html>");
+        let why = kept_b9(network_with(page, none_open(), two_forks())).expect("kept");
+        assert!(why.contains("the open pull requests of up/r could not be read"), "{why}");
+    }
+
+    /// Bug this prevents: a branch kept for ever because the token cannot read the parent of the
+    /// fork. A parent out of sight answers `404`: nothing in it can be told, and nothing is.
+    #[test]
+    fn a_parent_out_of_sight_is_no_pull_request() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let fork =
+            r#"{"full_name":"o/r","fork":true,"forks_count":0,"parent":{"full_name":"up/r"}}"#;
+        let fake = closable_fake(Some("abc"), None, fork);
+        let gone =
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r", gone);
+        assert_eq!(kept_b9_noting(fake), (None, None));
     }
 
     /// A head whose branch Gitea already deleted reads as `refs/pull/N/head`: nothing is asked
@@ -1283,6 +1939,51 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `pr edit --add-label prio/high` on a pull request carrying `prio/low`
+    /// keeping `prio/low`. The whole set in the `PATCH` let Gitea keep one label per exclusive
+    /// scope, the last by name; the label routes add `prio/high` alone, which takes `prio/low`
+    /// off, and remove each removed label by its id, as `issue edit` does.
+    #[test]
+    fn labels_are_added_and_removed_through_the_label_routes() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":4,"title":"t","state":"open","labels":[
+            {"id":1,"name":"prio/low","exclusive":true},{"id":3,"name":"ci","exclusive":false}]}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/4",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(
+                r#"[{"id":1,"name":"prio/low","exclusive":true},
+                    {"id":2,"name":"prio/high","exclusive":true},{"id":3,"name":"ci"}]"#,
+            ),
+        );
+        let fake =
+            testing::on(fake, "POST", "/api/v1/repos/o/r/issues/4/labels", Canned::json(200, "[]"));
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/issues/4/labels/3",
+            testing::empty(),
+        ));
+        let argv = ["pr", "edit", "4", "--add-label", "prio/high", "--remove-label", "ci"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        let added = testing::body(&fake, "POST", "/api/v1/repos/o/r/issues/4/labels");
+        assert_eq!(added, serde_json::json!({"labels": [2]}));
+        assert_eq!(testing::calls(&fake, "DELETE", "/api/v1/repos/o/r/issues/4/labels/3").len(), 1);
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/4").is_empty());
+    }
+
     /// Bug this prevents: `--add-reviewer @me --remove-reviewer TESTER` asking and withdrawing
     /// the same review. `@me` and your own login, in any case, are one reviewer, as they are one
     /// assignee: refused once `@me` is known, before anything is written.
@@ -1375,7 +2076,7 @@ mod tests {
             .expect_err("the PATCH fails");
 
         let fake = routes(Canned::json(200, pr));
-        let (updated, notes, _) =
+        let (updated, notes, _, _) =
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);
         assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);
@@ -1490,9 +2191,276 @@ mod tests {
         assert_eq!(testing::calls(&fake, "DELETE", route).len(), 1);
     }
 
-    /// `pr edit` sends the same due-date fields `issue edit` does.
+    /// Bug this prevents: `pr edit --base B` on a merged pull request reported as done: Gitea
+    /// answers it with a success and keeps the base. It is refused before anything is sent.
     #[test]
-    fn pr_edit_sends_the_same_due_date_fields() {
+    fn a_new_base_for_a_merged_pull_request_is_refused() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"closed","merged":true,"base":{"ref":"main"}}"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        let argv = ["pr", "edit", "7", "--base", "dev", "--title", "x", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("merged"), "{e}");
+        assert!(testing::requests(&fake).iter().all(|r| r.starts_with("GET")));
+    }
+
+    /// Bug this prevents: `pr edit --title T --add-label L` writing the label before a `PATCH`
+    /// that then failed, so the failure hid it. The `PATCH` goes first; a label refused after it
+    /// is a step reported with the edit that was done.
+    #[test]
+    fn pr_edit_patches_first_and_reports_a_refused_label_as_a_step() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = |patch: Canned| {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls/7",
+                Canned::json(200, pr),
+            );
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+            );
+            let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/pulls/7", patch);
+            Arc::new(testing::on(
+                fake,
+                "POST",
+                "/api/v1/repos/o/r/issues/7/labels",
+                Canned::json(500, r#"{"message":"boom"}"#),
+            ))
+        };
+        let argv = ["pr", "edit", "7", "--title", "New", "--add-label", "bug", "-R", "o/r"];
+        let refused = fake(Canned::json(500, r#"{"message":"boom"}"#));
+        testing::run_argv(&argv, refused.clone(), testing::checkout).unwrap_err();
+        assert!(testing::calls(&refused, "POST", "/api/v1/repos/o/r/issues/7/labels").is_empty());
+
+        let patched = fake(Canned::json(201, pr));
+        let e = testing::run_argv(&argv, patched, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "pull request #7 was updated");
+        assert_eq!(failed[0].0, "add the labels");
+    }
+
+    /// Bug this prevents: `pr edit --add-label bug` with a token that has `write:repository` but
+    /// not `write:issue` failing with nothing to say why a pull request's edit wants an issue
+    /// scope. The labels go through the issue's routes; the failure names the scope and the
+    /// command.
+    #[test]
+    fn a_label_step_refused_for_its_scope_names_write_issue_and_the_command() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+        );
+        let refused = r#"{"message":"token does not have at least one of required scope(s), required=[write:issue]"}"#;
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/7/labels",
+            Canned::json(403, refused),
+        ));
+        let argv = ["pr", "edit", "7", "--add-label", "bug", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        let why = &failed[0].1;
+        let said = format!("{} {}", why.reason, why.hint.clone().unwrap_or_default());
+        assert!(said.contains("write:issue"), "{said}");
+        assert!(
+            said.contains("pr edit --add-label/--remove-label needs a token with write:issue"),
+            "{said}"
+        );
+    }
+
+    /// Bug this prevents: `pr edit -m 1.0` answered with the pull request in a third milestone,
+    /// put there by somebody else at the same moment, reported as needing write access. It is
+    /// said as what it is, naming where the pull request is now.
+    #[test]
+    fn a_milestone_somebody_else_chose_is_named() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7","milestone":{"id":4,"title":"2.0"}}"#;
+        let moved = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7","milestone":{"id":9,"title":"3.0"}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":5,"title":"1.0","state":"open"}]"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(201, moved),
+        ));
+        let argv = ["pr", "edit", "7", "-m", "1.0", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "change the milestone");
+        assert!(failed[0].1.reason.contains(r#"now in milestone "3.0""#), "{failed:?}");
+    }
+
+    /// Bug this prevents: `pr edit -m 1.0` by the pull request's author without write access
+    /// reported as done: Gitea answers the `PATCH` with a success having skipped the milestone.
+    #[test]
+    fn an_edit_whose_milestone_the_server_ignored_fails_naming_the_flag() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":4,"title":"1.0","state":"open"}]"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(201, pr),
+        ));
+        let argv = ["pr", "edit", "7", "-m", "1.0", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(failed[0].0, "apply -m/--milestone");
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7"),
+            serde_json::json!({"milestone": 4})
+        );
+    }
+
+    /// Bug this prevents: `pr edit -m ""` doing nothing, because Gitea's pull request route
+    /// skips a milestone of 0 for everybody. The clear goes through the issue route on the pull
+    /// request's number, which takes 0 as none; a pull request still in its milestone afterwards
+    /// fails the command naming the flag.
+    #[test]
+    fn an_empty_milestone_clears_it_through_the_issue_route() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let in_one = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7","milestone":{"id":4,"title":"1.0"}}"#;
+        let out = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = |after: &'static str| {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let fake = testing::on_fn(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls/7",
+                move |_| {
+                    let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Canned::json(200, if n == 0 { in_one } else { after })
+                },
+            );
+            Arc::new(testing::on(
+                fake,
+                "PATCH",
+                "/api/v1/repos/o/r/issues/7",
+                Canned::json(201, r#"{"number":7,"title":"t","state":"open"}"#),
+            ))
+        };
+        let argv = ["pr", "edit", "7", "-m", "", "-R", "o/r"];
+        let cleared = fake(out);
+        testing::run_argv(&argv, cleared.clone(), testing::checkout).unwrap();
+        assert_eq!(
+            testing::body(&cleared, "PATCH", "/api/v1/repos/o/r/issues/7"),
+            serde_json::json!({"milestone": 0})
+        );
+        assert!(testing::calls(&cleared, "PATCH", "/api/v1/repos/o/r/pulls/7").is_empty());
+
+        let kept = fake(in_one);
+        let e = testing::run_argv(&argv, kept, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(failed[0].0, r#"apply -m """#);
+    }
+
+    /// Bug this prevents: `pr edit 7 -m ""` on a pull request in no milestone sending
+    /// `{"milestone":0}` through the issue route. Nothing is sent; a note says there is none.
+    #[test]
+    fn clearing_the_milestone_of_a_pull_request_in_none_sends_nothing() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        let argv = ["pr", "edit", "7", "-m", "", "-R", "o/r"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert!(testing::requests(&fake).iter().all(|r| r.starts_with("GET")));
+    }
+
+    /// Bug this prevents: `pr edit --deadline` sent in the `PATCH` at 23:59:59 UTC+13, overdue
+    /// thirteen hours early on a server at UTC. It goes through the deadline route an issue
+    /// edit uses, which keeps it on its day in the server's zone, and the `PATCH` is not sent.
+    #[test]
+    fn pr_edit_sets_the_due_date_through_the_deadline_route() {
         use std::sync::Arc;
 
         use gitea_core::http::transport::Canned;
@@ -1506,27 +2474,29 @@ mod tests {
             "/api/v1/repos/o/r/pulls/7",
             Canned::json(200, pr),
         );
+        let deadline = "/api/v1/repos/o/r/issues/7/deadline";
         let fake = Arc::new(testing::on(
             fake,
-            "PATCH",
-            "/api/v1/repos/o/r/pulls/7",
-            Canned::json(200, pr),
+            "POST",
+            deadline,
+            Canned::json(201, r#"{"due_date":null}"#),
         ));
         for (flag, want) in [
             (
                 &["--deadline", "2026-12-31"][..],
-                serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"}),
+                serde_json::json!({"due_date": "2026-12-31T00:00:00Z"}),
             ),
-            (&["--remove-deadline"][..], serde_json::json!({"unset_due_date": true})),
+            (&["--remove-deadline"][..], serde_json::json!({"due_date": null})),
         ] {
             let mut argv = vec!["pr", "edit", "7", "-R", "o/r"];
             argv.extend_from_slice(flag);
             testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
-            let calls = testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7");
+            let calls = testing::calls(&fake, "POST", deadline);
             let sent: serde_json::Value =
-                serde_json::from_str(&calls.last().expect("a patch").body_str()).unwrap();
+                serde_json::from_str(&calls.last().expect("a deadline").body_str()).unwrap();
             assert_eq!(sent, want);
         }
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7").is_empty());
     }
 
     /// Bug this prevents: `pr edit <URL of another repository's pull request>` printing a retry

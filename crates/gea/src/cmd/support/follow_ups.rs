@@ -130,6 +130,11 @@ impl FollowUps {
         self.failed.is_empty()
     }
 
+    /// Whether any step went through.
+    pub fn did_any(&self) -> bool {
+        !self.done.is_empty()
+    }
+
     /// The repository a retry names, when it names one.
     pub fn repo(&self) -> Option<&RepoRef> {
         self.carry.repo.as_ref()
@@ -173,6 +178,17 @@ impl FollowUps {
                 Ok(false)
             }
         }
+    }
+
+    /// Step `what` was sent and answered as done, but the server did not do it, for `reason`.
+    /// No command is offered to finish it: the same request would be ignored the same way.
+    pub fn ignored(&mut self, what: String, reason: &str) {
+        self.failed.push(Failed {
+            what,
+            why: StepFailure::from(reason),
+            retry: None,
+            blocked: Vec::new(),
+        });
     }
 
     /// Step `what` did not run because the last recorded step failed; `run` runs it once that

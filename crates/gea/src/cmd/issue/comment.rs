@@ -216,6 +216,7 @@ pub async fn run(
 ) -> Result<()> {
     mode.validate(body, attach)?;
     attach.check()?;
+    attach.check_instance(api).await?;
     let written = match mode.action() {
         CommentAction::Add => {
             let text = new_text(rt, body)?;

@@ -54,14 +54,11 @@ use std::io::Write as _;
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::http::Request;
-use gitea_core::types::ids::{
-    AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
-};
-use gitea_core::types::{RepoSlug, Timestamp};
+use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::{AttachmentId, CommentId, IssueIndex, LabelId, ReleaseId};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
-use super::meta::DueDate;
 use crate::args::OpenClosed;
 use crate::cmd::support;
 use crate::cmd::support::emit::Emit;
@@ -197,9 +194,6 @@ pub struct IssuePatch {
     pub assignees: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone: Option<i64>,
-    /// A date or a clear, never both; see [`DueDate`].
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub due: Option<DueDate>,
     /// The branch or tag the issue refers to; `""` clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
@@ -220,8 +214,10 @@ pub struct MilestonePatch {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<OpenClosed>,
+    /// The day as [`crate::args::DueDay::on_the_day_form`] writes it, which Gitea 1.25 and later
+    /// move to the end of that day in their own zone.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_on: Option<Timestamp>,
+    pub due_on: Option<String>,
 }
 
 impl MilestonePatch {
@@ -301,7 +297,7 @@ pub async fn patch_issue(
         gitea_core::http::encode::seg(&slug.name)?,
         index
     );
-    api.client().json(Request::patch(path).json_body(patch)?).await
+    api.client().json(Request::patch(path).json_body(patch)?.scope("write:issue")).await
 }
 
 /// An issue a state change was asked of, and whether it changed or was already in that state.
@@ -505,34 +501,301 @@ pub async fn issue_target(
     Ok(issue)
 }
 
+/// What an issue's or pull request's create or `PATCH` asked of the fields Gitea sets only for
+/// somebody with write access, and the flags that asked: checked against what came back by
+/// [`Asked::ignored`].
+#[derive(Debug, Default)]
+pub struct Asked<'a> {
+    /// The whole assignee set sent, and its flags.
+    pub assignees: Option<(&'a [String], &'static str)>,
+    /// The milestone id sent (`0` for none), and its flags.
+    pub milestone: Option<(i64, &'static str)>,
+    /// The milestone id it was in before (`0` for none), when known: an answer in a third one
+    /// is somebody else's change, not one ignored.
+    pub milestone_before: Option<i64>,
+    /// The label ids sent, and their flags.
+    pub labels: Option<(&'a [i64], &'static str)>,
+}
+
+impl Asked<'_> {
+    /// The flags among these whose field the answer does not carry as sent.
+    ///
+    /// Gitea answers a create or an edit by an issue's own author who may not write to the
+    /// repository with a success, having skipped the assignees, the milestone and (on a create)
+    /// the labels without a word (`CreateIssue`, `EditIssue`, `EditPullRequest`). Comparing the
+    /// answer with the request is the only way to tell.
+    pub fn ignored(
+        &self,
+        assignees: &[gitea_model::User],
+        milestone: Option<&Milestone>,
+        labels: &[Label],
+    ) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if let Some((sent, flag)) = self.assignees {
+            let mut want: Vec<String> = sent.iter().map(|l| l.to_lowercase()).collect();
+            let mut got: Vec<String> = assignees.iter().map(|u| u.login.to_lowercase()).collect();
+            want.sort_unstable();
+            want.dedup();
+            got.sort_unstable();
+            got.dedup();
+            if want != got {
+                flags.push(flag);
+            }
+        }
+        if let Some((sent, flag)) = self.milestone
+            && milestone.map_or(0, |m| m.id.get()) != sent
+            && self.moved_by_another(milestone).is_none()
+        {
+            flags.push(flag);
+        }
+        // None of them, not some: of two exclusive labels of one scope Gitea keeps one.
+        if let Some((sent, flag)) = self.labels
+            && !sent.is_empty()
+            && sent.iter().all(|id| labels.iter().all(|l| l.id.get() != *id))
+        {
+            flags.push(flag);
+        }
+        flags
+    }
+
+    /// The answer in a milestone that is neither the one asked for nor the one it was in: so
+    /// somebody else changed its milestone at the same time, said naming where it is now.
+    fn moved_by_another(&self, now: Option<&Milestone>) -> Option<String> {
+        let (sent, _) = self.milestone?;
+        let before = self.milestone_before?;
+        let now_id = now.map_or(0, |m| m.id.get());
+        (now_id != sent && now_id != before).then(|| {
+            let now = now.map_or("no milestone".to_owned(), |m| {
+                format!("milestone {}", crate::output::table::defang_quoted_prose(&m.title))
+            });
+            format!("it is now in {now}: somebody else changed its milestone at the same time")
+        })
+    }
+
+    /// Record in `steps` the flags the answer shows were ignored, if any.
+    pub fn check(
+        &self,
+        steps: &mut follow_ups::FollowUps,
+        assignees: &[gitea_model::User],
+        milestone: Option<&Milestone>,
+        labels: &[Label],
+    ) {
+        if let Some(moved) = self.moved_by_another(milestone) {
+            steps.ignored("change the milestone".to_owned(), &moved);
+        }
+        let flags = self.ignored(assignees, milestone, labels);
+        if flags.is_empty() {
+            return;
+        }
+        let flags = flags.join(", ");
+        steps.ignored(
+            format!("apply {flags}"),
+            &format!(
+                "the server ignored {flags}: setting them needs write access to the repository"
+            ),
+        );
+    }
+}
+
+/// What an issue's or pull request's edit writes through routes of their own, after its
+/// `PATCH`: see [`side_writes`].
+#[derive(Debug, Default)]
+pub struct SideWrites<'a> {
+    /// The label change, and the names typed with `--add-label` and `--remove-label`.
+    pub labels: Option<(&'a support::resolve::LabelChange, &'a [String], &'a [String])>,
+    /// The due date to set or clear.
+    pub due: Option<super::meta::DueDate>,
+    /// Take a pull request out of its milestone through the issue route (`pr edit -m ""`).
+    pub clear_milestone: bool,
+}
+
+/// `e`, a write through an issue route refused for want of a token scope, with a hint naming
+/// the scope and the flags of `gea {command}` that need it (`pr edit`, `pr create`): a pull
+/// request's labels, due date and milestone clear go through its issue's routes, which want
+/// `write:issue` where the rest of `pr edit` wants `write:repository`.
+pub fn needs_issue_scope(e: gitea_core::Error, command: &str, flags: &str) -> gitea_core::Error {
+    if !matches!(e.kind(), gitea_core::ErrorKind::InsufficientScope { .. }) {
+        return e;
+    }
+    e.with_hint(format!(
+        "{command} {flags} needs a token with write:issue: these go through the issue's own \
+         routes"
+    ))
+}
+
+/// Write `w` to issue or pull request `n` of `slug` once its `PATCH` has gone through (`group`
+/// is `issue` or `pr`, for the commands that finish one): each a step of `steps`, so a failed
+/// one is reported with what the `PATCH` and the others did, and does not stop the rest.
+/// Answers whether any was written, and whether the milestone was cleared.
+pub async fn side_writes(
+    api: &Api,
+    slug: &RepoSlug,
+    n: IssueIndex,
+    group: &str,
+    w: &SideWrites<'_>,
+    steps: &mut follow_ups::FollowUps,
+) -> Result<(bool, bool)> {
+    let mut wrote = false;
+    let mut cleared = false;
+    // The added labels (`POST …/labels`) and the removed ones (a `DELETE` each), each a step: a
+    // `POST` that went through is written, whatever a `DELETE` after it answers. Never the whole
+    // set, as `PUT …/labels` or a pull request's `PATCH` with `labels` would send it: Gitea
+    // replaces a whole set keeping one label per exclusive scope, the last in name order, so
+    // `--add-label prio/high` over `prio/low` would keep `prio/low`; a label added alone takes
+    // the others of its scope off.
+    if let Some((change, add, _)) = w.labels {
+        let scoped =
+            |e| needs_issue_scope(e, &format!("{group} edit"), "--add-label/--remove-label");
+        if !change.add.is_empty() {
+            let mut retry = steps.gea(format_args!("{group} edit {n}"));
+            for name in add {
+                retry = retry.flag_value("--add-label", name);
+            }
+            let result = add_labels(api, slug, n, &change.add).await.map(|_| ()).map_err(scoped);
+            wrote |= steps.record("add the labels".to_owned(), retry, result)?;
+        }
+        // Each removal a step of its own, named as the label is called: one that went through is
+        // written, whatever the next answers.
+        let issues = api.issue();
+        for (id, name) in change.remove.iter().zip(&change.remove_names) {
+            let retry =
+                steps.gea(format_args!("{group} edit {n}")).flag_value("--remove-label", name);
+            let result = issues
+                .remove_label(&slug.owner, &slug.name, n.get(), id.get())
+                .await
+                .map_err(scoped);
+            let what = format!("remove label {}", crate::output::table::defang_quoted(name));
+            wrote |= steps.record(what, retry, result)?;
+        }
+    }
+    if let Some(due) = w.due {
+        let (what, retry) = match due {
+            super::meta::DueDate::Set(day) => (
+                "set the due date",
+                steps
+                    .gea(format_args!("{group} edit {n}"))
+                    .flag_value("--deadline", &day.to_string()),
+            ),
+            super::meta::DueDate::Clear => (
+                "clear the due date",
+                steps.gea(format_args!("{group} edit {n}")).flag("--remove-deadline"),
+            ),
+        };
+        let result = super::meta::set_due(api, slug, n, due).await.map(|_| ());
+        let result = result.map_err(|e| {
+            needs_issue_scope(e, &format!("{group} edit"), "--deadline/--remove-deadline")
+        });
+        wrote |= steps.record(what.to_owned(), retry, result)?;
+    }
+    if w.clear_milestone {
+        // `PATCH /issues/{n}` on the pull request's number, which takes a milestone of 0 as
+        // none; the pull request route skips it.
+        let clear = IssuePatch { milestone: Some(0), ..IssuePatch::default() };
+        let retry = steps.gea(format_args!("{group} edit {n}")).flag_value("-m", "");
+        let result = patch_issue(api, slug, n, &clear).await.map(|_| ());
+        let result = result.map_err(|e| needs_issue_scope(e, &format!("{group} edit"), "-m \"\""));
+        cleared = steps.record("take it out of its milestone".to_owned(), retry, result)?;
+        wrote |= cleared;
+    }
+    Ok((wrote, cleared))
+}
+
 /// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.
 ///
 /// The generated `IssueLabelsOption` carries names only, and a name lets the server choose
 /// between a repository label and an organization label of that name; an id is the label meant.
-pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<Vec<Label>> {
+async fn add_labels(
+    api: &Api,
+    slug: &RepoSlug,
+    index: IssueIndex,
+    ids: &[LabelId],
+) -> Result<Vec<Label>> {
     let path = format!(
         "/repos/{}/{}/issues/{}/labels",
-        gitea_core::http::encode::seg(cx.owner()?)?,
-        gitea_core::http::encode::seg(cx.name()?)?,
+        gitea_core::http::encode::seg(&slug.owner)?,
+        gitea_core::http::encode::seg(&slug.name)?,
         index
     );
     let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
     let body = serde_json::json!({ "labels": ids });
-    cx.api.client().json(Request::post(path).json_body(&body)?).await
+    api.client().json(Request::post(path).json_body(&body)?.scope("write:issue")).await
 }
 
+/// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`.
+///
+/// A patch that leaves the due date alone does not send it: Gitea 28 keeps a due date a `PATCH`
+/// does not name. Gitea up to 1.26 sets it from every `PATCH`
+/// (`ParseAPIDeadlineToEndOfDay(form.Deadline)`), so one without `due_on` clears it; told by its
+/// answer, not by a version (see `gitea_core::capabilities`), the due date is then sent again as
+/// the server wrote it, offset included, which names the same day there. Re-sending it on 28 as
+/// well would move it on a server whose display zone is not its process zone.
 pub async fn patch_milestone(
     cx: &Cx,
-    id: MilestoneId,
+    existing: &Milestone,
     patch: &MilestonePatch,
 ) -> Result<Milestone> {
-    let path = format!(
+    let path = milestone_path(cx, existing)?;
+    // The due date as it is right before the `PATCH`, read only when the patch leaves one the
+    // listing showed alone: what an answer without it is weighed against.
+    let had = match (existing.due_on.filter(|at| !at.is_unset()), &patch.due_on) {
+        (Some(_), None) => due_on_now(cx, existing, &path).await?,
+        _ => None,
+    };
+    let answered: Milestone =
+        cx.api.client().json(Request::patch(path.clone()).json_body(patch)?).await?;
+    let (Some(had), None) = (had, answered.due_on) else {
+        return Ok(answered);
+    };
+    let restore = MilestonePatch { due_on: Some(had.as_written()), ..MilestonePatch::default() };
+    cx.api.client().json(Request::patch(path).json_body(&restore)?).await
+}
+
+/// `existing`'s due date as the server has it now, by id: what tells a due date this `PATCH`
+/// cleared (a server up to 1.26, which sets it from every `PATCH`) from one somebody else
+/// cleared since it was listed, which is left cleared. Gitea 28's route reads `{id}` as a title
+/// when no milestone has that id: an answer for another milestone is refused.
+///
+/// Why a read and not a version: `gitea_core::capabilities` forbids gating on version strings
+/// (forks, `+dev` builds and proxies all report misleading ones), and no capability says how
+/// `EditMilestone` treats a missing `due_on`. The read narrows the race with another user's
+/// clear to the moment between it and the `PATCH`.
+async fn due_on_now(
+    cx: &Cx,
+    existing: &Milestone,
+    path: &str,
+) -> Result<Option<gitea_core::types::Timestamp>> {
+    let now: Milestone = cx.api.client().json(Request::get(path.to_owned())).await?;
+    if now.id != existing.id {
+        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+            resource: Some(format!(
+                "milestone {}",
+                crate::output::table::defang_quoted_prose(&existing.title)
+            )),
+            state: Some("gone".to_owned()),
+            server_message: format!(
+                "milestone {} is no longer there; its id answered with another milestone",
+                existing.id
+            ),
+        }));
+    }
+    Ok(now.due_on.filter(|at| !at.is_unset()))
+}
+
+/// `existing`'s due date as the server wrote it, in its own zone with its offset, or `None`
+/// when it has none: what tells whether it is the end of a given day there
+/// ([`crate::args::DueDay::is_due_on`]).
+pub fn due_on_as_written(existing: &Milestone) -> Option<String> {
+    existing.due_on.filter(|at| !at.is_unset()).map(gitea_core::types::Timestamp::as_written)
+}
+
+/// `/repos/{owner}/{repo}/milestones/{id}` of `existing`.
+fn milestone_path(cx: &Cx, existing: &Milestone) -> Result<String> {
+    Ok(format!(
         "/repos/{}/{}/milestones/{}",
         gitea_core::http::encode::seg(cx.owner()?)?,
         gitea_core::http::encode::seg(cx.name()?)?,
-        id
-    );
-    cx.api.client().json(Request::patch(path).json_body(patch)?).await
+        existing.id
+    ))
 }
 
 pub async fn patch_release(cx: &Cx, id: ReleaseId, patch: &ReleasePatch) -> Result<Release> {

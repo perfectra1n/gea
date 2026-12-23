@@ -313,6 +313,75 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     ids_among(&repo, &org, slug, names)
 }
 
+/// The labels a create puts on a new issue or pull request: the ids `given` (`-l`) names, and
+/// those of `template` (an issue template's) that are left once `given` is settled, with notes
+/// about any left out.
+///
+/// Two of `given` that exclude each other (exclusive, one scope) are refused: Gitea keeps one
+/// of them without a word. A template's label of the scope of one of `given` is dropped, as
+/// `-l` replaces it, and so is one `given` already names; of the template's labels that are
+/// left, the first of each scope is kept, with a note for the rest. With `lenient`, `given`
+/// (a recovered draft's, which holds a template's labels with `-l`'s) is taken that way too.
+/// Only for a write: a list filter of two such labels is a fine question.
+pub async fn labels_to_write(
+    api: &Api,
+    slug: &RepoSlug,
+    (given, template): (&[String], &[String]),
+    lenient: bool,
+) -> Result<(Vec<LabelId>, Vec<LabelId>, Vec<String>)> {
+    if given.is_empty() && template.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let names: Vec<String> = given.iter().chain(template).cloned().collect();
+    let (repo, org) = usable_labels(api, slug, &names).await?;
+    let mut notes = Vec::new();
+    let mut given_ids = ids_among(&repo, &org, slug, given)?;
+    if lenient {
+        given_ids = first_of_each_scope(&repo, &org, given_ids, &[], &mut notes);
+    } else {
+        refuse_exclusive_pairs(&labels_of(&repo, &org, &given_ids))?;
+    }
+    let template_ids = ids_among(&repo, &org, slug, template)?
+        .into_iter()
+        .filter(|id| !given_ids.contains(id))
+        .collect();
+    let template_ids = first_of_each_scope(&repo, &org, template_ids, &given_ids, &mut notes);
+    Ok((given_ids, template_ids, notes))
+}
+
+/// Of `ids`, each that excludes none of `kept` or of the ones kept before it: the first of each
+/// exclusive scope, with a note in `notes` for each left out.
+fn first_of_each_scope(
+    repo: &[Label],
+    org: &[Label],
+    ids: Vec<LabelId>,
+    kept: &[LabelId],
+    notes: &mut Vec<String>,
+) -> Vec<LabelId> {
+    let mut chosen: Vec<LabelId> = kept.to_vec();
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(label) = labels_of(repo, org, &[id]).first().copied() else { continue };
+        let clash = exclusive_scope(label).and_then(|scope| {
+            labels_of(repo, org, &chosen).into_iter().find(|c| exclusive_scope(c) == Some(scope))
+        });
+        match clash {
+            Some(other) => {
+                notes.push(format!(
+                    "label {} left out: it excludes {}, which the issue carries",
+                    crate::output::table::defang_quoted(&label.name),
+                    crate::output::table::defang_quoted(&other.name)
+                ));
+            }
+            None => {
+                chosen.push(id);
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
 /// The ids of the labels `names` name among `repo` and `org`, the labels [`usable_labels`] read:
 /// the repository's first, then the organization's.
 fn ids_among(
@@ -342,6 +411,43 @@ fn ids_among(
             })
         })
         .collect()
+}
+
+/// The labels of `ids` among `repo` and `org`.
+fn labels_of<'a>(repo: &'a [Label], org: &'a [Label], ids: &[LabelId]) -> Vec<&'a Label> {
+    ids.iter().filter_map(|id| repo.iter().chain(org).find(|l| l.id == *id)).collect()
+}
+
+/// The scope of an exclusive label, as Gitea reads it (`Label.ExclusiveScope`): its name up to
+/// its last `/`, when that is neither its first nor its last character; `None` for a label that
+/// is not exclusive.
+fn exclusive_scope(label: &Label) -> Option<&str> {
+    if !label.exclusive {
+        return None;
+    }
+    let at = label.name.rfind('/')?;
+    (at > 0 && at < label.name.len() - 1).then(|| &label.name[..at])
+}
+
+/// Refuse two of `labels` that exclude each other: exclusive, in one scope. Gitea keeps one of
+/// them without a word (the last in name order, or the last added), so asking for both says
+/// nothing that will be done.
+fn refuse_exclusive_pairs(labels: &[&Label]) -> Result<()> {
+    for (i, a) in labels.iter().enumerate() {
+        let Some(scope) = exclusive_scope(a) else { continue };
+        if let Some(b) =
+            labels[i + 1..].iter().find(|b| b.id != a.id && exclusive_scope(b) == Some(scope))
+        {
+            return Err(usage(format!(
+                "labels {} and {} exclude each other (scope {}); an issue carries one of them, \
+                 so pass one",
+                crate::output::table::defang_quoted(&a.name),
+                crate::output::table::defang_quoted(&b.name),
+                crate::output::table::defang_quoted(scope)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The labels `slug`'s issues can carry, as far as `names` need: the repository's, and its
@@ -387,6 +493,8 @@ pub struct LabelChange {
     pub add: Vec<LabelId>,
     /// The labels it carries whose name a `--remove-label` names.
     pub remove: Vec<LabelId>,
+    /// The names of [`remove`](Self::remove)'s labels as they are called, one each.
+    pub remove_names: Vec<String>,
     /// The set after the edit: the current ids less [`remove`](Self::remove), then
     /// [`add`](Self::add).
     pub result: Vec<LabelId>,
@@ -415,18 +523,17 @@ pub async fn plan_label_change(
     labels: SetEdit<'_>,
 ) -> Result<(LabelChange, Vec<String>)> {
     let attached = |name: &String| current.iter().any(|l| same_name_ci(name, &l.name));
-    let remove: Vec<LabelId> = current
-        .iter()
-        .filter(|l| labels.remove.iter().any(|n| same_name_ci(n, &l.name)))
-        .map(|l| l.id)
-        .collect();
+    let removed: Vec<&Label> =
+        current.iter().filter(|l| labels.remove.iter().any(|n| same_name_ci(n, &l.name))).collect();
+    let remove: Vec<LabelId> = removed.iter().map(|l| l.id).collect();
+    let remove_names: Vec<String> = removed.iter().map(|l| l.name.clone()).collect();
     let unattached: Vec<String> = labels.remove.iter().filter(|n| !attached(n)).cloned().collect();
     let missing: Vec<String> = labels.add.iter().filter(|n| !attached(n)).cloned().collect();
     let mut result: Vec<LabelId> =
         current.iter().map(|l| l.id).filter(|id| !remove.contains(id)).collect();
     let looked_up: Vec<String> = unattached.iter().chain(&missing).cloned().collect();
     if looked_up.is_empty() {
-        return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
+        return Ok((LabelChange { add: Vec::new(), remove, remove_names, result }, Vec::new()));
     }
     let (repo, org) = usable_labels(api, slug, &looked_up).await?;
 
@@ -446,6 +553,8 @@ pub async fn plan_label_change(
             add.push(id);
         }
     }
+    // Two added that exclude each other: Gitea would keep one of them in silence.
+    refuse_exclusive_pairs(&labels_of(&repo, &org, &add))?;
     let notes = unattached
         .iter()
         .map(|name| {
@@ -455,7 +564,7 @@ pub async fn plan_label_change(
             )
         })
         .collect();
-    Ok((LabelChange { add, remove, result }, notes))
+    Ok((LabelChange { add, remove, remove_names, result }, notes))
 }
 
 // ------------------------------------------------------------------------------- milestones
@@ -476,7 +585,7 @@ pub enum IdFallback {
 
 /// Every milestone of `slug`, open and closed: closing a milestone must not stop
 /// `gea issue list -m 1.0` from working.
-async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
+pub async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
     let q = gitea_client::query::IssueGetMilestonesListQuery::default()
         .with_state(StateFilter::All.as_query());
     api.issue().get_milestones_list(&slug.owner, &slug.name, &q).try_collect().await
@@ -494,6 +603,31 @@ pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milest
     pick(&all, title, milestone_title, Matching::IgnoreCase).cloned().map_err(|miss| {
         miss.into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string())
     })
+}
+
+/// [`milestone`], for a verb that changes or deletes it (`edit`, `close`, `reopen`, `delete`):
+/// the title must match exactly, case included. `milestone delete v2 --yes` run a second time
+/// must not find `V2`, which a case-blind match would, and delete it. A title that matches only
+/// ignoring case is refused, naming the milestone it would have been.
+pub async fn milestone_exactly(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milestone> {
+    let all = milestones(api, slug).await?;
+    let miss = match pick(&all, title, milestone_title, Matching::Exact) {
+        Ok(hit) => return Ok(hit.clone()),
+        Err(miss) => miss,
+    };
+    let near: Vec<String> = all
+        .iter()
+        .filter(|m| same_name_ci(title, &m.title))
+        .map(|m| crate::output::table::defang_quoted_prose(&m.title))
+        .collect();
+    if matches!(miss, Miss::None { .. }) && !near.is_empty() {
+        return Err(usage(format!(
+            "{slug} has no milestone titled exactly {}; did you mean {}?",
+            crate::output::table::defang_quoted_prose(title),
+            near.join(" or ")
+        )));
+    }
+    Err(miss.into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string()))
 }
 
 /// The milestone titled exactly `title`, case included, or `None` when there is none: whether a
@@ -1332,6 +1466,37 @@ mod tests {
             Miss::None { known } => format!("none of {known:?}"),
             Miss::Ambiguous { hits } => format!("ambiguous: {hits:?}"),
         })
+    }
+
+    /// Bug this prevents: `--add-label prio/high --add-label prio/low` (or `-l` twice on a
+    /// create) leaving one of them in silence: Gitea keeps one label per exclusive scope. Two of
+    /// one scope are refused; a label that is not exclusive, or of another scope, is not.
+    #[test]
+    fn two_labels_that_exclude_each_other_are_refused() {
+        let label = |id: i64, name: &str, exclusive: bool| -> Label {
+            serde_json::from_value(
+                serde_json::json!({"id": id, "name": name, "exclusive": exclusive}),
+            )
+            .unwrap()
+        };
+        let repo = [
+            label(1, "prio/high", true),
+            label(2, "prio/low", true),
+            label(3, "kind/bug", true),
+            label(4, "area/ui", false),
+            label(5, "area/api", false),
+        ];
+        let of = |ids: &[i64]| -> Vec<&Label> {
+            ids.iter().filter_map(|id| repo.iter().find(|l| l.id.get() == *id)).collect()
+        };
+        let e = refuse_exclusive_pairs(&of(&[1, 2])).unwrap_err();
+        assert!(e.to_string().contains("exclude each other"), "{e}");
+        refuse_exclusive_pairs(&of(&[1, 3])).unwrap();
+        refuse_exclusive_pairs(&of(&[4, 5])).unwrap();
+        // A list filter of two of one scope is a fine question: the lookup does not refuse it.
+        let slug = RepoSlug::new("o", "r");
+        let names = ["prio/high".to_owned(), "prio/low".to_owned()];
+        assert_eq!(ids_among(&repo, &[], &slug, &names).unwrap().len(), 2);
     }
 
     #[test]

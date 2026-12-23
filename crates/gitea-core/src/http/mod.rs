@@ -445,6 +445,11 @@ struct Inner {
     /// Whether the clocks' being close to the edge of what Gitea takes of a signature was said:
     /// once per client.
     clock_warned: AtomicBool,
+    /// Whether a `DELETE` whose retry Gitea answered with its own `404` is done: see
+    /// [`Client::deleting`].
+    gone_is_deleted: bool,
+    /// Whether only a `429` is retried: see [`Client::once`].
+    rate_limits_only: bool,
 }
 
 /// What [`Client::dispatch_as`] hands back: the last response, and where it came from when
@@ -814,9 +819,11 @@ impl Client {
     /// `/api/packages/{owner}/{type}/…` — with the client's credential, error classification,
     /// redaction and dry-run seam. Any 2xx is success and its body is drained.
     ///
-    /// Sent **once, never retried**: a registry `PUT` is not idempotent (a second attempt after
-    /// one that landed is a 409 for a file that is there), so the caller decides what a failure
-    /// means. `scope` is the token scope the route needs, so a 403 names it as a generated
+    /// Sent **once** ([`Client::once`]): a registry `PUT` is not idempotent (a second attempt
+    /// after one that landed is a 409 for a file that is there), so it is not repeated after an
+    /// answer that may have been lost, and the caller decides what a failure means. A `429` is
+    /// the exception and is sent again: a rate limit refuses the request before anything is
+    /// done. `scope` is the token scope the route needs, so a 403 names it as a generated
     /// operation's would. A failure's `request:` line names `path`, not an `/api/v1/…` path that
     /// does not exist.
     ///
@@ -845,8 +852,32 @@ impl Client {
     }
 
     /// The same client — instance, credential, transport — that sends each request once, with
-    /// no retry: for a write that is not safe to repeat.
-    fn once(&self) -> Client {
+    /// no retry after an answer that may have been lost: for a write that is not safe to repeat.
+    /// A `429` is still retried as the policy allows, since a rate limit refuses a request before
+    /// anything is done; a `5xx` or a transport failure is not.
+    ///
+    /// A `DELETE` is retried by default, as HTTP calls it idempotent, but not every route is: one
+    /// that names its target by id *or by name* (Gitea's `DELETE /milestones/{id}` falls back to
+    /// the milestone *titled* `7` when milestone 7 is gone) deletes something else when repeated
+    /// after an answer that was lost. Send such a request through this client, and settle a lost
+    /// answer by reading back.
+    pub fn once(&self) -> Client {
+        self.derived(self.inner.retry, self.inner.gone_is_deleted, true)
+    }
+
+    /// The same client, for a `DELETE` of one thing by an id that is never reused (an
+    /// attachment's): a `404` that Gitea itself answered to a *retry* — the first attempt's
+    /// answer lost to a `5xx` or a dropped connection — is the thing already deleted, by that
+    /// first attempt, and the request succeeds. Without it the command reports a failure for a
+    /// delete that was done. A `404` to the first attempt is still the error it is, and so is
+    /// one that does not read as Gitea's JSON (a proxy's page).
+    pub fn deleting(&self) -> Client {
+        self.derived(self.inner.retry, true, self.inner.rate_limits_only)
+    }
+
+    /// This client with its own retry policy and [`Client::deleting`] switch; everything else
+    /// is shared or copied.
+    fn derived(&self, retry: RetryPolicy, gone_is_deleted: bool, rate_limits_only: bool) -> Client {
         Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
@@ -856,7 +887,7 @@ impl Client {
                 login: self.inner.login.clone(),
                 creds: self.inner.creds.clone(),
                 transport: Arc::clone(&self.inner.transport),
-                retry: RetryPolicy::none(),
+                retry,
                 token_source: self.inner.token_source.clone(),
                 probe_404: self.inner.probe_404,
                 connection: self.inner.connection.clone(),
@@ -867,6 +898,8 @@ impl Client {
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(self.inner.upgrade_warned.load(Ordering::Relaxed)),
                 clock_warned: AtomicBool::new(self.inner.clock_warned.load(Ordering::Relaxed)),
+                gone_is_deleted,
+                rate_limits_only,
             }),
         }
     }
@@ -908,6 +941,8 @@ impl Client {
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(false),
                 clock_warned: AtomicBool::new(false),
+                gone_is_deleted: false,
+                rate_limits_only: false,
             }),
         }
     }
@@ -1206,6 +1241,9 @@ impl Client {
         // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
         // time, retries included, from here.
         let started = tokio::time::Instant::now();
+        // Whether an earlier attempt's answer was lost (a `5xx`, a transport failure), so it may
+        // have been carried out: not a `429`, which provably was not.
+        let mut lost = false;
         loop {
             let http = self.prepare_off_thread(req, url, started).await?;
             let replayable = http.body.is_replayable();
@@ -1229,6 +1267,10 @@ impl Client {
                     if resp.course.confirmed.is_some() {
                         return Ok((resp, signed_at));
                     }
+                    let mut resp = resp;
+                    if lost && self.already_deleted(&method, &mut resp).await {
+                        return Ok((resp, signed_at));
+                    }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
                     let decision = self.inner.retry.on_status(
@@ -1240,9 +1282,12 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        // A bound that this wait would cross ends the request with this answer.
+                        // A bound that this wait would cross ends the request with this answer;
+                        // under `once`, so does any reason but a rate limit.
                         retry::Decision::Retry { after, reason }
-                            if bound::may_retry(started, after) =>
+                            if bound::may_retry(started, after)
+                                && (!self.inner.rate_limits_only
+                                    || reason == retry::RetryReason::RateLimited) =>
                         {
                             // A bare hop's outage is that host's (an object store's), not the
                             // instance's.
@@ -1251,6 +1296,7 @@ impl Client {
                                 None => self.inner.host.clone(),
                             };
                             self.wait(&host, attempt, after, reason).await;
+                            lost |= !matches!(reason, retry::RetryReason::RateLimited);
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
@@ -1267,12 +1313,15 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
+                        // Under `once`, a failure that reached nothing is still tried again.
                         retry::Decision::Retry { after, reason }
-                            if bound::may_retry(started, after) =>
+                            if bound::may_retry(started, after)
+                                && (!self.inner.rate_limits_only || !may_have_been_sent(&e)) =>
                         {
                             let host =
                                 e.ctx.host.clone().unwrap_or_else(|| self.inner.host.clone());
                             self.wait(&host, attempt, after, reason).await;
+                            lost |= may_have_been_sent(&e);
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
@@ -1411,6 +1460,38 @@ impl Client {
             sink(&Error::new(ErrorKind::Warning { problem, fix }));
         }
         Ok(())
+    }
+
+    /// Under [`Client::deleting`], whether `resp`, the answer to a retried `DELETE` whose earlier
+    /// answer was lost, is Gitea's own `404`: the thing deleted by that earlier attempt. If so,
+    /// `resp` becomes the `204` the earlier attempt would have answered. A `404` from a host a
+    /// redirect led to, or one that is not Gitea's JSON (a proxy's page), is left as it is.
+    async fn already_deleted(&self, method: &Method, resp: &mut Response) -> bool {
+        if !self.inner.gone_is_deleted
+            || *method != Method::DELETE
+            || resp.status != http::StatusCode::NOT_FOUND
+            || resp.course.bare_hop.is_some()
+            || !resp.content_type().is_some_and(|t| t.starts_with("application/json"))
+        {
+            return false;
+        }
+        let body = std::mem::replace(&mut resp.body, transport::empty_stream());
+        let bytes = match collect(body).await {
+            Ok(bytes) => bytes,
+            // A body that broke off: the 404 stands, its body that failure, not an empty one.
+            Err(e) => {
+                resp.body = Box::pin(futures::stream::once(async move { Err(e) }));
+                return false;
+            }
+        };
+        // Gitea's own 404, by what only Gitea puts in one: a gateway's JSON 404 is not.
+        let gitea = crate::error::classify::is_giteas_own_404("DELETE", &bytes, "");
+        if gitea {
+            resp.status = http::StatusCode::NO_CONTENT;
+        } else {
+            resp.body = transport::once_stream(bytes);
+        }
+        gitea
     }
 
     /// `e`, a transport failure of `req`, with what the client knows of it. A failure the
@@ -2058,6 +2139,8 @@ impl ClientBuilder {
                 on_warning: self.on_warning,
                 upgrade_warned: AtomicBool::new(false),
                 clock_warned: AtomicBool::new(false),
+                gone_is_deleted: false,
+                rate_limits_only: false,
             }),
         })
     }
@@ -2079,6 +2162,26 @@ fn on_web(req: &Request, mut e: Error) -> Error {
     e.ctx.path = Some(req.path.clone());
     e.ctx.route = crate::error::Route::Web;
     e
+}
+
+/// Whether transport failure `e` came after the request may have reached the server: a wait
+/// for its answer that ran out, or a connection that failed once it was open (closed before the
+/// answer, reset). A connection that never opened (refused, an unresolved name, a connect
+/// timeout) sent nothing ([`Error::unsent`]), so a `404` to a retry is what there is, not a
+/// sign the first attempt did the work.
+pub fn may_have_been_sent(e: &Error) -> bool {
+    if e.ctx.unsent {
+        return false;
+    }
+    fn kind_sent(kind: &ErrorKind) -> bool {
+        match kind {
+            ErrorKind::Timeout { phase, .. } => !matches!(phase, crate::error::Phase::Connect),
+            ErrorKind::Connect { .. } => true,
+            ErrorKind::RedirectTargetUnreachable { failure, .. } => kind_sent(failure),
+            _ => false,
+        }
+    }
+    kind_sent(&e.kind)
 }
 
 /// `url` with each of `extra`'s pairs appended to its query, in place of every pair of the same
@@ -2879,6 +2982,224 @@ mod tests {
             .unwrap();
         c.value(Request::get("/user")).await.unwrap();
         assert_eq!(t.call_count(), 2);
+    }
+
+    /// Bug this prevents: a `DELETE` to a route that falls back from an id to a name, repeated
+    /// after a `5xx`, deleting what the name matches. [`Client::once`] sends it once, whatever the
+    /// client's own policy.
+    #[tokio::test]
+    async fn once_sends_a_delete_a_single_time_over_a_503() {
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::DELETE,
+            "/api/v1/repos/o/r/milestones/7",
+            vec![Canned::new(503), Canned::new(204)],
+        ));
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let e = c.once().empty(Request::delete("/repos/o/r/milestones/7")).await.unwrap_err();
+        assert!(matches!(*e.kind, ErrorKind::ServerError { .. }), "{e:?}");
+        assert_eq!(t.call_count(), 1);
+    }
+
+    /// [`Client::once`] still retries a `429`: a rate limit refuses the request before anything
+    /// is done, so the delete it refused has not happened.
+    #[tokio::test]
+    async fn once_still_retries_a_rate_limit() {
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::DELETE,
+            "/api/v1/repos/o/r/milestones/7",
+            vec![Canned::new(429), Canned::new(204)],
+        ));
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        c.once().empty(Request::delete("/repos/o/r/milestones/7")).await.unwrap();
+        assert_eq!(t.call_count(), 2);
+    }
+
+    /// Under [`Client::deleting`], a `404` to a retry after a connection that was never made is
+    /// the error it is: nothing was sent the first time, so nothing was deleted then. After a
+    /// wait for an answer that ran out, the first attempt may have done it.
+    #[test]
+    fn only_a_failure_after_sending_counts_as_a_lost_answer() {
+        use crate::error::Phase;
+        let timeout = |phase| {
+            Error::new(ErrorKind::Timeout {
+                host: "h".into(),
+                after: Duration::from_secs(1),
+                phase,
+            })
+        };
+        assert!(may_have_been_sent(&timeout(Phase::Headers)));
+        assert!(!may_have_been_sent(&timeout(Phase::Connect)));
+        let connect = || {
+            Error::new(ErrorKind::Connect {
+                host: "h".into(),
+                port: 443,
+                cause: "x".into(),
+                scheme: "https".into(),
+            })
+        };
+        // Refused: the connection never opened.
+        assert!(!may_have_been_sent(&connect().unsent()));
+        // Closed or reset once open, before the answer: the request may have been carried out.
+        assert!(may_have_been_sent(&connect()));
+        assert!(!may_have_been_sent(&Error::new(ErrorKind::Dns { host: "h".into() })));
+    }
+
+    /// Against a real socket: a refused connection is marked as never sent, and one the server
+    /// closes once it has read the request, before any answer, is not: that request may have
+    /// been carried out.
+    #[tokio::test]
+    async fn a_connection_closed_after_the_request_is_not_marked_unsent() {
+        use std::io::Read as _;
+
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refused.local_addr().unwrap().port();
+        drop(refused);
+        let c = Client::new(&format!("http://127.0.0.1:{port}"), Auth::None).unwrap();
+        let e = c.once().empty(Request::delete("/x")).await.unwrap_err();
+        assert!(e.ctx.unsent, "{e:?}");
+        assert!(!may_have_been_sent(&e));
+
+        let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closing.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = closing.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                // Closed with the request read and no answer given.
+            }
+        });
+        let c = Client::new(&format!("http://127.0.0.1:{port}"), Auth::None).unwrap();
+        let e = c.once().empty(Request::delete("/x")).await.unwrap_err();
+        assert!(!e.ctx.unsent, "{e:?}");
+        assert!(may_have_been_sent(&e), "{e:?}");
+    }
+
+    /// A transport that answers each request with the next of `replies`: a failure of a
+    /// connection that never opened, or never was answered, then a `204`.
+    struct Failing {
+        replies: std::sync::Mutex<Vec<Result<transport::Response>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl transport::Transport for Failing {
+        fn execute(
+            &self,
+            _req: transport::HttpRequest,
+        ) -> futures::future::BoxFuture<'_, Result<transport::Response>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.replies.lock().unwrap().remove(0);
+            Box::pin(async move { next })
+        }
+    }
+
+    /// [`Client::once`] tries a request again after a failure that reached nothing (a connection
+    /// that never opened), as the policy allows; not after one that may have been carried out.
+    #[tokio::test]
+    async fn once_tries_again_after_a_failure_that_reached_nothing() {
+        let connect = || {
+            Error::new(ErrorKind::Connect {
+                host: "h".into(),
+                port: 443,
+                cause: "x".into(),
+                scheme: "https".into(),
+            })
+        };
+        let ok = || {
+            transport::Response::from_bytes(
+                http::StatusCode::NO_CONTENT,
+                http::HeaderMap::new(),
+                bytes::Bytes::new(),
+            )
+        };
+        for (first, calls) in [(connect().unsent(), 2), (connect(), 1)] {
+            let t = Arc::new(Failing {
+                replies: std::sync::Mutex::new(vec![Err(first), Ok(ok())]),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(t.clone())
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .build()
+                .unwrap();
+            let _ = c.once().empty(Request::delete("/repos/o/r/milestones/7")).await;
+            assert_eq!(t.calls.load(Ordering::SeqCst), calls);
+        }
+    }
+
+    /// Under [`Client::deleting`], a `404` whose body breaks off is left the `404` it is, its
+    /// body that failure: never read as empty and put back so.
+    #[tokio::test]
+    async fn a_404_whose_body_breaks_off_is_left_with_its_failure() {
+        use futures::StreamExt;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let mut resp = transport::Response::new(
+            http::StatusCode::NOT_FOUND,
+            headers,
+            Box::pin(futures::stream::once(async {
+                Err(Error::new(ErrorKind::Io(std::io::Error::other("cut off"))))
+            })),
+        );
+        let c = Client::new("https://git.example.org", Auth::token("t")).unwrap().deleting();
+        assert!(!c.already_deleted(&Method::DELETE, &mut resp).await);
+        assert_eq!(resp.status, http::StatusCode::NOT_FOUND);
+        let first = resp.body.next().await.expect("the body says why it broke off");
+        assert!(first.is_err(), "{first:?}");
+    }
+
+    /// A client over `t` that retries with no wait between tries.
+    fn retrying(t: Arc<FakeTransport>) -> Client {
+        Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t)
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap()
+    }
+
+    const GONE: &str = r#"{"message":"The target couldn't be found.","url":"https://git.example.org/api/swagger"}"#;
+
+    /// Bug this prevents: an attachment delete whose answer was lost to a `502`, retried, and
+    /// reported as a failure because the retry found it already deleted.
+    #[tokio::test]
+    async fn a_retried_delete_that_finds_it_gone_is_done_under_deleting() {
+        let path = "/api/v1/repos/o/r/issues/1/assets/9";
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::DELETE,
+            path,
+            vec![Canned::new(502), Canned::json(404, GONE)],
+        ));
+        let c = retrying(t.clone());
+        c.deleting().empty(Request::delete("/repos/o/r/issues/1/assets/9")).await.unwrap();
+        assert_eq!(t.call_count(), 2);
+    }
+
+    /// The `404` is the error it is: to a first attempt, without [`Client::deleting`], after a
+    /// `429` (which provably did nothing), and when it is not Gitea's JSON.
+    #[tokio::test]
+    async fn a_404_stays_an_error_unless_it_answers_a_retry_after_a_lost_answer() {
+        let path = "/api/v1/repos/o/r/issues/1/assets/9";
+        let cases: [(Vec<Canned>, bool); 4] = [
+            (vec![Canned::json(404, GONE)], true),
+            (vec![Canned::new(502), Canned::json(404, GONE)], false),
+            (vec![Canned::new(429), Canned::json(404, GONE)], true),
+            (vec![Canned::new(502), Canned::html(404, "<h1>Not Found</h1>")], true),
+        ];
+        for (replies, deleting) in cases {
+            let t = Arc::new(FakeTransport::new().on_sequence(Method::DELETE, path, replies));
+            let c = retrying(t);
+            let c = if deleting { c.deleting() } else { c };
+            let e = c.empty(Request::delete("/repos/o/r/issues/1/assets/9")).await.unwrap_err();
+            assert!(e.not_found().is_some(), "{e:?}");
+        }
     }
 
     fn signed() -> Auth {
@@ -4223,6 +4544,27 @@ mod tests {
         let e = c.root_empty(Method::PUT, &path, Body::None, "write:package").await.unwrap_err();
         assert!(e.to_string().contains("--sudo"), "{e}");
         assert!(fake.calls().is_empty());
+    }
+
+    /// The registry `PUT` is sent again after a `429` alone, as its doc says.
+    #[tokio::test]
+    async fn root_empty_is_sent_again_after_a_rate_limit_only() {
+        let path = RootPath::new(["api", "packages", "acme", "generic", "t", "1", "f"]).unwrap();
+        let url = "/api/packages/acme/generic/t/1/f";
+        for (first, calls) in [(Canned::new(429), 2), (Canned::new(503), 1)] {
+            let t = Arc::new(FakeTransport::new().on_sequence(
+                Method::PUT,
+                url,
+                vec![first, Canned::new(201)],
+            ));
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(t.clone())
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .build()
+                .unwrap();
+            let _ = c.root_empty(Method::PUT, &path, Body::None, "write:package").await;
+            assert_eq!(t.call_count(), calls);
+        }
     }
 
     #[tokio::test]

@@ -339,8 +339,12 @@ impl Host {
         }
     }
 
+    /// Delete attachment `id` here. An attachment's id is never reused, so a retry that finds it
+    /// gone, after the first attempt's answer was lost, is the delete done
+    /// ([`gitea_core::http::Client::deleting`]), not a failure.
     pub async fn delete(self, api: &Api, slug: &RepoSlug, id: AttachmentId) -> Result<()> {
         let (o, r) = (&slug.owner, &slug.name);
+        let api = Api::new(api.client().deleting());
         match self {
             Self::Issue(n) => api.issue().delete_issue_attachment(o, r, n.get(), id.get()).await,
             Self::Comment { comment, .. } => {
@@ -602,7 +606,8 @@ async fn download(
             continue;
         }
         let size = u64::try_from(attachment.size).ok();
-        sink.fetch(api, &attachment.browser_download_url, &dest, &attachment.name, size).await?;
+        let named = (gitea_core::error::Resource::Attachment, attachment.name.as_str());
+        sink.fetch(api, &attachment.browser_download_url, &dest, named, size).await?;
     }
     Ok(())
 }
@@ -700,6 +705,57 @@ impl AttachArg {
         upload_names(&self.files, None).map(drop)
     }
 
+    /// Refuse, before anything is written, a file the instance will not take, as its attachment
+    /// settings say (`GET /settings/attachment`): attachments switched off, a file larger than
+    /// its limit, or one whose extension its list of allowed types leaves out. Otherwise the
+    /// issue or comment was made first and its file refused afterwards. A list that names a
+    /// media type (`image/*`) is judged by the file's content, which only the server reads: a
+    /// file is refused for its type only when the list names extensions alone. Nothing is read
+    /// when no file is given, and settings that cannot be read refuse nothing.
+    pub async fn check_instance(&self, api: &Api) -> Result<()> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        // Settings that cannot be read leave the judgement to the upload, which says why.
+        let Ok(settings) = api.settings().get_general_attachment_settings().await else {
+            return Ok(());
+        };
+        if !settings.enabled {
+            return Err(support::usage(
+                "this instance has attachments switched off, so --attachment cannot be used",
+            ));
+        }
+        let allowed: Vec<String> = settings
+            .allowed_types
+            .replace('|', ",")
+            .split(',')
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let by_extension_only = !allowed.is_empty() && allowed.iter().all(|t| t.starts_with('.'));
+        let names = upload_names(&self.files, None)?;
+        for (path, name) in self.files.iter().zip(&names) {
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let limit = u64::try_from(settings.max_size).unwrap_or(0).saturating_mul(1 << 20);
+            if limit > 0 && size > limit {
+                return Err(support::usage(format!(
+                    "{} is larger than the {} MiB this instance takes as an attachment",
+                    path.display(),
+                    settings.max_size
+                )));
+            }
+            let extension = go_extension(name);
+            if by_extension_only && !allowed.contains(&extension) {
+                return Err(support::usage(format!(
+                    "this instance does not take {} as an attachment; it takes {}",
+                    crate::output::table::defang_quoted(name),
+                    crate::output::table::defang_line(&allowed.join(", "))
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a name `host` already has an attachment under, for a host that exists before the
     /// command writes (an edited comment): checked before the edit, as `upload` checks.
     pub fn refuse_taken(&self, host: Host, existing: &[Attachment]) -> Result<()> {
@@ -731,6 +787,13 @@ impl AttachArg {
     }
 }
 
+/// A file name's extension as Gitea's check takes it (Go's `path.Ext`): from its last `.`, the
+/// dot included, lowercased, so `.env` is `.env` and `notes` is none.
+fn go_extension(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.rfind('.').map(|i| base[i..].to_lowercase()).unwrap_or_default()
+}
+
 /// The refusal for a name no attachment of `holder` has, listing what it does have.
 fn known_miss(known: Vec<&str>, name: &str, holder: &Holder<'_>) -> gitea_core::Error {
     Miss::None { known }.into_error(
@@ -752,6 +815,82 @@ mod tests {
     use crate::cmd::support::testing as t;
 
     const ISSUE: &str = "/api/v1/repos/o/r/issues/4/assets";
+
+    /// Bug this prevents: `issue create --attachment notes.exe` (or a file over the limit, or
+    /// with attachments switched off) making the issue and then failing its upload. The
+    /// instance's attachment settings are read first and such a file is refused before anything
+    /// is written.
+    #[test]
+    fn a_file_the_instance_will_not_take_is_refused_before_the_issue_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("notes.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let big = dir.path().join("big.txt");
+        std::fs::write(&big, vec![b'x'; 2 << 20]).unwrap();
+        let exe = exe.display().to_string();
+        let big = big.display().to_string();
+        let settings = |s: &str| {
+            Arc::new(t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/settings/attachment",
+                Canned::json(200, s.to_owned()),
+            ))
+        };
+        let types = r#"{"enabled":true,"allowed_types":".txt,.zip","max_size":1,"max_files":5}"#;
+        let off = r#"{"enabled":false,"allowed_types":"","max_size":4,"max_files":5}"#;
+        for (file, s, said) in [
+            (&exe, types, "does not take \"notes.exe\""),
+            (&big, types, "larger than the 1 MiB"),
+            (&exe, off, "attachments switched off"),
+        ] {
+            let fake = settings(s);
+            let argv =
+                ["issue", "create", "--title", "t", "-b", "", "--attachment", file, "-R", "o/r"];
+            let e = t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains(said), "{said}: {e}");
+            assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET")), "{said}");
+        }
+    }
+
+    /// Bug this prevents: `--attachment .env` refused by an instance that takes `.env`: the
+    /// extension is taken as Gitea takes it, from the last dot.
+    #[test]
+    fn an_extension_is_from_the_last_dot_as_gitea_takes_it() {
+        assert_eq!(super::go_extension(".env"), ".env");
+        assert_eq!(super::go_extension("a.tar.GZ"), ".gz");
+        assert_eq!(super::go_extension("notes"), "");
+        assert_eq!(super::go_extension("dir.d/notes"), "");
+    }
+
+    /// Bug this prevents: a delete whose answer was lost to a `502`, retried, and reported as a
+    /// failure because the retry found the attachment already gone.
+    #[tokio::test]
+    async fn a_retried_delete_that_finds_it_gone_is_done() {
+        use gitea_core::http::{Auth, Client, RetryPolicy};
+        let path = format!("{ISSUE}/3");
+        let gone = r#"{"errors":null,"message":"The target couldn't be found.","url":"x"}"#;
+        let fake = Arc::new(FakeTransport::new().on_sequence(
+            t::method("DELETE"),
+            &path,
+            vec![Canned::new(502), Canned::json(404, gone)],
+        ));
+        let client = Client::builder(t::BASE, Auth::token("t"))
+            .transport(fake.clone())
+            .retry(RetryPolicy {
+                base: std::time::Duration::ZERO,
+                jitter: 0.0,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .unwrap();
+        let api = gitea_client::Api::new(client);
+        let slug = gitea_core::types::RepoSlug::new("o", "r");
+        let host = super::Host::Issue(gitea_core::types::ids::IssueIndex::new(4));
+        host.delete(&api, &slug, gitea_core::types::ids::AttachmentId::new(3)).await.unwrap();
+        assert_eq!(t::calls(&fake, "DELETE", &path).len(), 2);
+    }
     const COMMENT: &str = "/api/v1/repos/o/r/issues/comments/55/assets";
 
     /// Issue 4 with `a.txt` (3) and two `dup.txt` (5, 6); comment 55 on issue 4 with `c.txt`
@@ -1221,6 +1360,28 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().exit_code(), 2);
         assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
+    }
+
+    /// Bug this prevents: a download of an attachment deleted since it was listed reported as
+    /// an endpoint this Gitea does not have. A 404 at a listed file's address is that file gone.
+    #[test]
+    fn a_listed_file_that_is_gone_is_said_to_be_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().display().to_string();
+        let fake = Arc::try_unwrap(forge()).unwrap();
+        let gone = Canned::html(404, "<html>Not found</html>");
+        let fake = Arc::new(t::on(fake, "GET", "/attachments/a", gone));
+        let argv = ["issue", "attachment", "download", "4", "a.txt", "-D", &out, "-R", "o/r"];
+        let e = t::run_argv(&argv, fake, t::checkout).unwrap_err();
+        assert!(
+            matches!(e.kind(), gitea_core::ErrorKind::ResourceNotFound { .. }),
+            "{:?}",
+            e.kind()
+        );
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("endpoint"), "{shown}");
+        assert!(shown.contains("there is no attachment a.txt"), "{shown}");
+        assert!(shown.contains("it was deleted"), "{shown}");
     }
 
     /// An attachment whose URL points outside the instance is not fetched with your token.

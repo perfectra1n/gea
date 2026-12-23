@@ -93,6 +93,22 @@ pub fn date(ts: Option<&Timestamp>, blank: Blank) -> String {
     )
 }
 
+/// A due date's day, `2026-09-12`, or `blank` when absent or unset: the day in the offset the
+/// server wrote it in, else in UTC.
+///
+/// Gitea keeps a due date at 23:59:59 of its day in its own zone and writes it in that zone, so
+/// on a server west of UTC the UTC day of `2026-12-31T23:59:59-05:00` is a day late. Only for a
+/// due date: any other date (a commit's) is its UTC day, as [`date`] gives it.
+pub fn due_date(ts: Option<&Timestamp>, blank: Blank) -> String {
+    set(ts).map_or_else(
+        || blank.as_str().to_owned(),
+        |t| {
+            let zone = t.written_offset().map_or(TimeZone::UTC, TimeZone::fixed);
+            t.as_jiff().to_zoned(zone).strftime("%Y-%m-%d").to_string()
+        },
+    )
+}
+
 /// `2026-09-12 14:03` in `tz`, or `blank` when absent or unset.
 ///
 /// The zone is a parameter so the formatting is testable: a test that went through the system
@@ -247,6 +263,21 @@ fn inline(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: every due date on a server west of UTC shown a day late, since Gitea
+    /// keeps it at 23:59:59 of its day in its own zone and the day was taken in UTC.
+    #[test]
+    fn a_due_date_is_the_day_the_server_wrote() {
+        let at = |text: &str| serde_json::from_str::<Timestamp>(&format!("{text:?}")).unwrap();
+        let west = at("2026-12-31T23:59:59-05:00");
+        assert_eq!(due_date(Some(&west), Blank::EmDash), "2026-12-31");
+        let east = at("2026-12-31T23:59:59+09:00");
+        assert_eq!(due_date(Some(&east), Blank::EmDash), "2026-12-31");
+        let made = Timestamp::from_jiff(west.as_jiff());
+        assert_eq!(due_date(Some(&made), Blank::EmDash), "2027-01-01", "no offset known: UTC");
+        // Any other date (a commit's) stays its UTC day.
+        assert_eq!(date(Some(&west), Blank::EmDash), "2027-01-01");
+    }
 
     /// Found by diffing this against `cmd/repo/view.rs::inline` on the same inputs, after the
     /// two were noticed to disagree. Every row here was wrong before the pairing test.

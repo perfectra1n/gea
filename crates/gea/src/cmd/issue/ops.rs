@@ -142,15 +142,28 @@ fn recover(cx: &Cx, draft: &str) -> gitea_core::error::render::Command {
 struct Draft {
     title: String,
     body: String,
+    /// The labels given with `-l`.
     #[serde(default)]
     labels: Vec<String>,
+    /// An issue template's labels: a `-l` of the same exclusive scope replaces one, and one the
+    /// server drops is not a failure of the create.
+    #[serde(default)]
+    template_labels: Vec<String>,
+    /// Whether the labels came from a draft `--recover` read, not from `-l`.
+    #[serde(skip)]
+    recovered: bool,
+    /// The draft's format: [`DRAFT_FORMAT`] for one this gea writes, `0` for one an older gea
+    /// wrote, which kept a template's labels among `-l`'s.
+    #[serde(default)]
+    format: u32,
     #[serde(default)]
     assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
-    /// The due date to send, already the instant a create sends for its day.
+    /// The due date to set once the issue exists. A draft an older gea saved holds an instant,
+    /// read back as its day.
     #[serde(default)]
-    deadline: Option<gitea_core::types::Timestamp>,
+    deadline: Option<crate::args::DueDay>,
     #[serde(default)]
     issue_ref: Option<IssueRef>,
     /// The project boards to put it on, by id: a title may be renamed, or taken by another
@@ -167,6 +180,9 @@ struct Draft {
     #[serde(default)]
     attachments: Vec<std::path::PathBuf>,
 }
+
+/// The format of a draft this gea writes: since 1, a template's labels are kept apart.
+const DRAFT_FORMAT: u32 = 1;
 
 impl Draft {
     /// The draft `--recover` names, read before anything else so its boards and dependencies
@@ -218,15 +234,31 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         Some(_) | None => attachment::AttachArg { files: a.attach.files.clone() },
     };
     attach.check()?;
+    attach.check_instance(&cx.api).await?;
+    // The ref too, before the editor opens: a typo is refused before any prose is typed.
+    let issue_ref = match a.issue_ref.as_ref().or(saved.as_ref().and_then(|d| d.issue_ref.as_ref()))
+    {
+        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
+        None => None,
+    };
     let mut draft = compose(cx, a, saved).await?;
     // Kept in the draft, so a create that fails saves them for `--recover` too.
     draft.boards = boards.iter().map(meta::Board::id).collect();
     (draft.blocked_by, draft.blocks) = meta::link_numbers(&links);
     draft.attachments =
         attach.files.iter().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())).collect();
-    let body = create_option(cx, &draft).await?;
-    let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
-        Ok(i) => i,
+    // A lookup that fails after the editor closed (a label, a milestone) saves the draft too.
+    let created = match create_option(cx, &draft, issue_ref).await {
+        Ok((body, given)) => cx
+            .api
+            .issue()
+            .create_issue(cx.owner()?, cx.name()?, &body)
+            .await
+            .map(|issue| (issue, body, given)),
+        Err(e) => Err(e),
+    };
+    let (issue, body, given) = match created {
+        Ok(made) => made,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
         Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
@@ -245,6 +277,45 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // with the commands that finish the job, after the issue itself is shown.
     let mut steps =
         FollowUps::new(format!("issue #{} was created", issue.number), cx.carried.clone());
+    // What the create asked of the fields Gitea skips, with a success, for somebody who may not
+    // write to the repository.
+    let asked = shared::Asked {
+        assignees: body
+            .assignees
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| (a, "-a/--assignee")),
+        milestone: body.milestone.map(|id| (id, "-m/--milestone")),
+        // A new issue was in none.
+        milestone_before: Some(0),
+        // `-l`'s alone: a template's label the server drops is a warning below, not a failure.
+        labels: Some((&given[..], "-l/--label")),
+    };
+    asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
+    let from_template: Vec<i64> =
+        body.labels.iter().flatten().copied().filter(|id| !given.contains(id)).collect();
+    if !from_template.is_empty()
+        && from_template.iter().all(|id| issue.labels.iter().all(|l| l.id.get() != *id))
+    {
+        support::warn(
+            "the server did not put the template's labels on the issue: that needs write access \
+             to the repository",
+        );
+    }
+    let mut issue = issue;
+    if let Some(due) = draft.deadline {
+        let n = issue.number;
+        let retry = steps.gea(format_args!("issue edit {n} --deadline {due}"));
+        match meta::set_due(&cx.api, cx.repo()?, n, meta::DueDate::Set(due)).await {
+            Ok(stored) => {
+                issue.due_date = stored;
+                steps.record("set the due date".to_owned(), retry, Ok(()))?;
+            }
+            Err(e) => {
+                steps.record("set the due date".to_owned(), retry, Err(e))?;
+            }
+        }
+    }
     let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
     meta::after_create(&mut steps, at, &issue, meta::Extras { boards: &boards, links: &links })
         .await?;
@@ -292,9 +363,10 @@ async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Dr
         Some(saved) => recovered(a, saved),
         None => Draft {
             labels: a.label.clone(),
+            format: DRAFT_FORMAT,
             assignees: a.assignee.clone(),
             milestone: a.milestone.clone(),
-            deadline: a.deadline.due(),
+            deadline: a.deadline.deadline,
             issue_ref: a.issue_ref.clone(),
             ..Draft::default()
         },
@@ -336,10 +408,11 @@ async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Dr
 /// given now taking precedence over the saved one.
 fn recovered(a: &CreateArgs, saved: Draft) -> Draft {
     Draft {
-        labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
+        labels: if a.label.is_empty() { saved.labels.clone() } else { a.label.clone() },
+        recovered: a.label.is_empty(),
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
-        deadline: a.deadline.due().or(saved.deadline),
+        deadline: a.deadline.deadline.or(saved.deadline),
         issue_ref: a.issue_ref.clone().or(saved.issue_ref),
         // The boards and dependencies are settled before composing; see `create`.
         ..saved
@@ -355,8 +428,9 @@ fn apply_template(draft: &mut Draft, template: gitea_model::IssueTemplate) {
         draft.body = template.content;
     }
     for label in template.labels {
-        if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
-            draft.labels.push(label);
+        let named = |l: &String| crate::cmd::support::resolve::same_name_ci(l, &label);
+        if !draft.labels.iter().any(named) && !draft.template_labels.iter().any(named) {
+            draft.template_labels.push(label);
         }
     }
 }
@@ -383,14 +457,27 @@ fn ensure_title(draft: &mut Draft) -> Result<()> {
 ///
 /// Named labels and a named milestone are resolved before anything is written, so a typo is a
 /// validation error naming the labels that do exist rather than a half-created issue.
-async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssueOption> {
+/// The create's body, and the label ids `-l` gave (the template's are not judged by the answer).
+async fn create_option(
+    cx: &Cx,
+    draft: &Draft,
+    issue_ref: Option<String>,
+) -> Result<(gitea_model::CreateIssueOption, Vec<i64>)> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
     // correctness choice: today a bad label name always beats a bad milestone title because the
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
-    let resolve_labels = support::resolve::label_ids(&cx.api, cx.repo()?, &draft.labels);
+    // A draft an older gea wrote (no format) holds a template's labels among `-l`'s: taken
+    // leniently, the first of each exclusive scope kept.
+    let lenient = draft.recovered && draft.format < DRAFT_FORMAT;
+    let resolve_labels = support::resolve::labels_to_write(
+        &cx.api,
+        cx.repo()?,
+        (&draft.labels, &draft.template_labels),
+        lenient,
+    );
     let resolve_milestone = async {
         match &draft.milestone {
             Some(title) => {
@@ -403,20 +490,28 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssu
     };
     let resolve_assignees = resolve_users(&cx.api, &draft.assignees);
     let resolved = futures::join!(resolve_labels, resolve_milestone, resolve_assignees);
-    let label_ids = resolved.0?;
+    let (given, template, notes) = resolved.0?;
+    for note in &notes {
+        support::note(&cx.term, note);
+    }
     let milestone = resolved.1?;
     let assignees = resolved.2?;
+    let given: Vec<i64> = given.into_iter().map(LabelId::get).collect();
+    let labels = given.iter().copied().chain(template.into_iter().map(LabelId::get)).collect();
 
-    Ok(gitea_model::CreateIssueOption {
+    let option = gitea_model::CreateIssueOption {
         title: draft.title.clone(),
         body: Some(draft.body.clone()),
         assignees: Some(assignees),
-        labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
+        labels: Some(labels),
         milestone: milestone.map(|m| m.get()),
-        due_date: draft.deadline,
-        r#ref: draft.issue_ref.as_ref().map(|r| r.as_str().to_owned()),
+        // Set once the issue exists, through the route that keeps it on its day: see
+        // `meta::set_due`.
+        due_date: None,
+        r#ref: issue_ref,
         ..gitea_model::CreateIssueOption::default()
-    })
+    };
+    Ok((option, given))
 }
 
 /// Save a draft as a new private file in the temporary directory, returning where.
@@ -728,7 +823,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         text.push_str(&format!("Assignees: {}\n", who.join(", ")));
     }
     if let Some(due) = issue.due_date.filter(|t| !t.is_unset()) {
-        text.push_str(&format!("Due: {}\n", support::render::date(Some(&due), Blank::EmDash)));
+        text.push_str(&format!("Due: {}\n", support::render::due_date(Some(&due), Blank::EmDash)));
     }
     if issue.pin_order > 0 {
         text.push_str(&format!("Pinned at position {}\n", issue.pin_order));
@@ -895,11 +990,13 @@ async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let (issue, notes, steps) = apply_edit(cx, a).await?;
+    let (issue, notes, steps, changed) = apply_edit(cx, a).await?;
     for note in &notes {
         support::note(&cx.term, note);
     }
-    emit_issue(cx, &issue, "Updated")?;
+    // "Updated" only for something written: an edit whose every change was refused is shown as
+    // found, with the report of what failed.
+    emit_issue(cx, &issue, if changed { "Updated" } else { "Found" })?;
     steps.finish()
 }
 
@@ -908,43 +1005,40 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 /// and dependencies), each recorded so a failed one is reported with what was done. The notes come
 /// back only once the `PATCH` has gone through, so a failed edit never prints a note about a
 /// change it did not make.
-async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, FollowUps)> {
+async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, FollowUps, bool)> {
     let assignees = validate_edit(a)?;
     // Every board is found before anything is written.
     let (add_boards, remove_boards) = a.projects.find(&cx.api, cx.repo()?).await?;
     let links = a.depends.links();
     meta::check_links(&cx.api, cx.repo()?, &links).await?;
+    // The ref too, before an editor opens: a typo is refused before any text is edited.
+    let issue_ref = match &a.issue_ref.set {
+        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
+        None => a.issue_ref.change(),
+    };
 
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
     // an editor is consumed; the flags below then take the copy already read.
     let mut current = Current::of(a.target.number);
-    if a.editor || !assignees.is_empty() {
+    let labels_given = !a.add_label.is_empty() || !a.remove_label.is_empty();
+    let milestone_given = a.milestone.is_some() || a.remove_milestone;
+    if a.editor || !assignees.is_empty() || labels_given || milestone_given {
         current.get(cx).await?;
     }
 
+    // The milestone, the assignees and the labels are looked up before stdin or an editor is
+    // read, as the boards and the ref are: a typo is refused before any text is typed. The
+    // labels are settled now and written after the `PATCH`.
     let mut patch = IssuePatch::default();
-    edit_text(cx, a, &mut current, &mut patch).await?;
-
-    if let Some(title) = &a.milestone {
-        patch.milestone = Some(
-            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
-                .await?
-                .get(),
-        );
-    }
-    if a.remove_milestone {
-        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the
-        // whole reason this body is a sparse patch.
-        patch.milestone = Some(0);
-    }
-
+    let (milestone, before_milestone) = edited_milestone(cx, a, &mut current).await?;
+    patch.milestone = milestone;
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
-    patch.due = a.deadline.change();
-    patch.r#ref = a.issue_ref.change();
+    patch.r#ref = issue_ref;
+    let (labels, notes) = plan_labels(cx, a, &mut current).await?;
 
-    let (notes, relabelled) = edit_labels(cx, a, &mut current).await?;
+    edit_text(cx, a, &mut current, &mut patch).await?;
 
     let n = a.target.number;
     let mut issue = if patch.is_empty() {
@@ -952,24 +1046,94 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     } else {
         shared::patch_issue(&cx.api, cx.repo()?, n, &patch).await?
     };
-    // A label change is a write too, so an edit of only labels and boards is "updated".
-    let what = match (patch.is_empty(), relabelled) {
-        (true, false) => format!("issue #{n} was found"),
-        (false, _) | (true, true) => format!("issue #{n} was updated"),
+    let what = match patch.is_empty() {
+        true => format!("issue #{n} was found"),
+        false => format!("issue #{n} was updated"),
     };
     let mut steps = FollowUps::new(what, cx.carried.clone());
+    // The labels and the due date, each through its own route (the due date: see
+    // `meta::set_due`), as steps after the `PATCH`: a failed one is reported with what was done,
+    // and the rest still run.
+    let side = shared::SideWrites {
+        labels: labels.as_ref().map(|c| (c, &a.add_label[..], &a.remove_label[..])),
+        due: a.deadline.change(),
+        clear_milestone: false,
+    };
+    let (wrote, _) =
+        shared::side_writes(&cx.api, cx.repo()?, n, "issue", &side, &mut steps).await?;
+    let asked = shared::Asked {
+        assignees: patch.assignees.as_deref().map(|sent| {
+            (sent, assignee_flags(!a.add_assignee.is_empty(), !a.remove_assignee.is_empty()))
+        }),
+        milestone: patch.milestone.map(|id| (id, milestone_flag(id))),
+        milestone_before: before_milestone,
+        labels: None,
+    };
+    asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
         let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
         meta::after_edit(&mut steps, at, &issue, extras).await?;
-        // Neither is in the patch's answer; the issue is read again to show them. A failed read
-        // shows the issue as the `PATCH` answered, and is reported with the steps.
+    }
+    // A step that went through (a label, a due date, a board, a dependency) is an update too.
+    if patch.is_empty() && steps.did_any() {
+        steps.retitle(format!("issue #{n} was updated"));
+    }
+    if wrote || !extras.is_empty() {
+        // None of these is in the patch's answer; the issue is read again to show them. A failed
+        // read shows the issue as the `PATCH` answered, and is reported with the steps.
         match shared::get_issue(&cx.api, cx.repo()?, n).await {
             Ok(read) => issue = read,
             Err(e) => steps.fail(format!("read issue #{n} again to show it"), e)?,
         }
     }
-    Ok((issue, notes, steps))
+    let changed = !patch.is_empty() || steps.did_any();
+    Ok((issue, notes, steps, changed))
+}
+
+/// The assignee flags an edit was given, to name in [`shared::Asked`].
+pub(crate) fn assignee_flags(add: bool, remove: bool) -> &'static str {
+    match (add, remove) {
+        (true, true) => "--add-assignee/--remove-assignee",
+        (false, true) => "--remove-assignee",
+        (true, false) | (false, false) => "--add-assignee",
+    }
+}
+
+/// The milestone flag that sent milestone `id`, to name in [`shared::Asked`].
+pub(crate) fn milestone_flag(id: i64) -> &'static str {
+    if id == 0 { "--remove-milestone" } else { "-m/--milestone" }
+}
+
+/// The milestone an edit sends, if any (`0`: none), and the one the issue was in before it,
+/// read when the milestone changes: an answer in a third one is somebody else's change.
+async fn edited_milestone(
+    cx: &Cx,
+    a: &EditArgs,
+    current: &mut Current,
+) -> Result<(Option<i64>, Option<i64>)> {
+    if a.milestone.is_none() && !a.remove_milestone {
+        return Ok((None, None));
+    }
+    let before = current.get(cx).await?.milestone.as_ref().map_or(0, |m| m.id.get());
+    let sent = match &a.milestone {
+        Some(title) => {
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get()
+        }
+        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the whole
+        // reason this body is a sparse patch; and not to an issue in none already.
+        None if before == 0 => {
+            support::note(
+                &cx.term,
+                &format!("#{} is in no milestone; there is none to clear", a.target.number),
+            );
+            return Ok((None, Some(before)));
+        }
+        None => 0,
+    };
+    Ok((Some(sent), Some(before)))
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
@@ -1057,30 +1221,24 @@ async fn edited_assignees(
     Ok(resolved.apply(who, Compare::IgnoreCase))
 }
 
-/// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
-/// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
-/// resolved before the first write, so a typo in the second name changes nothing. Answers the
-/// notes about the edit, for the caller to print once its last write has gone through, and
-/// whether a label was written.
-async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<(Vec<String>, bool)> {
+/// The `--add-label`/`--remove-label` edit, worked out against the labels the issue carries,
+/// and the notes about it; `None` when no label flag was given. Written by
+/// [`shared::side_writes`] through the label routes: `PUT /labels` would replace the set, which
+/// is exactly the silent data loss `--add-label` exists to avoid. Every name is resolved here,
+/// before the first write, so a typo in the second name changes nothing.
+async fn plan_labels(
+    cx: &Cx,
+    a: &EditArgs,
+    current: &mut Current,
+) -> Result<(Option<support::resolve::LabelChange>, Vec<String>)> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     if labels.is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok((None, Vec::new()));
     }
     let attached = current.get(cx).await?.labels.clone();
     let (change, notes) =
         support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
-    let wrote = !change.add.is_empty() || !change.remove.is_empty();
-    if !change.add.is_empty() {
-        shared::add_labels(cx, a.target.number, &change.add).await?;
-    }
-    for id in change.remove {
-        cx.api
-            .issue()
-            .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
-            .await?;
-    }
-    Ok((notes, wrote))
+    Ok((Some(change), notes))
 }
 
 /// The issue as the server has it now, read at most once and only when a flag needs it.
@@ -2042,10 +2200,33 @@ mod tests {
         let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1"}"#;
         let fake = testing::on(testing::transport(), "POST", ISSUES, Canned::json(201, one));
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", Canned::json(200, one));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/branches/main",
+            Canned::json(200, r#"{"name":"main"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/tags/main",
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "POST",
+            DEADLINE,
+            Canned::json(201, r#"{"due_date":"2026-12-31T23:59:59Z"}"#),
+        );
         Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", Canned::json(200, one)))
     }
 
-    /// The deadline is the end of its UTC day, and the ref goes as typed.
+    const DEADLINE: &str = "/api/v1/repos/o/r/issues/1/deadline";
+
+    /// Bug this prevents: a due date sent in the create as 23:59:59 at UTC+13, which Gitea keeps
+    /// as sent, so a server at UTC showed the issue overdue at 11:00 on its day. The date is set
+    /// once the issue exists, through the deadline route, which moves it to the end of the day
+    /// in the server's own zone. The ref goes as the branch it names.
     #[test]
     fn create_sends_deadline_and_ref() {
         let fake = writable();
@@ -2069,11 +2250,220 @@ mod tests {
         );
         result.unwrap();
         let sent = testing::body(&fake, "POST", ISSUES);
-        assert_eq!(sent["due_date"], "2026-12-31T10:59:59Z", "on the 31st everywhere: {sent}");
-        assert_eq!(sent["ref"], "main", "{sent}");
+        assert!(sent.get("due_date").is_none(), "{sent}");
+        assert_eq!(sent["ref"], "refs/heads/main", "the branch, as Gitea's selector stores it");
+        let due = testing::body(&fake, "POST", DEADLINE);
+        assert_eq!(due, serde_json::json!({"due_date": "2026-12-31T00:00:00Z"}));
     }
 
-    /// `--remove-deadline` sends the clear alone, never a date beside it.
+    /// Bug this prevents: `--ref nope` stored as typed, linking the issue to nothing, and
+    /// `--ref main` stored bare, which Gitea's page links to nowhere. A ref is looked up as a
+    /// branch and a tag before anything is written: neither, or both, is refused.
+    #[test]
+    fn a_ref_must_be_one_branch_or_tag() {
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        for (branch, tag, said) in [
+            (missing(), missing(), "has no branch or tag \"v1\""),
+            (
+                Canned::json(200, r#"{"name":"v1"}"#),
+                Canned::json(200, r#"{"name":"v1"}"#),
+                "--ref refs/tags/v1",
+            ),
+        ] {
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/v1", branch);
+            let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/v1", tag));
+            let argv = ["issue", "edit", "1", "--ref", "v1", "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains(said), "{said}: {e}");
+            assert!(testing::requests(&fake).iter().all(|r| r.starts_with("GET")));
+        }
+        // A tag alone goes as one.
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/v1", missing());
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/tags/v1",
+            Canned::json(200, r#"{"name":"v1"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--ref", "v1", "-R", "o/r"];
+        testing::run_captured(&argv, fake.clone(), testing::checkout).0.unwrap();
+        let sent = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+        assert_eq!(sent, serde_json::json!({"ref": "refs/tags/v1"}));
+    }
+
+    /// A ref that cannot be checked is sent as typed, with a warning, rather than refused: the
+    /// token may not read the code (a 403), or the repository has its code switched off (no
+    /// branch or tag at all). A commit id goes as it is, unchecked.
+    #[test]
+    fn a_ref_that_cannot_be_checked_or_a_commit_goes_as_typed() {
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let denied = || Canned::json(403, r#"{"message":"no"}"#);
+        let off = Canned::json(200, r#"{"full_name":"o/r","has_code":false}"#);
+        for (name, branch, tag, repo) in [
+            ("v1", denied(), denied(), None),
+            ("v1", missing(), missing(), Some(off)),
+            (sha, denied(), denied(), None),
+        ] {
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/branches/{name}"), branch);
+            let fake = testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{name}"), tag);
+            let fake = match repo {
+                Some(repo) => testing::on(fake, "GET", "/api/v1/repos/o/r", repo),
+                None => fake,
+            };
+            let fake = Arc::new(fake);
+            let argv = ["issue", "edit", "1", "--ref", name, "-R", "o/r"];
+            testing::run_captured(&argv, fake.clone(), testing::checkout).0.unwrap();
+            let sent = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+            assert_eq!(sent, serde_json::json!({"ref": name}), "{name}");
+        }
+    }
+
+    /// Bug this prevents: `--ref refs/pull/3/head` refused as no branch or tag, and `--ref
+    /// abc1234`, an abbreviated commit Gitea links too, refused likewise. Another kind of ref goes
+    /// as it is; abbreviated hex is looked up as a commit.
+    #[test]
+    fn another_kind_of_ref_or_a_short_commit_is_taken() {
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        for (name, commit, sent) in [
+            ("refs/pull/3/head", None, Some("refs/pull/3/head")),
+            ("abc1234", Some(Canned::json(200, r#"{"sha":"abc1234def"}"#)), Some("abc1234")),
+            ("abc1234", Some(missing()), None),
+        ] {
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/branches/{name}"), missing());
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{name}"), missing());
+            let fake = match commit {
+                Some(c) => {
+                    testing::on(fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{name}"), c)
+                }
+                None => fake,
+            };
+            let fake = Arc::new(fake);
+            let argv = ["issue", "edit", "1", "--ref", name, "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            match sent {
+                Some(sent) => {
+                    result.unwrap();
+                    let body = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+                    assert_eq!(body, serde_json::json!({"ref": sent}), "{name}");
+                }
+                None => {
+                    let e = result.unwrap_err();
+                    assert!(e.to_string().contains("no branch, tag or commit"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// Bug this prevents: `--ref` with a whole commit id that the repository does not have
+    /// stored unchecked, linking the issue to nothing. It is looked up as a commit too.
+    #[test]
+    fn a_whole_commit_id_is_looked_up() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for (commit, sent) in [
+            (Canned::json(200, format!(r#"{{"sha":"{sha}"}}"#)), true),
+            (
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#,
+                ),
+                false,
+            ),
+        ] {
+            let missing = || {
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#,
+                )
+            };
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/branches/{sha}"), missing());
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{sha}"), missing());
+            let fake = Arc::new(testing::on(
+                fake,
+                "GET",
+                &format!("/api/v1/repos/o/r/git/commits/{sha}"),
+                commit,
+            ));
+            let argv = ["issue", "edit", "1", "--ref", sha, "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            if sent {
+                result.unwrap();
+                let body = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+                assert_eq!(body, serde_json::json!({"ref": sha}));
+            } else {
+                let e = result.unwrap_err();
+                assert!(e.to_string().contains("no branch, tag or commit"), "{e}");
+            }
+        }
+    }
+
+    /// Bug this prevents: a missing ref sent as typed, with a warning that code is switched off,
+    /// on a server whose repository record leaves `has_code` out, which the typed model read as
+    /// off. A missing field is code on: the ref is refused.
+    #[test]
+    fn a_repository_without_has_code_has_code() {
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/v9", missing());
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/tags/v9", missing());
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r",
+            Canned::json(200, r#"{"full_name":"o/r"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--ref", "v9", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("no branch or tag"));
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/issues/1").is_empty());
+    }
+
+    /// A whole-hex `--ref` that is no commit may still be a branch of that name: looked up as
+    /// one before it is refused.
+    #[test]
+    fn a_whole_hex_ref_that_is_no_commit_may_be_a_branch() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake =
+            testing::on(fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{sha}"), missing());
+        let fake = testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/branches/{sha}"),
+            Canned::json(200, format!(r#"{{"name":"{sha}"}}"#)),
+        );
+        let fake =
+            Arc::new(testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{sha}"), missing()));
+        let argv = ["issue", "edit", "1", "--ref", sha, "-R", "o/r"];
+        testing::run_captured(&argv, fake.clone(), testing::checkout).0.unwrap();
+        let body = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+        assert_eq!(body, serde_json::json!({"ref": format!("refs/heads/{sha}")}));
+    }
+
+    /// `--remove-deadline` clears the date through the deadline route, and patches nothing.
     #[test]
     fn edit_remove_deadline_sends_unset_due_date_only() {
         let fake = writable();
@@ -2083,10 +2473,8 @@ mod tests {
             testing::checkout,
         );
         result.unwrap();
-        assert_eq!(
-            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
-            serde_json::json!({"unset_due_date": true})
-        );
+        assert_eq!(testing::body(&fake, "POST", DEADLINE), serde_json::json!({"due_date": null}));
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/issues/1").is_empty());
     }
 
     /// A deadline alone, or a ref alone, is something to change.
@@ -2100,8 +2488,8 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(
-            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
-            serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"})
+            testing::body(&fake, "POST", DEADLINE),
+            serde_json::json!({"due_date": "2026-12-31T00:00:00Z"})
         );
         let (result, _) = testing::run_captured(
             &["issue", "edit", "1", "--remove-ref", "-R", "o/r"],
@@ -2112,6 +2500,370 @@ mod tests {
         let (result, _) =
             testing::run_captured(&["issue", "edit", "1", "-R", "o/r"], fake, testing::checkout);
         assert!(result.unwrap_err().to_string().contains("--remove-deadline"));
+    }
+
+    /// Bug this prevents: an edit whose `PATCH` failed after its labels and due date were
+    /// written, so the failure said nothing of them; and a label refused ending the edit before
+    /// its due date was set. The `PATCH` goes first, then each of the others is a step: a failed
+    /// one is reported with what was done, and the rest still run.
+    #[test]
+    fn the_patch_goes_first_and_a_failed_step_does_not_stop_the_rest() {
+        let labels = |fake: FakeTransport| {
+            testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+            )
+        };
+        // The `PATCH` refused: nothing else is written.
+        let refused = labels(testing::on(
+            testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/issues/1",
+                Canned::json(200, r#"{"number":1,"title":"t1","state":"open"}"#),
+            ),
+            "PATCH",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let refused = Arc::new(refused);
+        let argv = [
+            "issue",
+            "edit",
+            "1",
+            "--title",
+            "New",
+            "--add-label",
+            "bug",
+            "--deadline",
+            "2026-12-31",
+            "-R",
+            "o/r",
+        ];
+        let (result, _) = testing::run_captured(&argv, refused.clone(), testing::checkout);
+        result.unwrap_err();
+        let writes: Vec<_> =
+            testing::requests(&refused).into_iter().filter(|r| r.starts_with("POST")).collect();
+        assert!(writes.is_empty(), "written before a refused PATCH: {writes:?}");
+
+        // A label refused: the due date is still set, and both are reported.
+        let fake = labels(Arc::try_unwrap(writable()).expect("one owner"));
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(403, r#"{"message":"no"}"#),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--add-label", "bug", "--deadline", "2026-12-31", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, retry } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["set the due date"]);
+        assert_eq!(failed[0].0, "add the labels");
+        assert!(retry.iter().any(|r| r.to_string().contains("--add-label bug")), "{retry:?}");
+    }
+
+    /// Bug this prevents: an edit whose label was refused but whose dependency was recorded
+    /// headed "issue #1 was found": the heading follows any step that went through.
+    #[test]
+    fn a_dependency_recorded_beside_a_refused_label_says_updated() {
+        let issue = |n: i64| {
+            Canned::json(
+                200,
+                format!(r#"{{"number":{n},"title":"t{n}","state":"open","labels":[]}}"#),
+            )
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(c, r#"[{"id":2,"name":"bug"}]"#)
+        });
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(403, r#"{"message":"no"}"#),
+        );
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(201, r#"{"number":9}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--add-label", "bug", "--add-blocks", "9"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was updated");
+    }
+
+    /// Bug this prevents: `--add-label bug --remove-label ci` whose `POST` went through and
+    /// whose `DELETE` failed reported as one failed step, the issue shown as found and not read
+    /// again, though `bug` was on it. The add and the removals are steps of their own.
+    #[test]
+    fn a_label_added_before_a_removal_failed_counts_as_written() {
+        let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":4,"name":"ci"}]}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(200, one),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"},{"id":4,"name":"ci"}]"#),
+        );
+        let fake =
+            testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/labels", Canned::json(200, "[]"));
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/issues/1/labels/4",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--add-label", "bug", "--remove-label", "ci", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["add the labels"]);
+        assert_eq!(failed[0].0, r#"remove label "ci""#);
+        assert!(out.contains("Updated issue #1"), "{out}");
+    }
+
+    /// Bug this prevents: `--remove-label a --remove-label b` whose first `DELETE` went through
+    /// and second failed reported as nothing written. Each removal is a step of its own.
+    #[test]
+    fn a_removal_that_went_through_before_one_failed_counts_as_written() {
+        let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":4,"name":"a"},{"id":5,"name":"b"}]}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(200, one),
+        );
+        let fake =
+            testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/1/labels/4", testing::empty());
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/issues/1/labels/5",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--remove-label", "a", "--remove-label", "b", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &[r#"remove label "a""#]);
+        assert_eq!(failed[0].0, r#"remove label "b""#);
+        assert!(out.contains("Updated issue #1"), "{out}");
+    }
+
+    /// Bug this prevents: `issue edit 1 --remove-milestone` on an issue in no milestone sending
+    /// `{"milestone":0}` and saying "Updated". Nothing is sent; it is found, as it was.
+    #[test]
+    fn removing_a_milestone_from_an_issue_in_none_sends_nothing() {
+        let fake = writable();
+        let argv = ["issue", "edit", "1", "--remove-milestone", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/issues/1").is_empty());
+        assert!(out.contains("Found issue #1"), "{out}");
+    }
+
+    /// Bug this prevents: "Updated issue #1" printed over an edit whose only change, a label,
+    /// was refused. Nothing was written: the issue is shown as found, with the report.
+    #[test]
+    fn an_edit_whose_every_change_was_refused_is_not_updated() {
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(403, r#"{"message":"no"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--add-label", "bug", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was found");
+        assert!(!out.contains("Updated"), "{out}");
+        assert!(out.contains("Found issue #1"), "{out}");
+    }
+
+    /// Bug this prevents: `issue create -T bug -l prio/high` refused, or sending both, when the
+    /// template carries `prio/low` of the same exclusive scope: `-l` replaces the template's
+    /// label. And a template's label the server drops for an author without write access failed
+    /// the create: it is a warning, judged apart from `-l`.
+    #[test]
+    fn a_templates_label_gives_way_to_l_and_is_not_judged_by_the_answer() {
+        let labels = r#"[{"id":1,"name":"prio/high","exclusive":true},
+            {"id":2,"name":"prio/low","exclusive":true},{"id":3,"name":"bug"}]"#;
+        let templates = r#"[{"name":"Bug","file_name":"bug.md","title":"","content":"x",
+            "labels":["prio/low","bug"]}]"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(labels),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issue_templates",
+            Canned::json(200, templates),
+        );
+        // The answer carries the `-l` label alone: the template's were dropped.
+        let answer = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":1,"name":"prio/high"}]}"#;
+        let fake = Arc::new(testing::on(fake, "POST", ISSUES, Canned::json(201, answer)));
+        let argv = [
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "-b",
+            "",
+            "-T",
+            "Bug",
+            "-l",
+            "prio/high",
+            "-R",
+            "o/r",
+        ];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        let sent = testing::body(&fake, "POST", ISSUES);
+        assert_eq!(sent["labels"], serde_json::json!([1, 3]), "prio/low gave way to prio/high");
+    }
+
+    /// Bug this prevents: `issue edit -e --ref nope` opening the editor, and the text edited
+    /// there lost to the refusal of the ref afterwards. The ref is looked up first.
+    #[test]
+    fn an_edits_bad_ref_is_refused_before_the_editor_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened");
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/nope", missing());
+        let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/nope", missing()));
+        crate::runtime::testing::configure("editor", &format!("touch {} &&", marker.display()));
+        let argv = ["issue", "edit", "1", "-e", "--ref", "nope", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("no branch or tag"));
+        assert!(!marker.exists(), "the editor opened before the ref was checked");
+    }
+
+    /// Bug this prevents: `issue edit -e -m nope` (or `--add-label nope`) opening the editor,
+    /// and the text edited there lost to the refusal of the name afterwards. Every name is looked
+    /// up first.
+    #[test]
+    fn an_edits_bad_milestone_or_label_is_refused_before_the_editor_opens() {
+        for flags in [&["-m", "nope"][..], &["--add-label", "nope"][..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("opened");
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", "/api/v1/repos/o/r/milestones", testing::one_page("[]"));
+            let fake = Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page("[]"),
+            ));
+            crate::runtime::testing::configure("editor", &format!("touch {} &&", marker.display()));
+            let mut argv = vec!["issue", "edit", "1", "-e", "-R", "o/r"];
+            argv.extend_from_slice(flags);
+            let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+            assert!(result.is_err(), "{flags:?}");
+            assert!(!marker.exists(), "{flags:?}: the editor opened before the name was checked");
+        }
+    }
+
+    /// Bug this prevents: `issue create -e --ref nope` opening the editor, and the prose typed
+    /// there lost to the refusal of the ref afterwards. The ref is looked up first.
+    #[test]
+    fn a_bad_ref_is_refused_before_the_editor_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened");
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
+        let fake =
+            testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/branches/nope", missing());
+        let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/nope", missing()));
+        crate::runtime::testing::configure("editor", &format!("touch {} &&", marker.display()));
+        let argv = ["issue", "create", "-e", "--ref", "nope", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("no branch or tag"));
+        assert!(!marker.exists(), "the editor opened before the ref was checked");
+    }
+
+    /// Bug this prevents: an issue's author without write access told "Updated" when Gitea
+    /// answered the edit with a success having skipped the assignees. The answer is compared
+    /// with what was sent, and a field it does not carry fails the command, naming the flag; a
+    /// milestone cleared and answered as none is no such field.
+    #[test]
+    fn an_edit_whose_assignees_the_server_ignored_fails_naming_the_flag() {
+        let fake = writable();
+        let argv =
+            ["issue", "edit", "1", "--add-assignee", "alice", "--remove-milestone", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "apply --add-assignee");
+        assert!(failed[0].1.reason.contains("needs write access to the repository"), "{failed:?}");
+        assert!(out.contains("#1"), "the issue is still shown: {out}");
+    }
+
+    /// The same for a create: an author without write access gets the issue, without its
+    /// labels, and the command fails naming `-l/--label` once the issue is shown.
+    #[test]
+    fn a_create_whose_labels_the_server_ignored_fails_naming_the_flag() {
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+        ));
+        let argv = ["issue", "create", "--title", "t", "-b", "", "-l", "bug", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was created");
+        assert_eq!(failed[0].0, "apply -l/--label");
+        assert!(out.contains("#1"), "{out}");
     }
 
     /// Bug this prevents: the `--recover` retry printed without the `--login` and `--sudo` the
@@ -2331,6 +3083,73 @@ mod tests {
             writes(&fake),
             [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/assets".to_owned()]
         );
+    }
+
+    /// Bug this prevents: `--recover` of a draft an older gea saved, which kept a template's
+    /// labels among `-l`'s, refused for two of one exclusive scope; and a template carrying two
+    /// of one scope sending both. Either keeps the first of each scope, with a note.
+    #[test]
+    fn exclusive_labels_of_a_template_or_an_old_draft_keep_the_first() {
+        let labels = r#"[{"id":1,"name":"prio/high","exclusive":true},
+            {"id":2,"name":"prio/low","exclusive":true},{"id":3,"name":"bug"}]"#;
+        let answer = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":1,"name":"prio/high"},{"id":3,"name":"bug"}]}"#;
+        let fake = || {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page(labels),
+            );
+            let templates = r#"[{"name":"Bug","file_name":"bug.md","title":"","content":"x",
+                "labels":["prio/high","prio/low","bug"]}]"#;
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/issue_templates",
+                Canned::json(200, templates),
+            );
+            Arc::new(testing::on(fake, "POST", ISSUES, Canned::json(201, answer)))
+        };
+        // A template with two of one scope.
+        let templated = fake();
+        let argv = ["issue", "create", "--title", "t", "-b", "", "-T", "Bug", "-R", "o/r"];
+        testing::run_captured(&argv, templated.clone(), testing::checkout).0.unwrap();
+        assert_eq!(testing::body(&templated, "POST", ISSUES)["labels"], serde_json::json!([1, 3]));
+
+        // An old draft: the template's labels among `labels`, no `template_labels`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        let old = r#"{"title":"t","body":"","labels":["prio/high","prio/low","bug"]}"#;
+        std::fs::write(&path, old).unwrap();
+        let path = path.display().to_string();
+        let recovered = fake();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        testing::run_captured(&argv, recovered.clone(), testing::checkout).0.unwrap();
+        assert_eq!(testing::body(&recovered, "POST", ISSUES)["labels"], serde_json::json!([1, 3]));
+    }
+
+    /// A draft this gea wrote keeps a template's labels apart, so two of its `-l` labels that
+    /// exclude each other are refused as on the command line; only a draft with no format, an
+    /// older gea's, is read leniently.
+    #[test]
+    fn a_current_drafts_labels_are_held_to_the_rule() {
+        let labels = r#"[{"id":1,"name":"prio/high","exclusive":true},
+            {"id":2,"name":"prio/low","exclusive":true}]"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(labels),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        let current = r#"{"title":"t","body":"","labels":["prio/high","prio/low"],"format":1}"#;
+        std::fs::write(&path, current).unwrap();
+        let path = path.display().to_string();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("exclude each other"));
+        assert!(testing::calls(&fake, "POST", ISSUES).is_empty());
     }
 
     /// Issues 1 and 7 with the dependency routes of 1 answering; 8 is missing.
@@ -3319,7 +4138,7 @@ mod tests {
         let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
         let fake = routes(Canned::json(200, patched));
         let mut working = cx(fake, &buf, &globals, Term::piped());
-        let (issue, notes, _) = apply_edit(&mut working, &args).await.expect("edited");
+        let (issue, notes, _, _) = apply_edit(&mut working, &args).await.expect("edited");
         assert_eq!(issue.title, "x");
         assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }

@@ -571,6 +571,22 @@ impl std::fmt::Display for UsedBy {
     }
 }
 
+/// What [`super::state::pulls_from`] found about other repositories, kept across the two
+/// inspections `pr clean` makes (before its local steps, and at the delete), so the fork network
+/// is walked once and what was not looked into is said once.
+#[derive(Debug, Default)]
+pub struct Network {
+    /// `--debug`: say what was not looked into even for a repository that is no fork.
+    pub debug: bool,
+    found: Option<super::state::Elsewhere>,
+}
+
+impl Network {
+    pub fn new(debug: bool) -> Self {
+        Self { debug, found: None }
+    }
+}
+
 /// What [`inspect_remote_head`] found: the head branch may be deleted, or why it stays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inspected {
@@ -588,8 +604,9 @@ pub async fn delete_remote_head(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
+    network: &mut Network,
 ) -> Result<RemoteHead> {
-    match inspect_remote_head(api, slug, pr).await? {
+    match inspect_remote_head(api, slug, pr, network).await? {
         Inspected::Deletable(branch) => delete_inspected(api, slug, branch).await,
         Inspected::Stays(why) => Ok(why),
     }
@@ -613,6 +630,7 @@ pub async fn inspect_remote_head(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
+    network: &mut Network,
 ) -> Result<Inspected> {
     use Inspected::Stays;
     if common::is_agit(pr) {
@@ -640,7 +658,7 @@ pub async fn inspect_remote_head(
         let commits = new_commits(api, slug, &head.sha, &now).await;
         return Ok(Stays(RemoteHead::Moved { branch, now, commits }));
     }
-    let by = in_use_by(api, slug, pr, &branch).await?;
+    let by = in_use_by(api, slug, pr, &branch, network).await?;
     if !by.is_empty() {
         return Ok(Stays(RemoteHead::InUse { branch, slug: slug.clone(), by, rule }));
     }
@@ -653,17 +671,78 @@ pub async fn inspect_remote_head(
 }
 
 /// The other open pull requests that use `branch` of `slug`, which Gitea closes when the branch
-/// is deleted: in `slug`, those based on it and those whose head it is; in the repository `slug`
-/// is a fork of, those whose head it is. A parent the token cannot read is not looked into, and
-/// neither are forks of `slug` (a pull request in a fork whose head is `slug`'s branch is rare,
-/// and finding one would mean reading every fork).
+/// is deleted: in `slug`, those based on it and those whose head it is; elsewhere, those whose
+/// head it is, found by [`super::state::pulls_from`] as `pr close -d` finds them (its parents,
+/// and the forks of those and of `slug`). A parent, or its open pull requests, that could not be
+/// read is the error, as this repository's own are: the branch stays. What else could not be
+/// looked into is a warning, said once, and keeps nothing. The other repositories are read once
+/// per `network`.
 async fn in_use_by(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
+    network: &mut Network,
 ) -> Result<Vec<UsedBy>> {
-    branch_used_by(api, slug, branch, Some(pr.number)).await
+    // Found open, the pull request being cleaned up was reopened since ([`Use::Reopened`]).
+    let this = Some(pr.number);
+    let ours = || async {
+        let mut used = Vec::new();
+        // Pull requests turned off in the repository: listing them is a 404, and none uses it.
+        let open = match open_pull_requests(api, slug).await {
+            Ok(open) => open,
+            Err(e) if e.answered_not_found() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for other in open {
+            let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
+            let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
+                && common::head_is_base(slug, &other);
+            let how = match (based, headed) {
+                _ if Some(other.number) == this => Use::Reopened,
+                (true, _) => Use::Base,
+                (false, true) => Use::Head,
+                (false, false) => continue,
+            };
+            used.push(UsedBy { repo: None, number: other.number, how });
+        }
+        Ok::<_, gitea_core::Error>(used)
+    };
+    let known = network.found.take();
+    let walk = || async move {
+        match known {
+            // The parents again: a pull request may have been opened there meanwhile.
+            Some(found) => (super::state::refresh_parents(api, branch, found).await, false),
+            None => (super::state::pulls_from(api, slug, branch).await, true),
+        }
+    };
+    let (ours, (mut theirs, fresh)) = futures::join!(ours(), walk());
+    if fresh {
+        theirs.tell(network.debug, support::warn);
+    }
+    // A pull request found keeps it; so does a parent that could not be read, as this
+    // repository's own pull requests unread keep it.
+    // Refused as the state it leaves the branch in (exit 1), saying what could not be read and
+    // why: never the read's own error alone, nor a usage error for a parent's odd name.
+    if theirs.from.is_empty()
+        && let Some((what, e)) = theirs.unread_parent.take()
+    {
+        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+            resource: Some(format!("branch {}", crate::output::table::defang_line(branch))),
+            state: Some("not checked across its fork network".to_owned()),
+            server_message: crate::output::table::defang_line(&format!(
+                "kept branch {branch}: {what} ({e})"
+            )),
+        }));
+    }
+    let mut used = ours?;
+    used.extend(theirs.from.iter().map(|(repo, number)| UsedBy {
+        repo: Some(repo.clone()),
+        number: *number,
+        how: Use::Head,
+    }));
+    network.found = Some(theirs);
+    Ok(used)
 }
 
 /// The open pull requests that use `branch` of `slug`: based on it, or with it as their head
@@ -990,6 +1069,12 @@ mod tests {
             "/api/v1/repos/me/fork",
             Canned::json(200, fork),
         );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/up/proj",
+            Canned::json(200, r#"{"id":1,"full_name":"up/proj"}"#),
+        );
         let f =
             testing::on_fn(f, "GET", "/api/v1/repos/me/fork/pulls", |c| testing::paged(c, "[]"));
         let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", move |c| {
@@ -997,7 +1082,9 @@ mod tests {
         });
         let api = testing::api(std::sync::Arc::new(f));
         let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
-        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic").await.unwrap()
+        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic", &mut Network::new(false))
+            .await
+            .unwrap()
     }
 
     /// Bug this prevents: a pull request in the parent repository from the fork's branch went
@@ -1009,6 +1096,44 @@ mod tests {
             r#"[{"number":7,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#,
         )
         .await;
+        assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [7]);
+    }
+
+    /// Bug this prevents: the fork asked for by a name it had before a rename (`me/old`, which
+    /// Gitea redirects to `me/fork`). The parent's pull request from its branch names it
+    /// `me/fork`, so matched by name it went unseen and the branch could be deleted under it.
+    /// Matched by the repository's id: kept.
+    #[tokio::test]
+    async fn a_parent_pull_request_from_a_renamed_forks_branch_keeps_it() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let fork =
+            r#"{"id":9,"full_name":"me/fork","fork":true,"parent":{"id":1,"full_name":"up/proj"}}"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/old",
+            Canned::json(200, fork),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/up/proj",
+            Canned::json(200, r#"{"id":1,"full_name":"up/proj"}"#),
+        );
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/old/pulls", |c| testing::paged(c, "[]"));
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", |c| {
+            testing::paged(
+                c,
+                r#"[{"number":7,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#,
+            )
+        });
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
+        let used =
+            in_use_by(&api, &RepoSlug::new("me", "old"), &pr, "topic", &mut Network::new(false))
+                .await
+                .unwrap();
         assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [7]);
     }
 

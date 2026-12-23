@@ -220,7 +220,7 @@ async fn single(
     // `-i` print the body the user asked for *and* still exit with a classified code. It is
     // also the only exit that can tell us the content type, and layer 1 does not know in
     // advance whether an endpoint answers with JSON, plain text, or a zip file.
-    let resp = rt.client().raw(req.clone()).await?;
+    let resp = crate::cmd::support::client_for(rt.client(), &req).raw(req.clone()).await?;
     if args.verbose {
         trace_response(&resp);
     }

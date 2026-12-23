@@ -15,8 +15,7 @@ use gitea_core::error::{NotFound, Result};
 use gitea_core::types::ids::{IssueIndex, ProjectId};
 use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::Issue;
-use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use super::shared::{self, Change, Direction};
 use crate::args::{DueDay, Refusal};
@@ -28,25 +27,46 @@ use crate::output::Term;
 
 // ------------------------------------------------------------------------------- due date
 
-/// A due-date change: a date, or a clear. Never both: Gitea reads `unset_due_date` first, so a
-/// body carrying both would clear a date the user asked to set.
+/// A due-date change: a date, or a clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DueDate {
     Set(DueDay),
     Clear,
 }
 
-impl Serialize for DueDate {
-    /// `{"due_date": ".."}` or `{"unset_due_date": true}`, to be flattened into a patch body.
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut map = s.serialize_map(Some(1))?;
+impl DueDate {
+    /// The `POST /issues/{n}/deadline` body: the day's [`DueDay::api_form`], or `null` to clear.
+    fn body(self) -> serde_json::Value {
         match self {
-            // Written at the offset Gitea keeps an edited due date on its day from.
-            Self::Set(day) => map.serialize_entry("due_date", &day.edit_form())?,
-            Self::Clear => map.serialize_entry("unset_due_date", &true)?,
+            Self::Set(day) => serde_json::json!({ "due_date": day.api_form() }),
+            Self::Clear => serde_json::json!({ "due_date": null }),
         }
-        map.end()
     }
+}
+
+/// Set or clear the due date of issue or pull request `index`, through
+/// `POST /repos/{owner}/{repo}/issues/{index}/deadline`, and answer the due date as stored.
+///
+/// Not in the issue's or pull request's `PATCH`, nor its create: those keep the instant sent
+/// (or its day in the offset it was written at), and no instant is the end of a day in every
+/// zone, so a server at UTC showed a due date overdue thirteen hours early. This route moves the
+/// day to 23:59:59 in the server's own zone, as Gitea's own page does. It needs write access to
+/// the issues or pull requests, and says so with a 403 rather than ignoring the date.
+pub async fn set_due(
+    api: &Api,
+    slug: &RepoSlug,
+    index: IssueIndex,
+    due: DueDate,
+) -> Result<Option<Timestamp>> {
+    let path = format!(
+        "/repos/{}/{}/issues/{}/deadline",
+        gitea_core::http::encode::seg(&slug.owner)?,
+        gitea_core::http::encode::seg(&slug.name)?,
+        index
+    );
+    let req = gitea_core::http::Request::post(path).json_body(&due.body())?.scope("write:issue");
+    let stored: gitea_model::IssueDeadline = api.client().json(req).await?;
+    Ok(stored.due_date)
 }
 
 /// `--deadline` on `create`.
@@ -55,13 +75,6 @@ pub struct DeadlineArg {
     /// Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
     #[arg(long, value_name = "DATE")]
     pub deadline: Option<DueDay>,
-}
-
-impl DeadlineArg {
-    /// The due date a create sends: the instant on its day everywhere ([`DueDay::instant`]).
-    pub fn due(&self) -> Option<Timestamp> {
-        self.deadline.map(DueDay::instant)
-    }
 }
 
 /// `--deadline` and `--remove-deadline` on `edit`.
@@ -120,6 +133,160 @@ impl FromStr for IssueRef {
 impl fmt::Display for IssueRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The full ref `r` names in `slug`, as the issue's ref is stored: `refs/heads/NAME` for a
+/// branch, `refs/tags/NAME` for a tag, which is what Gitea's own branch selector stores and
+/// what its page links to (a bare name links nowhere). A bare name is looked up as a branch and
+/// as a tag; one that is both is refused with the two forms to choose from, and one that is
+/// neither is refused: Gitea stores whatever it is given, and the issue would point at nothing.
+///
+/// A commit id (40 or 64 hex digits) goes as it is: Gitea links one too. When the lookups
+/// cannot tell (the token may not read the code, a `403`; or the repository has its code switched
+/// off, so neither exists), the ref goes as typed, with a warning.
+pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<String> {
+    let name = r.as_str();
+    let hex = name.bytes().all(|b| b.is_ascii_hexdigit());
+    // A whole commit id is looked up as a commit first; one there is not may still be a branch
+    // or a tag of that name, looked up below.
+    let whole = hex && matches!(name.len(), 40 | 64);
+    if whole && let Some(found) = commit(api, slug, name).await {
+        return Ok(found);
+    }
+    // Another kind of ref (`refs/pull/3/head`, `refs/notes/…`): Gitea stores it, and nothing
+    // here can look it up.
+    if name.starts_with("refs/")
+        && !name.starts_with("refs/heads/")
+        && !name.starts_with("refs/tags/")
+    {
+        return Ok(name.to_owned());
+    }
+    match looked_up(api, slug, name).await {
+        Ok(Some(full)) => Ok(full),
+        // An abbreviated commit id, which Gitea links too: looked up as a commit.
+        Ok(None) if whole => {
+            unchecked_if_no_code(api, slug, name, "has no branch, tag or commit", "one").await
+        }
+        Ok(None) if hex && name.len() >= 7 => match commit(api, slug, name).await {
+            Some(found) => Ok(found),
+            None => {
+                unchecked_if_no_code(api, slug, name, "has no branch, tag or commit", "one").await
+            }
+        },
+        Ok(None) => {
+            unchecked_if_no_code(api, slug, name, "has no branch or tag", "a branch or a tag").await
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                gitea_core::ErrorKind::Forbidden { .. }
+                    | gitea_core::ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            support::warn(&format!(
+                "--ref {} could not be checked ({e}); it is sent as typed",
+                crate::output::table::defang_quoted(name)
+            ));
+            Ok(name.to_owned())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `name`, hex, as a commit of `slug`: `Some(name)` when there is one (Gitea links it), or
+/// when it cannot be looked up (a `403`; sent as typed, with a warning); `None` when there is
+/// none.
+async fn commit(api: &Api, slug: &RepoSlug, name: &str) -> Option<String> {
+    let query = Default::default();
+    match api.repo().get_single_commit(&slug.owner, &slug.name, name, &query).await {
+        Ok(_) => Some(name.to_owned()),
+        Err(e) if e.answered_not_found() => None,
+        Err(e) => {
+            support::warn(&format!(
+                "--ref {} could not be checked as a commit ({e}); it is sent as typed",
+                crate::output::table::defang_quoted(name)
+            ));
+            Some(name.to_owned())
+        }
+    }
+}
+
+/// A ref nothing in `slug` answers to: refused (`{slug} {missing} NAME; --ref names {what}`),
+/// unless the repository has its code switched off, where nothing could, and it is sent as typed
+/// with a warning.
+async fn unchecked_if_no_code(
+    api: &Api,
+    slug: &RepoSlug,
+    name: &str,
+    missing: &str,
+    what: &str,
+) -> Result<String> {
+    let has_code = code_on(api, slug).await;
+    if has_code {
+        return Err(support::usage(format!(
+            "{slug} {missing} {}; --ref names {what}",
+            crate::output::table::defang_quoted(name)
+        )));
+    }
+    support::warn(&format!(
+        "{slug} has its code switched off, so --ref {} could not be checked; it is sent as typed",
+        crate::output::table::defang_quoted(name)
+    ));
+    Ok(name.to_owned())
+}
+
+/// Whether `slug` has its code on, as its own record says: read raw, since a server that leaves
+/// `has_code` out (one before the field) has code, which the typed model would read as off.
+/// A repository that cannot be read is taken to have it.
+async fn code_on(api: &Api, slug: &RepoSlug) -> bool {
+    let path = match (
+        gitea_core::http::encode::seg(&slug.owner),
+        gitea_core::http::encode::seg(&slug.name),
+    ) {
+        (Ok(o), Ok(n)) => format!("/repos/{o}/{n}"),
+        _ => return true,
+    };
+    let read = api.client().json::<serde_json::Value>(gitea_core::http::Request::get(path)).await;
+    read.ok().and_then(|r| r.get("has_code").and_then(serde_json::Value::as_bool)).unwrap_or(true)
+}
+
+/// [`resolve_ref`]'s lookups: the full ref `name` is, `None` for no branch or tag, or a refusal
+/// for one that is both, or a full ref that is not there.
+async fn looked_up(api: &Api, slug: &RepoSlug, name: &str) -> Result<Option<String>> {
+    let (o, n) = (&slug.owner, &slug.name);
+    let is_branch = |b: String| async move {
+        match api.repo().get_branch(o, n, &b).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.answered_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let is_tag = |t: String| async move {
+        match api.repo().get_tag(o, n, &t).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.answered_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    if let Some(branch) = name.strip_prefix("refs/heads/") {
+        return Ok(is_branch(branch.to_owned()).await?.then(|| name.to_owned()));
+    }
+    if let Some(tag) = name.strip_prefix("refs/tags/") {
+        return Ok(is_tag(tag.to_owned()).await?.then(|| name.to_owned()));
+    }
+    match (is_branch(name.to_owned()).await?, is_tag(name.to_owned()).await?) {
+        (true, false) => Ok(Some(format!("refs/heads/{name}"))),
+        (false, true) => Ok(Some(format!("refs/tags/{name}"))),
+        (true, true) => {
+            let name = crate::output::table::defang_line(name);
+            // raw on purpose: `name` is defanged on the line above.
+            Err(support::usage(format!(
+                "{name:?} is a branch and a tag of {slug}; pass --ref refs/heads/{name} or --ref \
+                 refs/tags/{name}"
+            )))
+        }
+        (false, false) => Ok(None),
     }
 }
 
@@ -765,18 +932,16 @@ async fn record_links(
 mod tests {
     use super::*;
 
-    /// Bug this prevents: a body with both fields, which Gitea reads as a clear.
+    /// The deadline route is sent the day at midnight UTC, whose date Gitea moves to the end
+    /// of in its own zone, or `null` to clear it.
     #[test]
-    fn due_date_and_unset_are_never_sent_together() {
+    fn the_deadline_route_takes_the_day_or_null() {
         let day = "2026-12-31".parse::<DueDay>().unwrap();
         assert_eq!(
-            serde_json::to_value(DueDate::Set(day)).unwrap(),
-            serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"})
+            DueDate::Set(day).body(),
+            serde_json::json!({"due_date": "2026-12-31T00:00:00Z"})
         );
-        assert_eq!(
-            serde_json::to_value(DueDate::Clear).unwrap(),
-            serde_json::json!({"unset_due_date": true})
-        );
+        assert_eq!(DueDate::Clear.body(), serde_json::json!({"due_date": null}));
     }
 
     #[test]

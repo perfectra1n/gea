@@ -57,7 +57,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten();
     let by = if args.ignore_sha { Match::Name } else { Match::HeadSha };
-    let here = Here { git: rt.git(), api: &api, term: rt.term(), target: rt.remote_target() };
+    let here = Here {
+        git: rt.git(),
+        api: &api,
+        term: rt.term(),
+        target: rt.remote_target(),
+        debug: rt.is_debug(),
+    };
     tidy(&here, &found, remote.as_deref(), by).await
 }
 
@@ -68,6 +74,8 @@ struct Here<'a> {
     term: &'a Term,
     /// The instance, and the remote URLs that are on it.
     target: RemoteTarget<'a>,
+    /// `--debug`: say what was not looked into even for a repository that is no fork.
+    debug: bool,
 }
 
 /// The local branch, then the head branch on the server, then a fork's remote.
@@ -83,7 +91,7 @@ async fn tidy(
     remote: Option<&str>,
     by: Match,
 ) -> Result<()> {
-    let Here { git, api, term, target } = *here;
+    let Here { git, api, term, target, debug } = *here;
     // The base's fast-forward, done, that left the uncommitted changes in conflict: the answer.
     let mut left_in_conflict: Option<String> = None;
     let host = target.key;
@@ -94,7 +102,9 @@ async fn tidy(
     // Compared with where the pull request was merged, not where `head.sha` (which follows the
     // branch) says it is now: commits pushed since are not the pull request's.
     let found = &cleanup::as_merged(api, found).await?;
-    match cleanup::inspect_remote_head(api, &found.slug, &found.pr).await? {
+    // The fork network is walked once: the delete below inspects again, from what this found.
+    let mut network = cleanup::Network::new(debug);
+    match cleanup::inspect_remote_head(api, &found.slug, &found.pr, &mut network).await? {
         // Only a local branch there is to delete can be the other pull request's.
         Inspected::Stays(RemoteHead::NotOurs) if cleanup::find_local(git, found, by).is_some() => {
             let users = cleanup::fork_head_in_use(api, &found.slug, &found.pr).await?;
@@ -161,7 +171,7 @@ async fn tidy(
     // (Not while a worktree's HEAD is on it.)
     super::checkout::forget_detached(git, n.get());
 
-    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
+    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr, &mut network).await?;
     if let Some(refused) = refusal(&done, host) {
         // It changed since the first look, while the local steps above ran; those stand.
         if matches!(pruned, Some(Pruned::Deleted { .. })) {
@@ -459,7 +469,7 @@ mod tests {
         let host = HostKey::parse("git.example.com").unwrap();
         let term = testing::term();
         let target = RemoteTarget { key: &host, ssh_host: None };
-        let here = Here { git, api: &api, term: &term, target };
+        let here = Here { git, api: &api, term: &term, target, debug: false };
         tidy(&here, found, Some("origin"), by).await
     }
 
@@ -986,13 +996,7 @@ mod tests {
         let fake = testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", move |c| {
             testing::paged(c, theirs)
         });
-        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{HEAD}"}}}}"#);
-        let fake = Arc::new(testing::on(
-            testing::on(fake, "GET", BRANCH, Canned::json(200, branch)),
-            "DELETE",
-            BRANCH,
-            testing::empty(),
-        ));
+        let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
         let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
             .await
             .unwrap_err();
@@ -1001,6 +1005,187 @@ mod tests {
         assert!(!said.contains("retarget"), "a head use is not retargeted: {said}");
         assert!(!said.contains("#31"), "up/r's own topic is another branch: {said}");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// `fake` with `o/r`'s parent `up/r` readable, its forks answered by `forks`, and the head
+    /// branch `topic` there to read and delete.
+    fn in_a_network(
+        fake: gitea_core::http::FakeTransport,
+        forks: Canned,
+    ) -> gitea_core::http::FakeTransport {
+        let root = Canned::json(200, r#"{"full_name":"up/r","forks_count":2}"#);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r", root);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r/forks", forks);
+        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{HEAD}"}}}}"#);
+        let fake = testing::on(fake, "GET", BRANCH, Canned::json(200, branch));
+        testing::on(fake, "DELETE", BRANCH, testing::empty())
+    }
+
+    /// Bug this prevents: `pr clean` deleting a head branch that an open pull request into a
+    /// sibling fork comes from, which Gitea closes with it: only the parent was read.
+    #[tokio::test]
+    async fn a_head_branch_a_sibling_fork_uses_is_kept() {
+        let base = || {
+            let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+                testing::paged(c, "[]")
+            });
+            let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+            let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+            testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", |c| testing::paged(c, "[]"))
+        };
+        let siblings = || testing::one_page(r#"[{"full_name":"o/r"},{"full_name":"o2/r"}]"#);
+        let theirs = r#"[{"number":40,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+        let used = testing::on_fn(base(), "GET", "/api/v1/repos/o2/r/pulls", move |c| {
+            testing::paged(c, theirs)
+        });
+        for (fake, said) in [(in_a_network(used, siblings()), "o2/r#40 (its head) uses it")] {
+            let fake = Arc::new(fake);
+            let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+                .await
+                .unwrap_err();
+            let shown =
+                gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+            assert!(shown.contains(said), "{said}: {shown}");
+            assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "{said}");
+        }
+    }
+
+    /// Bug this prevents: `pr clean` refusing for ever in a fork whose sibling has pull requests
+    /// switched off, or that cannot be read, or in a fork of an upstream with more forks than gea
+    /// reads. A `404` from a sibling's pull requests is none; the rest are a warning. Only a pull
+    /// request found keeps the branch.
+    #[tokio::test]
+    async fn only_a_pull_request_found_elsewhere_keeps_the_branch() {
+        let base = || {
+            let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+                testing::paged(c, "[]")
+            });
+            let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+            let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+            testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", |c| testing::paged(c, "[]"))
+        };
+        let off = testing::on(
+            base(),
+            "GET",
+            "/api/v1/repos/o2/r/pulls",
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
+        );
+        let off =
+            in_a_network(off, testing::one_page(r#"[{"full_name":"o/r"},{"full_name":"o2/r"}]"#));
+        let many: Vec<String> = (0..=crate::cmd::pr::state::NETWORK_REPOS)
+            .map(|i| format!(r#"{{"full_name":"f{i}/r"}}"#))
+            .collect();
+        let crowded = in_a_network(base(), testing::one_page(&format!("[{}]", many.join(","))));
+        let unread = testing::on(
+            base(),
+            "GET",
+            "/api/v1/repos/o2/r/pulls",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let unread = in_a_network(
+            unread,
+            testing::one_page(r#"[{"full_name":"o/r"},{"full_name":"o2/r"}]"#),
+        );
+        for fake in [off, crowded, unread] {
+            let fake = Arc::new(fake);
+            clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+                .await
+                .unwrap();
+            assert_eq!(testing::calls(&fake, "DELETE", BRANCH).len(), 1);
+        }
+    }
+
+    /// Bug this prevents: `pr clean` deleting a head branch when the parent's open pull
+    /// requests, the likely place for one from it, could not be read. That refuses, as this
+    /// repository's own unread do.
+    #[tokio::test]
+    async fn a_parent_whose_pull_requests_cannot_be_read_keeps_the_branch() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/up/r/pulls",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
+        let e = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("kept branch topic"), "{said}");
+        assert!(said.contains("the open pull requests of up/r could not be read"), "{said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// A parent whose name cannot be read refuses with exit 1 too, naming what was not read,
+    /// not as a usage error.
+    #[tokio::test]
+    async fn a_parent_that_cannot_be_named_refuses_with_the_state() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","fork":true,"parent":{"full_name":"no-slash"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{HEAD}"}}}}"#);
+        let fake = Arc::new(testing::on(fake, "GET", BRANCH, Canned::json(200, branch)));
+        let e = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("could not be named"), "{said}");
+    }
+
+    /// `pr clean` inspects the server branch twice (before its local steps, and at the
+    /// delete); the fork network is walked once, its answer kept for the second.
+    #[tokio::test]
+    async fn the_fork_network_is_walked_once() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let fake =
+            testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", |c| testing::paged(c, "[]"));
+        let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
+        clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert_eq!(testing::calls(&fake, "DELETE", BRANCH).len(), 1);
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/up/r/forks").len(), 1);
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/up/r").len(), 1);
+    }
+
+    /// Bug this prevents: a pull request from the branch opened in the parent while `pr clean`
+    /// ran its local steps, missed because the second inspection took the first's answer. The
+    /// parents' open pull requests are read again at the delete; the siblings are not.
+    #[tokio::test]
+    async fn a_pull_request_opened_in_the_parent_meanwhile_keeps_the_branch() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let opened = r#"[{"number":30,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", move |c| {
+            if c.query_param("page").is_some_and(|p| p != "1") {
+                return testing::paged(c, "[]");
+            }
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            testing::paged(c, if n == 0 { "[]" } else { opened })
+        });
+        let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
+        let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("up/r#30"), "{said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/up/r/forks").len(), 1);
     }
 
     /// A protection rule covers the head: Gitea refuses the delete, so the server branch stays

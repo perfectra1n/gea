@@ -180,6 +180,31 @@ pub fn api(rt: &crate::runtime::Runtime) -> gitea_client::Api {
     gitea_client::Api::new(rt.client().clone())
 }
 
+/// The client to send `req` with: the runtime's, or [`Client::once`]'s when repeating `req` after
+/// an answer that was lost could change something else.
+///
+/// That is `DELETE /repos/{owner}/{repo}/milestones/{id}`, whose `{id}` Gitea reads as a title
+/// when no milestone has that id: milestone 7 deleted with its answer lost, the retry deletes
+/// the milestone titled `7`. It is the one route of Gitea's that falls back from an id to a
+/// name (`getMilestoneByIDOrName`); its `GET` and `PATCH` do too, but a read is safe to repeat
+/// and a `PATCH` is never repeated. For `gea raw` and `gea api`, where the path is typed.
+///
+/// [`Client::once`]: gitea_core::http::Client::once
+pub fn client_for(
+    client: &gitea_core::http::Client,
+    req: &gitea_core::http::Request,
+) -> gitea_core::http::Client {
+    if sent_once(req) { client.once() } else { client.clone() }
+}
+
+/// Whether `req` is a `DELETE` of one milestone: see [`client_for`].
+fn sent_once(req: &gitea_core::http::Request) -> bool {
+    let path = req.path.split(['?', '#']).next().unwrap_or_default();
+    let words: Vec<&str> = path.trim_matches('/').split('/').collect();
+    req.method == gitea_core::http::Method::DELETE
+        && matches!(words.as_slice(), ["repos", _, _, "milestones", id] if !id.is_empty())
+}
+
 /// A typed model as a `serde_json::Value`, for the machine path.
 ///
 /// Infallible in practice — every generated model is a plain struct of JSON-representable
@@ -385,6 +410,19 @@ enum Who {
 
 #[cfg(test)]
 mod tests {
+
+    /// Bug this prevents: `gea raw issue delete-milestone --id 7` or `gea api -X DELETE
+    /// repos/o/r/milestones/7` retried after a lost answer, deleting the milestone titled `7`.
+    #[test]
+    fn a_milestone_delete_alone_is_sent_once() {
+        use gitea_core::http::Request;
+        assert!(super::sent_once(&Request::delete("/repos/o/r/milestones/7")));
+        assert!(super::sent_once(&Request::delete("repos/o/r/milestones/v1.0?x=1")));
+        assert!(!super::sent_once(&Request::get("/repos/o/r/milestones/7")));
+        assert!(!super::sent_once(&Request::delete("/repos/o/r/labels/7")));
+        assert!(!super::sent_once(&Request::delete("/repos/o/r/milestones")));
+        assert!(!super::sent_once(&Request::delete("/repos/o/r/issues/1/milestones/7")));
+    }
 
     /// A retry carries the instance and identity flags as typed, quoted, and nothing else.
     #[test]

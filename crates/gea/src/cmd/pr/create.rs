@@ -86,6 +86,9 @@ request; use --force-push after amending or rebasing commits.
 
 Use --title for the title; -t is reserved for output templates.
 
+--deadline is set through the pull request's issue route once it exists, so it needs
+a token with write:issue as well as write:repository.
+
   gea pr create --fill
   gea pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
   gea pr create -e --draft
@@ -613,7 +616,9 @@ async fn classic(
         body: Some(draft.body.clone()),
         base: Some(base.to_owned()),
         head: Some(head.clone()),
-        due_date: args.deadline.due(),
+        // Set once the pull request exists, through the route that keeps it on its day: see
+        // `meta::set_due`.
+        due_date: None,
         // Sent only when asked: the server's default (allowed) is left to the server.
         allow_maintainer_edit: args.no_maintainer_edit.then_some(false),
         ..CreatePullRequestOption::default()
@@ -627,7 +632,10 @@ async fn classic(
     // network delivered first. Unwrapped in the order the requests used to be made in, the
     // command reports exactly what it always reported.
     let resolve_assignees = resolve_users(api, &args.assignee);
-    let resolve_labels = support::resolve::label_ids(api, slug, &args.label);
+    let resolve_labels = async {
+        let written = support::resolve::labels_to_write(api, slug, (&args.label, &[]), false);
+        written.await.map(|(ids, ..)| ids)
+    };
     let resolve_milestone = async {
         match &args.milestone {
             Some(title) => {
@@ -669,9 +677,9 @@ struct After<'a> {
 }
 
 /// What the create request could not carry, written once the pull request exists: its
-/// reviewers, its project boards (the card routes need the pull request's issue id), and, for an
-/// AGit push, which has no field for one, its due date. Each step is recorded in `steps`; a
-/// failure does not stop the rest.
+/// reviewers, its project boards (the card routes need the pull request's issue id), and its due
+/// date, which only the deadline route keeps on its day (`meta::set_due`; an AGit push has no
+/// field for one at all). Each step is recorded in `steps`; a failure does not stop the rest.
 async fn finish(
     rt: &Runtime,
     api: &Api,
@@ -697,24 +705,23 @@ async fn finish(
             }
         }
     }
-    let Some(due) = args.deadline.deadline.filter(|_| args.agit) else {
+    let Some(due) = args.deadline.deadline else {
         return Ok(pr);
     };
-    // The edit form, as `pr edit --deadline` sends it, so it lands on the instant a create's
-    // would have.
-    let body = support::to_value(&meta::DueDate::Set(due))?;
-    let edited = super::state::patch(rt, slug, n.get(), body).await;
+    let mut pr = pr;
     let retry = steps.gea(format_args!("pr edit {n} --deadline {due}"));
-    match edited {
-        Ok(edited) => {
+    let set = meta::set_due(api, slug, n, meta::DueDate::Set(due)).await;
+    let set = set.map_err(|e| shared::needs_issue_scope(e, "pr create", "--deadline"));
+    match set {
+        Ok(stored) => {
+            pr.due_date = stored;
             steps.record("set the due date".to_owned(), retry, Ok(()))?;
-            Ok(edited)
         }
         Err(e) => {
             steps.record("set the due date".to_owned(), retry, Err(e))?;
-            Ok(pr)
         }
     }
+    Ok(pr)
 }
 
 /// The main write, said as done: `pull request #12 was opened`, or with no number when none is
@@ -1054,6 +1061,50 @@ mod tests {
         assert_eq!(url.as_str(), "https://h.example/o/r/compare/main...feat/x");
         let e = compare_url(root(), &slug, "main", "feat/../../../admin").unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
+    }
+
+    /// Bug this prevents: `pr create --deadline 2026-12-31` sent in the create as 23:59:59 at
+    /// UTC+13, which Gitea keeps as sent, overdue at 11:00 on its day on a server at UTC. The
+    /// date is set once the pull request exists, through the deadline route, which moves it to
+    /// the end of the day in the server's zone, and the pull request shown carries it.
+    #[test]
+    fn the_due_date_is_set_through_the_deadline_route_once_it_exists() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing as t;
+
+        let pr = r#"{"id":50,"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5"}"#;
+        let fake = t::on(t::transport(), "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, pr));
+        let deadline = "/api/v1/repos/o/r/issues/5/deadline";
+        let stored = r#"{"due_date":"2026-12-31T23:59:59Z"}"#;
+        let fake = Arc::new(t::on(fake, "POST", deadline, Canned::json(201, stored)));
+        let argv = [
+            "pr",
+            "create",
+            "--title",
+            "t",
+            "-b",
+            "b",
+            "-B",
+            "main",
+            "--deadline",
+            "2026-12-31",
+            "-R",
+            "o/r",
+            "--json",
+            "due_date",
+        ];
+        let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+        result.unwrap();
+        let created = t::body(&fake, "POST", "/api/v1/repos/o/r/pulls");
+        assert!(created.get("due_date").is_none(), "{created}");
+        assert_eq!(
+            t::body(&fake, "POST", deadline),
+            serde_json::json!({"due_date": "2026-12-31T00:00:00Z"})
+        );
+        assert!(out.contains("2026-12-31T23:59:59Z"), "{out}");
     }
 
     /// Bug this prevents: a reviewer request that failed after the pull request was opened ending

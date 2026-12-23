@@ -2634,16 +2634,16 @@ fn a_pull_request_locks_unlocks_and_shows_its_timeline() {
 
 // ---------------------------------------------------------------- fields on create and edit
 
-/// A due date set on create reads back the same as the same date set on edit: Gitea moves an
-/// edited due date to the end of its day in the offset it was written in and stores a created
-/// one as sent, so gea sends a create the instant an edit lands on. `--ref` lands, and
-/// `--remove-deadline` / `--remove-ref` clear.
+/// A due date set on create reads back the same as the same date set on edit, at the end of its
+/// day in the server's zone (UTC in the container), as Gitea's own page sets one: both go
+/// through the deadline route, not a field of the create or the `PATCH`, which keep the instant
+/// sent. `--ref` lands, and `--remove-deadline` / `--remove-ref` clear.
 #[test]
 fn an_issue_deadline_set_on_create_matches_one_set_on_edit() {
     let inst = instance_or_skip!();
     cover!(
         porcelain: ["issue create", "issue edit"],
-        hits: ["issueCreateIssue", "issueEditIssue"]
+        hits: ["issueCreateIssue", "issueEditIssue", "issueEditIssueDeadline"]
     );
     let repo = TestRepo::create_initialized(inst, "deadline");
     let slug = repo.slug();
@@ -2674,11 +2674,8 @@ fn an_issue_deadline_set_on_create_matches_one_set_on_edit() {
 
     let (a, b) = (read_issue(&repo, created), read_issue(&repo, edited));
     assert_eq!(a["due_date"], b["due_date"], "create and edit disagree: {a} / {b}");
-    assert!(
-        a["due_date"].as_str().is_some_and(|d| d.starts_with("2026-12-31")),
-        "the due date did not land on its day: {a}"
-    );
-    assert_eq!(a["ref"], "main", "--ref did not land: {a}");
+    assert_eq!(a["due_date"], "2026-12-31T23:59:59Z", "not the end of its day: {a}");
+    assert_eq!(a["ref"], "refs/heads/main", "--ref did not land as the branch: {a}");
 
     inst.gea([
         "issue",
@@ -2819,10 +2816,15 @@ fn milestone_view_and_bulk_membership() {
     let all: serde_json::Value = serde_json::from_str(&body).expect("a milestone list");
     assert_eq!(count(&all), 1, "--update-existing made a second milestone: {all}");
     assert_eq!(all[0]["description"].as_str().map(str::trim), Some("what 1.0 is for"));
-    assert!(all[0]["due_on"].as_str().is_some_and(|d| d.starts_with("2026-12-31")), "{all}");
+    // The end of the day in the server's zone (UTC in the container), not its midnight: a
+    // milestone due on the 31st is not overdue on the 31st.
+    assert_eq!(all[0]["due_on"], "2026-12-31T23:59:59Z", "{all}");
 
-    inst.gea(["milestone", "create", "0.9", "-s", "closed", "-R", &slug])
+    inst.gea(["milestone", "create", "0.9", "-s", "closed", "-d", "2027-01-15", "-R", &slug])
         .assert_ok("gea milestone create -s closed");
+    let (code, body) = repo.api("GET", "milestones?state=all", None);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#""due_on":"2027-01-15T23:59:59Z""#), "a create's due date: {body}");
     let old = inst
         .gea(["milestone", "view", "0.9", "-R", &slug, "--json", "state"])
         .assert_ok("gea milestone view 0.9")
