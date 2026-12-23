@@ -1436,6 +1436,9 @@ async fn owner_for(
     purpose: Purpose,
 ) -> Result<String> {
     if let Some(o) = explicit {
+        // `--owner` names an owner and no host: in a checkout whose remote could be on either
+        // of two saved instances, the instance in use is a guess, and its `acme` may be another.
+        rt.certain_host(globals, None)?;
         return o.resolve(api).await;
     }
     let (lead, select) = (purpose.lead(), purpose.select());
