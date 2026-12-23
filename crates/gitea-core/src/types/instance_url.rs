@@ -870,10 +870,12 @@ mod tests {
         ];
         let mut out = Vec::new();
         for shape in shapes {
+            for mark in marks {
+                out.push(format!("{mark}{shape}{mark}"));
+            }
             for (i, _) in shape.char_indices().chain([(shape.len(), ' ')]) {
                 for mark in marks {
                     out.push(format!("{}{mark}{}", &shape[..i], &shape[i..]));
-                    out.push(format!("{mark}{shape}{mark}"));
                 }
             }
         }
