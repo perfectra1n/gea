@@ -377,12 +377,20 @@ fn lfs_endpoint(s: &str) -> std::result::Result<CloneUrl, crate::args::Refusal> 
 /// The server failing on, or timing out over, the clone it makes itself: the address may be
 /// reachable from here and not from there. Decided by the error's kind, never its wording.
 ///
-/// A timeout is only this end giving up: the import into `target` may still be running on the
-/// server, and a retry would collide with it, so that is said too.
+/// A timeout once the request was sent is only this end giving up: the import into `target` may
+/// still be running on the server, and a retry would collide with it, so that is said too. A
+/// connect that timed out, or a request cut off while it was sent, reached Gitea as no whole
+/// request, and is left as it is.
 fn with_reachability_hint(e: gitea_core::Error, target: &str) -> gitea_core::Error {
     use gitea_core::ErrorKind as K;
     const REACH: &str = "Gitea clones the URL itself, so it must be reachable from the server";
     match e.kind() {
+        // A connect that timed out sent nothing, and one cut off while sending sent no whole
+        // request: there is no import, and Gitea cloned nothing.
+        K::Timeout {
+            phase: gitea_core::error::Phase::Connect | gitea_core::error::Phase::Send,
+            ..
+        } => e,
         K::Timeout { .. } => e.with_hint(format!(
             "{REACH}; the import may still be running, so check `gea repo view {target}` before \
              retrying"
@@ -639,6 +647,23 @@ mod tests {
         let hint = e.ctx.hint.clone().unwrap_or_default();
         assert!(hint.contains("reachable from the server"), "{hint}");
         assert!(hint.contains("may still be running"), "{hint}");
+        // Bug this prevents: a connect that timed out, which sent nothing, said to have left an
+        // import running.
+        let unsent = gitea_core::Error::new(K::Timeout {
+            host: "h".into(),
+            after: std::time::Duration::from_secs(10),
+            phase: gitea_core::error::Phase::Connect,
+        });
+        let e = with_reachability_hint(unsent, "o/b");
+        assert_eq!(e.ctx.hint, None, "nothing reached the server");
+        // Nor one cut off while the request was being sent: Gitea had no whole request to act on.
+        let cut = gitea_core::Error::new(K::Timeout {
+            host: "h".into(),
+            after: std::time::Duration::from_secs(10),
+            phase: gitea_core::error::Phase::Send,
+        });
+        let e = with_reachability_hint(cut, "o/b");
+        assert_eq!(e.ctx.hint, None, "no whole request reached the server");
         assert!(hint.contains("gea repo view o/b"), "{hint}");
         // No owner given: the repository is the user's own, which a bare name names.
         let mine = MigrateRepoOptions { repo_name: "b".into(), ..MigrateRepoOptions::default() };

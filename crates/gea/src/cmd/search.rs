@@ -1474,6 +1474,38 @@ mod tests {
         assert!(e.to_string().contains("typo"), "{e}");
     }
 
+    /// Labels whose names differ in case alone (`Bug`, `bug`) are one name on MySQL, whose
+    /// collation ignores case, and two elsewhere. The spelling typed exactly is sent, with a
+    /// warning; only labels that share the exact spelling are refused.
+    #[test]
+    fn labels_that_differ_in_case_alone_share_their_name() {
+        let issues = |c: &gitea_core::http::transport::RecordedCall| {
+            assert_eq!(names_in(c, "labels"), ["bug"]);
+            t::paged(c, &serde_json::json!([issue_json(4, &["bug"], None)]).to_string())
+        };
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            t::one_page(r#"[{"id": 1, "name": "Bug"}, {"id": 2, "name": "bug"}]"#),
+        );
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", issues);
+        let argv = ["issue", "list", "-R", "o/r", "-l", "bug", "--json", "number"];
+        let (result, out) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        result.expect("the exact spelling, with a warning");
+        assert!(out.contains("4"), "{out}");
+        // Bug this prevents: two labels of one exact name taken as one.
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            t::one_page(r#"[{"id": 1, "name": "bug"}, {"id": 2, "name": "bug"}]"#),
+        );
+        let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        let e = result.expect_err("a shared name");
+        assert!(e.to_string().contains("ids 1, 2"), "{e}");
+    }
+
     /// Bug this prevents: a label that exists refused on MySQL, whose collation ignores case:
     /// Gitea filtered by `bug` for `-l Bug`, and the first result, carrying `bug`, was taken for
     /// one the filter let through unasked.

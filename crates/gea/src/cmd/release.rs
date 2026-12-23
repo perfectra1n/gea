@@ -473,6 +473,9 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         transfer::check_readable(path)?;
     }
     let names = upload_names(cx, &a.assets, None, &a.tag, true)?;
+    let notes_source =
+        BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES };
+    notes_source.check()?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
@@ -484,11 +487,6 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             .await
             .map_err(|e| unverified_tag(e, cx.repo().ok(), &a.tag))?;
     }
-
-    let mut notes =
-        BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
-            .read(&mut crate::output::tty::stdin())?
-            .unwrap_or_default();
 
     // Gitea makes the release for the tag it already has in another case, `v1` for `V1`. Who
     // may write releases but not read the code cannot be told beforehand; any other failure to
@@ -520,6 +518,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             a.tag
         )));
     }
+
+    // Read once the tag is known to be good: standard input is drained, or an editor opened,
+    // for nothing otherwise.
+    let mut notes = notes_source.read(&mut crate::output::tty::stdin())?.unwrap_or_default();
 
     if a.generate_notes {
         let generated = generate_notes(cx, &a.tag).await?;
@@ -2858,6 +2860,19 @@ mod tests {
         let e = create(&mut c, &create_args("V1.0.0")).await.unwrap_err();
         assert!(e.to_string().contains("the repository has a tag v1.0.0"), "{e}");
         assert!(fake.calls().iter().all(|c| c.method.as_str() != "POST"), "nothing created");
+        // Bug this prevents: a notes file that cannot be read found only once the tags were
+        // listed, where the assets are checked before any request. Standard input (`-F -`) is
+        // read only once the tag is good.
+        let args = CreateArgs {
+            notes: None,
+            notes_file: Some("/nonexistent/gea-notes.md".to_owned()),
+            ..create_args("V1.0.0")
+        };
+        let fake = Arc::new(FakeTransport::new().on(method!("GET"), REFS, refs(&["v1.0.0"])));
+        let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e = create(&mut c, &args).await.unwrap_err();
+        assert!(e.to_string().starts_with("-F/--notes-file /nonexistent/gea-notes.md: "), "{e}");
+        assert!(fake.calls().is_empty(), "nothing asked before the notes file is known readable");
     }
 
     /// Bug this prevents: the check for a tag in another case skipped whenever the tags could

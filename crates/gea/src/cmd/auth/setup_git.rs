@@ -676,6 +676,297 @@ pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
     }
 }
 
+/// Move git's entries for the saved instance `entry` from `from`, the address it moved from, to
+/// its address now, in each file of the scopes `setup-git` writes (the global ones, `~/.gitconfig`
+/// and git's XDG file, and this checkout's) where gea's helper is set for `from`, each by its
+/// own path: the `credential.<from>` section is renamed (`useHttpPath` included), or, where the
+/// file already has a `credential.<to>` section, only gea's own entries move to it (its helper and
+/// `useHttpPath`, never the empty reset, which would turn off the helpers set there before it).
+/// The TLS settings git needs for the new address (`http.<root>.sslCAInfo`, `sslCert`, `sslKey`)
+/// are set there too, as `setup-git` sets them. gea's helper for `from` set anywhere else (the
+/// system's file, a file one of them includes, git's command line), or where git refuses a
+/// write, is said with the command that sets the new address up. Everything is said on stderr.
+pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
+    let (from, to, key) =
+        (from.trim_end_matches('/'), entry.url.trim_end_matches('/'), &entry.name);
+    let dry_run = crate::session::withholding_log().is_some();
+    // As they are printed: a saved address keeps a userinfo gea could not read around.
+    let (shown_from, shown_to) =
+        (gitea_core::http::redact::url(from), gitea_core::http::redact::url(to));
+    let helper = format!("credential.{from}.helper");
+    let setup_git = format!("gea auth setup-git --host {key}");
+    // Every gea helper for `from`, in every file git reads (includes too), with where it is:
+    // its scope too where git can say (`--show-scope` is git 2.26's), its file in any case.
+    let found = match helpers_with_origin(git, &helper) {
+        // git cannot be started: there is no git configuration, and nothing to move.
+        Read::NoGit => return,
+        Read::Failed => None,
+        Read::Found(found) => Some(found),
+    };
+    // One entry a file: a file with two of gea's helpers is moved, or said, once.
+    let Some(found) = found.map(|found| {
+        let mut files: Vec<(String, String)> = Vec::new();
+        for (scope, origin) in found {
+            let origin = same_file(&origin);
+            if !files.iter().any(|(_, o)| *o == origin) {
+                files.push((scope, origin));
+            }
+        }
+        files
+    }) else {
+        support::warn(&format!(
+            "warning: git could not say where its credential helper for {shown_from} is set, so \
+             gea's was not moved to {shown_to}; run `{setup_git}`"
+        ));
+        return;
+    };
+    // The files of the scopes `setup-git` writes, as `--global`/`--local` read them (no include).
+    let mut own: Vec<(String, String)> = global_files()
+        .into_iter()
+        .map(|f| ("global".to_owned(), same_file(&format!("file:{f}"))))
+        .collect();
+    for (scope, flag) in [("global", "--global"), ("local", "--local")] {
+        if let Ok(out) = git.try_run(&["config", flag, "--show-origin", "--get-all", &helper]) {
+            for origin in out.stdout.lines().filter_map(|l| l.split('\t').next()) {
+                let origin = same_file(origin);
+                if !own.iter().any(|(_, o)| *o == origin) {
+                    own.push((scope.to_owned(), origin));
+                }
+            }
+        }
+    }
+    let mut moved: Vec<String> = Vec::new();
+    for (scope, origin) in &own {
+        if moved.contains(origin)
+            || !found.iter().any(|(s, o)| o == origin && (s == scope || s == "unknown"))
+        {
+            continue;
+        }
+        // A path git quotes (one with a tab, a quote or a byte it escapes) is not read back.
+        let Some(path) = origin.strip_prefix("file:").filter(|p| !p.starts_with('"')) else {
+            continue;
+        };
+        moved.push(origin.clone());
+        let what = format!(
+            "gea's credential helper entries for {shown_from} to {shown_to} in {path} (the {scope} \
+             git configuration)"
+        );
+        if dry_run {
+            support::warn(&format!("note: --dry-run: not moving {what}"));
+            continue;
+        }
+        let file = |args: &[&str]| -> std::result::Result<String, String> {
+            let mut argv = vec!["config", "--file", path];
+            argv.extend_from_slice(args);
+            match git.try_run(&argv) {
+                Ok(out) if out.ok => Ok(out.stdout),
+                Ok(out) => {
+                    Err(gitea_core::http::redact::urls_in_text(out.stderr.trim()).into_owned())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        if let Err(why) = move_in_file(&file, from, to) {
+            support::warn(&format!("warning: git could not move {what}: {why}; run `{setup_git}`"));
+            continue;
+        }
+        // The CA and client certificate git needs to reach the new address, as `plan` sets them.
+        let tls = GitTls::for_settings(&entry.settings, Insecure::Verify);
+        let set: Vec<(String, String)> = InstanceRoot::from_instance_url(to)
+            .map(|root| tls.settings_for(&root, true))
+            .unwrap_or_default();
+        let mut written = Vec::new();
+        for (k, v) in &set {
+            match file(&[k, v]) {
+                Ok(_) => written.push(k.clone()),
+                Err(why) => support::warn(&format!(
+                    "warning: git could not set {k} for {shown_to} in {path}: {why}; run \
+                     `{setup_git}`"
+                )),
+            }
+        }
+        let tls_said = match written.is_empty() {
+            true => String::new(),
+            false => format!(", and set {} for it", written.join(", ")),
+        };
+        support::warn(&format!("note: moved {what}{tls_said}"));
+    }
+    for (scope, origin) in found.iter().filter(|(_, o)| !moved.contains(o)) {
+        support::warn(&format!(
+            "warning: gea's credential helper for {shown_from} is set in {origin} (the {scope} \
+             git configuration), which gea does not change there; run `{setup_git}` to set git \
+             up for {shown_to}"
+        ));
+    }
+}
+
+/// The files git reads as its global configuration: `GIT_CONFIG_GLOBAL` when set, else
+/// `~/.gitconfig` and git's XDG file (`$XDG_CONFIG_HOME/git/config`, `~/.config/git/config`
+/// without it), which `--global` alone does not read once `~/.gitconfig` exists.
+fn global_files() -> Vec<String> {
+    let env = common::env();
+    if let Some(file) = env.get("GIT_CONFIG_GLOBAL").filter(|f| !f.is_empty()) {
+        return vec![file];
+    }
+    // Windows has no HOME of its own, unless set; git takes USERPROFILE then.
+    let home = env.get("HOME").filter(|h| !h.is_empty()).or_else(|| {
+        cfg!(windows).then(|| env.get("USERPROFILE")).flatten().filter(|h| !h.is_empty())
+    });
+    let xdg = env
+        .get("XDG_CONFIG_HOME")
+        .filter(|x| !x.is_empty())
+        .or_else(|| home.as_ref().map(|h| format!("{}/.config", h.trim_end_matches('/'))));
+    let mut files = Vec::new();
+    if let Some(home) = &home {
+        files.push(format!("{}/.gitconfig", home.trim_end_matches('/')));
+    }
+    if let Some(xdg) = xdg {
+        files.push(format!("{}/git/config", xdg.trim_end_matches('/')));
+    }
+    files
+}
+
+/// `origin` (`file:<path>`, as `--show-origin` names a file) with each run of `/` in its path one,
+/// as the file system reads it: git names git's XDG file `…//git/config` when
+/// `XDG_CONFIG_HOME` ends with a slash. Anything not a file is as it is.
+fn same_file(origin: &str) -> String {
+    let Some(path) = origin.strip_prefix("file:") else { return origin.to_owned() };
+    let mut out = String::from("file:");
+    for c in path.chars() {
+        if !(c == '/' && out.ends_with('/')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Move `credential.<from>` to `credential.<to>` in one git configuration file, through `file`
+/// (`git config --file <it>` with the arguments given): renamed whole, or, where the file
+/// already has a section for `to` (written so, or with a slash at its end, which git matches as
+/// the same address), gea's own helper (unless there already) and `useHttpPath` alone moved into
+/// it, so the old section's empty reset never comes after the helpers set there. A write that
+/// fails partway takes back what it added, so the file is left as it was found.
+fn move_in_file(
+    file: &dyn Fn(&[&str]) -> std::result::Result<String, String>,
+    from: &str,
+    to: &str,
+) -> std::result::Result<(), String> {
+    let old = format!("credential.{from}");
+    let has_section = |url: &str| {
+        let pattern = format!("^{}\\.", exactly_key(&format!("credential.{url}")));
+        file(&["--get-regexp", &pattern]).is_ok_and(|out| !out.trim().is_empty())
+    };
+    let Some(there) = [to.to_owned(), format!("{to}/")].into_iter().find(|t| has_section(t)) else {
+        return file(&["--rename-section", &old, &format!("credential.{to}")]).map(drop);
+    };
+    let new = format!("credential.{there}");
+    let have = file(&["--get-all", &format!("{new}.helper")]).unwrap_or_default();
+    let mut added: Vec<String> = Vec::new();
+    let undo = |added: &[String]| {
+        for value in added {
+            let _ = file(&["--unset-all", &format!("{new}.helper"), &exactly(value)]);
+        }
+    };
+    let helpers = file(&["--get-all", &format!("{old}.helper")]).unwrap_or_default();
+    for value in helpers.lines().map(str::trim).filter(|v| gea_helper_path(v).is_some()) {
+        if have.lines().any(|h| h.trim() == value) || added.iter().any(|a| a == value) {
+            continue;
+        }
+        if let Err(e) = file(&["--add", &format!("{new}.helper"), value]) {
+            undo(&added);
+            return Err(e);
+        }
+        added.push(value.to_owned());
+    }
+    // git reads the last of several `useHttpPath` values: that one is kept.
+    if let Ok(sent) = file(&["--get-all", &format!("{old}.useHttpPath")]) {
+        if let Some(last) = sent.lines().map(str::trim).rfind(|v| !v.is_empty())
+            && let Err(e) = file(&["--replace-all", &format!("{new}.useHttpPath"), last])
+        {
+            undo(&added);
+            return Err(e);
+        }
+        let _ = file(&["--unset-all", &format!("{old}.useHttpPath")]);
+    }
+    let _ = file(&["--unset-all", &format!("{old}.helper"), ANY_GEA]);
+    Ok(())
+}
+
+/// `key` with what a regular expression reads as special escaped, to match it as written.
+fn exactly_key(key: &str) -> String {
+    let mut out = String::new();
+    for c in key.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Every gea helper `git` reads for `helper` (a `credential.<url>.helper` key), as its scope
+/// (`unknown` for a git older than 2.26, which has no `--show-scope`) and the file it is set in
+/// (`--show-origin`, git 2.8's); none set is an empty list.
+fn helpers_with_origin(git: &dyn GitCtx, helper: &str) -> Read {
+    let mut started = false;
+    let mut read = |args: &[&str]| -> Option<Vec<String>> {
+        let out = git.try_run(args).ok()?;
+        started = true;
+        // `--get-all` exits 1, saying nothing, when the key is not set anywhere.
+        match (out.ok, out.code) {
+            (true, _) => Some(out.stdout.lines().map(str::to_owned).collect()),
+            (false, Some(1)) if out.stderr.trim().is_empty() => Some(Vec::new()),
+            _ => None,
+        }
+    };
+    let found = found_with_origin(&mut read, helper);
+    match found {
+        Some(found) => Read::Found(found),
+        None if started => Read::Failed,
+        None => Read::NoGit,
+    }
+}
+
+/// What [`helpers_with_origin`] read.
+enum Read {
+    /// git could not be started.
+    NoGit,
+    /// git ran, and could say neither where nor what.
+    Failed,
+    /// The helpers, with where each is set.
+    Found(Vec<(String, String)>),
+}
+
+/// [`helpers_with_origin`]'s two reads, through `read`.
+fn found_with_origin(
+    read: &mut dyn FnMut(&[&str]) -> Option<Vec<String>>,
+    helper: &str,
+) -> Option<Vec<(String, String)>> {
+    let gea = |value: &str| gea_helper_path(value.trim()).is_some();
+    if let Some(lines) = read(&["config", "--show-scope", "--show-origin", "--get-all", helper]) {
+        return Some(
+            lines
+                .iter()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(3, '\t');
+                    let (scope, origin, value) = (parts.next()?, parts.next()?, parts.next()?);
+                    gea(value).then(|| (scope.to_owned(), origin.to_owned()))
+                })
+                .collect(),
+        );
+    }
+    let lines = read(&["config", "--show-origin", "--get-all", helper])?;
+    Some(
+        lines
+            .iter()
+            .filter_map(|line| {
+                let (origin, value) = line.split_once('\t')?;
+                gea(value).then(|| ("unknown".to_owned(), origin.to_owned()))
+            })
+            .collect(),
+    )
+}
+
 /// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings;
 /// `paths` are the addresses git must send the path for ([`needing_the_path`]).
 fn plan(entry: &HostEntry, helper: &str, mode: HelperMode, paths: &[String]) -> Vec<Step> {
@@ -1325,5 +1616,189 @@ mod tests {
                 .starts_with("config --local --add credential.https://forge.test.helper !"),
             "{commands:?}"
         );
+    }
+
+    /// What `move_helpers` ran and said, for `git`.
+    fn moved_with(git: &gitea_core::context::git::FakeGit) -> (Vec<Vec<String>>, Vec<String>) {
+        let to = entry("https://git.example");
+        let said = crate::cmd::support::testing::warnings(|| {
+            move_helpers(git, &to, "http://git.example");
+        });
+        let ran = git.actions().into_iter().map(|a| a.argv).collect();
+        (ran, said)
+    }
+
+    const GEA_HELPER: &str = "!/usr/bin/gea auth git-credential";
+
+    /// Bug this prevents: a git older than 2.26, which refuses `--show-scope` (exit 129), taken
+    /// for one with no helper set, so a moved host's helper entries stayed behind unsaid.
+    #[test]
+    fn a_git_without_show_scope_still_has_the_helper_moved() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let global = "file:/home/u/.gitconfig";
+        let git = FakeGit::repo()
+            .with_response(GitOutput::failure(129, "error: unknown option `show-scope'"))
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            // No checkout's file; then the rename goes through.
+            .with_response(GitOutput::failure(1, ""));
+        let (ran, said) = moved_with(&git);
+        let renamed = ran.iter().any(|a| a.iter().any(|w| w == "--rename-section"));
+        assert!(renamed, "{ran:?}\n{said:?}");
+        assert!(said.iter().any(|w| w.contains("moved")), "{said:?}");
+        // And a git that can say nothing of where its helpers are: the command is said.
+        let git = FakeGit::repo()
+            .with_response(GitOutput::failure(129, "error: unknown option `show-scope'"))
+            .with_response(GitOutput::failure(129, "error: unknown option `show-origin'"));
+        let (_, said) = moved_with(&git);
+        assert!(said.iter().any(|w| w.contains("gea auth setup-git --host")), "{said:?}");
+    }
+
+    /// Bug this prevents: a `--rename-section` git refused in the global file left unsaid.
+    #[test]
+    fn a_refused_rename_is_said_with_the_file_and_gits_words() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let global = "file:/home/u/.gitconfig";
+        let git = FakeGit::repo()
+            .with_response(
+                GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
+            )
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            // No checkout's file, no `credential.<to>` section yet (either spelling), and the
+            // rename refused.
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::failure(255, "error: could not lock config file"));
+        let (_, said) = moved_with(&git);
+        let told = said
+            .iter()
+            .any(|w| w.contains("/home/u/.gitconfig") && w.contains("could not lock config file"));
+        assert!(told, "{said:?}");
+    }
+
+    /// Bug this prevents: a TLS setting git refused to write for a moved host's new address
+    /// left unsaid, so git could not reach it and nothing said why.
+    #[test]
+    fn a_refused_tls_setting_is_said_with_gits_words() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let global = "file:/home/u/.gitconfig";
+        let git = FakeGit::repo()
+            .with_response(
+                GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
+            )
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            // No checkout's file, no `credential.<to>` section yet (either spelling), the
+            // rename, a refused write.
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::success())
+            .with_response(GitOutput::failure(255, "error: could not lock config file"));
+        let mut to = entry("https://git.example");
+        let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../gitea-core/tests/fixtures/tls/ca.pem");
+        to.settings.ca_file =
+            Some(gitea_core::config::PemPath::resolve(&ca, std::path::Path::new("/")).unwrap());
+        let said = crate::cmd::support::testing::warnings(|| {
+            move_helpers(&git, &to, "http://git.example");
+        });
+        let told = said.iter().any(|w| {
+            w.contains("sslCAInfo")
+                && w.contains("could not lock config file")
+                && w.contains("gea auth setup-git --host")
+        });
+        assert!(told, "{said:?}");
+    }
+
+    /// Bug this prevents: a move into a section already there that failed partway leaving gea's
+    /// helper added to the new section and still in the old one. What was added is taken back.
+    #[test]
+    fn a_move_that_fails_partway_takes_back_what_it_added() {
+        let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let file = |args: &[&str]| -> std::result::Result<String, String> {
+            calls.borrow_mut().push(args.iter().map(|a| (*a).to_owned()).collect());
+            match args {
+                ["--get-regexp", ..] => Ok("credential.https://h.helper store\n".to_owned()),
+                ["--get-all", key] if key.ends_with(".helper") && key.contains("http://h") => {
+                    Ok(format!("\n{GEA_HELPER}\n"))
+                }
+                ["--get-all", key] if key.ends_with(".helper") => Ok("store\n".to_owned()),
+                ["--get-all", key] if key.ends_with(".useHttpPath") => Ok("true\n".to_owned()),
+                ["--replace-all", ..] => Err("error: could not lock config file".to_owned()),
+                _ => Ok(String::new()),
+            }
+        };
+        let e = move_in_file(&file, "http://h", "https://h").expect_err("refused partway");
+        assert!(e.contains("could not lock"), "{e}");
+        let calls = calls.into_inner();
+        let added = calls.iter().any(|c| c.first().is_some_and(|a| a == "--add"));
+        let taken_back = calls.iter().any(|c| {
+            c.first().is_some_and(|a| a == "--unset-all")
+                && c.get(1).is_some_and(|k| k == "credential.https://h.helper")
+        });
+        assert!(added && taken_back, "{calls:?}");
+    }
+
+    /// Bug this prevents: a warning that gea's helper could not be moved, where git cannot be
+    /// started at all, so there is no git configuration and nothing to move.
+    #[test]
+    fn no_git_at_all_says_nothing() {
+        use gitea_core::context::git::{GitIo, GitOutput, Remote};
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        struct NoGit;
+        impl GitCtx for NoGit {
+            fn exec(&self, _: &[OsString], _: GitIo) -> gitea_core::Result<GitOutput> {
+                Err(gitea_core::Error::new(gitea_core::ErrorKind::Usage(
+                    "git is not installed".into(),
+                )))
+            }
+            fn git_dir(&self) -> gitea_core::Result<Option<PathBuf>> {
+                Ok(None)
+            }
+            fn remotes(&self) -> gitea_core::Result<Vec<Remote>> {
+                Ok(Vec::new())
+            }
+            fn config_get(&self, _: &str) -> gitea_core::Result<Option<String>> {
+                Ok(None)
+            }
+            fn config_get_regexp(&self, _: &str) -> gitea_core::Result<Vec<(String, String)>> {
+                Ok(Vec::new())
+            }
+            fn config_set_local(&self, _: &str, _: &str) -> gitea_core::Result<()> {
+                Ok(())
+            }
+            fn config_unset_local(&self, _: &str) -> gitea_core::Result<()> {
+                Ok(())
+            }
+            fn current_branch(&self) -> gitea_core::Result<Option<String>> {
+                Ok(None)
+            }
+            fn remote_head(&self, _: &str) -> gitea_core::Result<Option<String>> {
+                Ok(None)
+            }
+        }
+        let to = entry("https://git.example");
+        let said = crate::cmd::support::testing::warnings(|| {
+            move_helpers(&NoGit, &to, "http://git.example");
+        });
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Bug this prevents: one warning a gea helper, where a file gea does not write holds two.
+    #[test]
+    fn a_file_with_two_gea_helpers_is_said_once() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let system = "file:/etc/gitconfig";
+        let lines = format!(
+            "system\t{system}\t{GEA_HELPER}\nsystem\t{system}\t!/opt/gea auth git-credential\n"
+        );
+        let git = FakeGit::repo()
+            .with_response(GitOutput::success().with_stdout(lines))
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::failure(1, ""));
+        let (_, said) = moved_with(&git);
+        assert_eq!(said.iter().filter(|w| w.contains("/etc/gitconfig")).count(), 1, "{said:?}");
     }
 }

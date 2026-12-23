@@ -1710,11 +1710,9 @@ fn a_login_with_a_key_another_host_has_names_that_host() {
     assert!(second.contains(&format!(":{port}")), "names the other host: {second}");
 }
 
-/// Bug this prevents: `auth login` at an `http://` address of an instance that moved to https
-/// sending the token over plain http before the redirect, and saving the `http://` address.
-/// fjo's login asks first, with no credential, and logs in at the https address.
-#[test]
-fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
+/// A loopback instance that moved to https: every request answered with a 301 to the same
+/// path over https on the same port. Its address, and each request head it read.
+fn moved_to_https() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("an address");
@@ -1743,6 +1741,15 @@ fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
             );
         }
     });
+    (addr, rx)
+}
+
+/// Bug this prevents: `auth login` at an `http://` address of an instance that moved to https
+/// sending the token over plain http before the redirect, and saving the `http://` address.
+/// fjo's login asks first, with no credential, and logs in at the https address.
+#[test]
+fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
+    let (addr, rx) = moved_to_https();
     let dir = tmp();
     let out = cmd(dir.path())
         .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
@@ -1763,4 +1770,487 @@ fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
             !saved.contains("http://")
         }
     );
+}
+
+/// Bug this prevents: logging in again to a host saved as `http://` sending the token over
+/// plain http, as only a new host's address was asked about first. Any `http://` address is.
+#[test]
+fn a_login_again_at_a_saved_http_host_on_https_sends_no_token_over_http() {
+    let (addr, rx) = moved_to_https();
+    let dir = tmp();
+    let hosts = format!(
+        "[[hosts]]\nname = \"{addr}\"\nurl = \"http://{addr}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"old-token\"\n"
+    );
+    let path = dir.path().join("hosts.toml");
+    std::fs::write(&path, hosts).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    let heads: Vec<String> = rx.try_iter().collect();
+    assert!(!heads.is_empty(), "the instance was never asked");
+    for head in &heads {
+        assert!(!head.contains("sekrit-token"), "the token crossed plain http:\n{head}");
+        assert!(!head.to_ascii_lowercase().contains("authorization"), "{head}");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("https://{addr}")), "{stderr}");
+}
+
+/// A loopback instance on `localhost` that moved to https on the same port: a plain request is
+/// answered with a 301 to its https address, and one over TLS (the test CA's `server.pem`) with
+/// `GET /user`'s reply for `login`. Its port, and each plain request head it read.
+fn moved_to_tls(login: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::{BufRead, BufReader, Write};
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(tls_fixture("server.pem"))
+            .expect("server.pem")
+            .collect::<Result<_, _>>()
+            .expect("certs");
+    let key = PrivateKeyDer::from_pem_file(tls_fixture("server.key")).expect("server.key");
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
+    let config = std::sync::Arc::new(config);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("an address").port();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let mut first = [0u8; 1];
+            if tcp.peek(&mut first).is_err() {
+                continue;
+            }
+            let body = format!(r#"{{"id":1,"login":"{login}"}}"#);
+            if first[0] == 0x16 {
+                let Ok(conn) = rustls::ServerConnection::new(config.clone()) else { continue };
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut reader = BufReader::new(&mut tls);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                continue;
+            }
+            let mut tcp = tcp;
+            let Ok(clone) = tcp.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let (mut head, mut path) = (String::new(), String::new());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+                }
+                head.push_str(&line);
+            }
+            let _ = tx.send(head);
+            let _ = write!(
+                tcp,
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://localhost:{port}{path}\r\n\
+                 Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    });
+    (port, rx)
+}
+
+/// `hosts.toml` in `dir`, at 0600, as `text` writes it.
+fn write_hosts_toml(dir: &Path, text: &str) {
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// A saved `http://` host on `localhost:{port}` with a client certificate and key and the test
+/// CA, logged in to again with a new certificate holding its own key; git's global file in `dir`
+/// has gea's helper for the old address. The login's stderr, and git's `config --file` on that
+/// file.
+fn log_in_again_after_the_move(
+    dir: &Path,
+    port: u16,
+) -> (String, impl Fn(&[&str]) -> String + use<>) {
+    let pem = |f: &str| tls_fixture(f).to_str().unwrap().to_owned();
+    let old = format!("http://localhost:{port}");
+    write_hosts_toml(
+        dir,
+        &format!(
+            "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"{old}\"\nca_file = \"{}\"\n\
+             client_cert = \"{}\"\nclient_key = \"{}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"old-token\"\n",
+            pem("ca.pem"),
+            pem("client.pem"),
+            pem("client.key"),
+        ),
+    );
+    let gitconfig = dir.join("gitconfig");
+    let file = gitconfig.clone();
+    let git = move |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&file)
+            .args(args)
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["--add", &format!("credential.{old}.helper"), ""]);
+    git(&["--add", &format!("credential.{old}.helper"), "!/usr/local/bin/gea auth git-credential"]);
+    let both = dir.join("both.pem");
+    let read = |f: &str| std::fs::read_to_string(tls_fixture(f)).unwrap();
+    std::fs::write(&both, read("server.pem") + &read("server.key")).unwrap();
+    let out = cmd(dir)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "login", "--host", &old, "--with-token", "--client-cert"])
+        .arg(&both)
+        .write_stdin("new-token\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    let saved = std::fs::read_to_string(dir.join("hosts.toml")).unwrap();
+    assert!(saved.contains(&format!("url = \"https://localhost:{port}\"")), "{saved}");
+    (stderr, git)
+}
+
+/// Bug this prevents: the note that a saved host's old client key was cleared lost when it
+/// moved to https, as the login's settings were applied again after the move.
+#[test]
+fn a_saved_host_that_moved_to_https_says_its_client_key_was_cleared() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let (stderr, _) = log_in_again_after_the_move(dir.path(), port);
+    assert!(stderr.contains("client_key cleared"), "{stderr}");
+}
+
+/// Bug this prevents: a saved `http://` host that moved to https left git calling gea for the
+/// old address only, through the `credential.<url>` entries `setup-git` wrote for it.
+#[test]
+fn a_saved_host_that_moved_to_https_takes_its_git_entries_along() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let (stderr, git) = log_in_again_after_the_move(dir.path(), port);
+    assert_eq!(git(&["--get-all", &format!("credential.http://localhost:{port}.helper")]), "");
+    let moved = git(&["--get-all", &format!("credential.https://localhost:{port}.helper")]);
+    assert!(moved.contains("auth git-credential"), "{moved}\n{stderr}");
+    // Bug this prevents: git given gea's helper for the https address, but not the CA and
+    // client certificate it needs to reach it at all.
+    let ssl = git(&["--get-regexp", r"^http\..*\.ssl"]);
+    assert!(ssl.contains(&format!("https://localhost:{port}/.sslcainfo")), "{ssl}\n{stderr}");
+    assert!(ssl.contains("ca.pem") && ssl.contains("both.pem"), "{ssl}");
+}
+
+/// Bug this prevents: gea's helper for a saved host that moved to https set in a file
+/// `setup-git` does not write (one the global file includes), left at the old address with
+/// nothing said. It is left, and the command that sets the new address up is said.
+#[test]
+fn a_helper_gea_does_not_rewrite_is_said_when_its_host_moves() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let included = dir.path().join("included.gitconfig");
+    let old = format!("http://localhost:{port}");
+    let set = |file: &Path, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(file)
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(ok.success());
+    };
+    set(
+        &included,
+        &["--add", &format!("credential.{old}.helper"), "!/opt/gea auth git-credential"],
+    );
+    set(&dir.path().join("gitconfig"), &["include.path", included.to_str().unwrap()]);
+    let (stderr, _) = log_in_again_after_the_move(dir.path(), port);
+    assert!(stderr.contains(&format!("gea auth setup-git --host localhost:{port}")), "{stderr}");
+    let still = std::fs::read_to_string(&included).unwrap();
+    assert!(still.contains(&old), "{still}");
+}
+
+/// Bug this prevents: a saved `http://` host moved to an https address another saved entry is
+/// already at, leaving one instance saved twice under two names.
+#[test]
+fn a_saved_host_is_not_moved_onto_another() {
+    let (port, rx) = moved_to_tls("me");
+    let dir = tmp();
+    let (old, new) = (format!("http://localhost:{port}"), format!("https://localhost:{port}"));
+    write_hosts_toml(
+        dir.path(),
+        &format!(
+            "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"{old}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"a\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"{new}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"b\"\n"
+        ),
+    );
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &old, "--with-token"])
+        .write_stdin("new-token\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("box") && stderr.contains(&format!("localhost:{port}")), "{stderr}");
+    // Bug this prevents: "logging in there" said of a move that was then refused.
+    assert!(!stderr.contains("logging in there"), "{stderr}");
+    for head in rx.try_iter() {
+        assert!(!head.contains("new-token"), "{head}");
+    }
+}
+
+/// Bug this prevents: a saved `http://` host moved to https by naming it over https (`auth login
+/// --host https://NAME`, `config set --host https://NAME`) leaving git calling gea for the old
+/// address only: only a move found by asking the instance took git's entries along.
+#[test]
+fn a_host_moved_to_https_by_name_takes_its_git_entries_along() {
+    let (port, _) = moved_to_tls("me");
+    for how in ["login", "config"] {
+        let dir = tmp();
+        let pem = |f: &str| tls_fixture(f).to_str().unwrap().to_owned();
+        let (old, new) = (format!("http://localhost:{port}"), format!("https://localhost:{port}"));
+        write_hosts_toml(
+            dir.path(),
+            &format!(
+                "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"{old}\"\nca_file = \"{}\"\n\
+                 active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"t\"\n",
+                pem("ca.pem"),
+            ),
+        );
+        let gitconfig = dir.path().join("gitconfig");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["config", "--file"])
+                .arg(&gitconfig)
+                .args(args)
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&[
+            "--add",
+            &format!("credential.{old}.helper"),
+            "!/usr/local/bin/gea auth git-credential",
+        ]);
+        let mut c = cmd(dir.path());
+        c.env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        match how {
+            "login" => {
+                c.args(["auth", "login", "--host", &new, "--with-token"]).write_stdin("t2\n")
+            }
+            _ => c.args(["config", "set", "ca_file", &pem("ca.pem"), "--host", &new]),
+        };
+        let out = c.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{how}: {stderr}");
+        let moved = git(&["--get-all", &format!("credential.{new}.helper")]);
+        assert!(moved.contains("auth git-credential"), "{how}: {moved}\n{stderr}");
+    }
+}
+
+/// Bug this prevents: an `HTTP://` address (the scheme in capitals) not asked whether the
+/// instance moved to https, so the token crossed plain http.
+#[test]
+fn a_login_at_an_http_address_in_capitals_sends_no_token_over_http() {
+    let (addr, rx) = moved_to_https();
+    let dir = tmp();
+    // As typed, and as hosts.toml may save it, written by hand.
+    let _ = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("HTTP://{addr}"), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    write_hosts_toml(
+        dir.path(),
+        &format!(
+            "[[hosts]]\nname = \"{addr}\"\nurl = \"HTTP://{addr}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"old\"\n"
+        ),
+    );
+    let _ = cmd(dir.path())
+        .args(["auth", "login", "--host", &addr.to_string(), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    let heads: Vec<String> = rx.try_iter().collect();
+    assert!(!heads.is_empty(), "the instance was never asked");
+    for head in &heads {
+        assert!(!head.contains("sekrit-token"), "the token crossed plain http:\n{head}");
+    }
+}
+
+/// Bug this prevents: a new `http://` address that moves to an https address another entry is
+/// saved at saved a second time, under a second name.
+#[test]
+fn a_new_host_that_moves_onto_a_saved_one_is_not_saved_twice() {
+    let (addr, _) = moved_to_https();
+    let dir = tmp();
+    write_hosts_toml(
+        dir.path(),
+        &format!(
+            "[[hosts]]\nname = \"box\"\nurl = \"https://{addr}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"b\"\n"
+        ),
+    );
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
+        .write_stdin("t\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("box"), "{stderr}");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert_eq!(saved.matches("[[hosts]]").count(), 1, "{saved}");
+}
+
+/// A saved `http://` host on `localhost:{port}` (the test CA's) logged in to again, which finds
+/// it moved to https; with `env` set for git, `HOME` at `dir`. The login's stderr.
+fn relogin_after_the_move(dir: &Path, port: u16, env: &[(&str, std::path::PathBuf)]) -> String {
+    let ca = tls_fixture("ca.pem").to_str().unwrap().to_owned();
+    write_hosts_toml(
+        dir,
+        &format!(
+            "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"http://localhost:{port}\"\n\
+             ca_file = \"{ca}\"\nactive_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n\
+             token = \"old\"\n"
+        ),
+    );
+    let mut c = cmd(dir);
+    c.env("HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG_GLOBAL");
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let out = c
+        .args(["auth", "login", "--host", &format!("http://localhost:{port}"), "--with-token"])
+        .write_stdin("new\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    stderr
+}
+
+/// `git config --file file args…`, its stdout.
+fn git_file(file: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(file)
+        .args(args)
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Bug this prevents: gea's helper for a moved host set in git's XDG file
+/// (`~/.config/git/config`), read as global but not written by `--global`, marked as moved
+/// though it stayed at the old address.
+#[test]
+fn a_helper_in_gits_xdg_file_is_moved_in_that_file() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("git")).unwrap();
+    let file = xdg.join("git/config");
+    // `--global` writes `~/.gitconfig` once it exists, though it reads both.
+    git_file(&dir.path().join(".gitconfig"), &["user.name", "me"]);
+    let old = format!("credential.http://localhost:{port}.helper");
+    git_file(&file, &["--add", &old, "!/usr/local/bin/gea auth git-credential"]);
+    let stderr = relogin_after_the_move(dir.path(), port, &[("XDG_CONFIG_HOME", xdg.clone())]);
+    let new = format!("credential.https://localhost:{port}.helper");
+    assert!(git_file(&file, &["--get-all", &new]).contains("auth git-credential"), "{stderr}");
+    assert_eq!(git_file(&file, &["--get-all", &old]), "", "{stderr}");
+
+    // Bug this prevents: `XDG_CONFIG_HOME` with a trailing slash, for which git names the file
+    // `…/xdg//git/config`, taken for another file than the one gea knows, and left behind.
+    git_file(&file, &["--remove-section", &format!("credential.https://localhost:{port}")]);
+    git_file(&file, &["--add", &old, "!/usr/local/bin/gea auth git-credential"]);
+    let slashed = std::path::PathBuf::from(format!("{}/", xdg.display()));
+    let stderr = relogin_after_the_move(dir.path(), port, &[("XDG_CONFIG_HOME", slashed)]);
+    assert!(git_file(&file, &["--get-all", &new]).contains("auth git-credential"), "{stderr}");
+    assert_eq!(git_file(&file, &["--get-all", &old]), "", "{stderr}");
+}
+
+/// Bug this prevents: a moved host's `credential.<old>` section renamed after a
+/// `credential.<new>` section already in the file, so its `helper = ""` reset, now later,
+/// turned off the helpers set there. Only gea's own entries move then.
+#[test]
+fn a_moved_helper_does_not_turn_off_one_already_set_for_the_new_address() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let file = dir.path().join("gitconfig");
+    let (old, new) = (
+        format!("credential.http://localhost:{port}.helper"),
+        format!("credential.https://localhost:{port}.helper"),
+    );
+    git_file(&file, &["--add", &new, "store"]);
+    git_file(&file, &["--add", &old, ""]);
+    git_file(&file, &["--add", &old, "!/usr/local/bin/gea auth git-credential"]);
+    let stderr = relogin_after_the_move(dir.path(), port, &[("GIT_CONFIG_GLOBAL", file.clone())]);
+    let helpers: Vec<String> =
+        git_file(&file, &["--get-all", &new]).lines().map(str::to_owned).collect();
+    assert_eq!(helpers.first().map(String::as_str), Some("store"), "{helpers:?}\n{stderr}");
+    assert!(helpers.iter().any(|h| h.contains("auth git-credential")), "{helpers:?}\n{stderr}");
+    assert!(!helpers.iter().skip(1).any(String::is_empty), "a reset after store: {helpers:?}");
+}
+
+/// Bug this prevents: a `credential.<new>/` section (the address with a trailing slash, which git
+/// matches as the same) not found, so the old section was renamed after it, its `helper = ""`
+/// turning off the helpers set there; and gea's helper added again where it was already.
+#[test]
+fn a_section_for_the_new_address_is_found_however_spelled_and_not_doubled() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let file = dir.path().join("gitconfig");
+    let gea = "!/usr/local/bin/gea auth git-credential";
+    let (old, slashed, new) = (
+        format!("credential.http://localhost:{port}.helper"),
+        format!("credential.https://localhost:{port}/.helper"),
+        format!("credential.https://localhost:{port}.helper"),
+    );
+    git_file(&file, &["--add", &slashed, "store"]);
+    git_file(&file, &["--add", &slashed, gea]);
+    git_file(&file, &["--add", &old, ""]);
+    git_file(&file, &["--add", &old, gea]);
+    let stderr = relogin_after_the_move(dir.path(), port, &[("GIT_CONFIG_GLOBAL", file.clone())]);
+    let there: Vec<String> =
+        git_file(&file, &["--get-all", &slashed]).lines().map(str::to_owned).collect();
+    assert_eq!(there, ["store", gea], "{stderr}");
+    // Nothing renamed after it, with its reset.
+    assert_eq!(git_file(&file, &["--get-all", &new]), "", "{stderr}");
+    assert_eq!(git_file(&file, &["--get-all", &old]).matches("gea").count(), 0, "{stderr}");
 }

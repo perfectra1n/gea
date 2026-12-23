@@ -876,9 +876,12 @@ impl Hosts {
         self.dirty = true;
         let pos = match at {
             Some(pos) => {
-                if has_scheme(input, "https") {
+                // Only an entry saved over http moves; one saved over https already stays.
+                if has_scheme(input, "https") && has_scheme(&self.data.hosts[pos].url, "http") {
+                    let https = to_https(&self.data.hosts[pos].url);
+                    self.refuse_a_move_onto_another(&self.data.hosts[pos].name, &https)?;
                     let entry = &mut self.data.hosts[pos];
-                    entry.url = to_https(&entry.url);
+                    entry.url = https;
                 }
                 pos
             }
@@ -898,6 +901,38 @@ impl Hosts {
         Ok(&mut self.data.hosts[pos])
     }
 
+    /// Refuse to move the saved entry `key` to `https` when another entry is saved there
+    /// ([`Hosts::saved_at`]): the two would be one instance saved under two names.
+    pub fn refuse_a_move_onto_another(&self, key: &HostKey, https: &str) -> Result<()> {
+        match self.saved_at(https, key) {
+            // raw on purpose: the names hosts.toml saves, which the user gave
+            Some(other) => Err(usage(format!(
+                "the saved host {key} moves to {}, where the saved host {} already is: log \
+                 in to {} instead, or remove one of them with `gea auth logout --host`",
+                crate::http::redact::url(https),
+                other.name,
+                other.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The saved entry other than `except` at the address `url`, as a URL reads it: the same
+    /// scheme, host and effective port (`https://h:443` is `https://h`), and the same path but
+    /// for a trailing slash. For a host about to move there, which would be saved twice.
+    pub fn saved_at(&self, url: &str, except: &HostKey) -> Option<&HostEntry> {
+        let at = url::Url::parse(url).ok()?;
+        let same = |u: &str| {
+            url::Url::parse(u).is_ok_and(|u| {
+                u.scheme() == at.scheme()
+                    && u.host() == at.host()
+                    && u.port_or_known_default() == at.port_or_known_default()
+                    && u.path().trim_end_matches('/') == at.path().trim_end_matches('/')
+            })
+        };
+        self.data.hosts.iter().find(|h| &h.name != except && same(&h.url))
+    }
+
     /// Moves the saved entry `input` names to https when `input` is written with `https://` and
     /// the entry is saved over http, as `auth login` does for a new login, and nothing else:
     /// `active` and every other entry are left as they are. The address before and after, when
@@ -911,13 +946,18 @@ impl Hosts {
         let Some(name) = self.naming(input)?.map(|h| h.name.clone()) else {
             return Err(self.unknown_host(input));
         };
+        let Some(url) = self.data.hosts.iter().find(|h| h.name == name).map(|h| h.url.clone())
+        else {
+            return Ok(None);
+        };
+        if !has_scheme(&url, "http") {
+            return Ok(None);
+        }
+        let https = to_https(&url);
+        self.refuse_a_move_onto_another(&name, &https)?;
         let Some(entry) = self.data.hosts.iter_mut().find(|h| h.name == name) else {
             return Ok(None);
         };
-        if !has_scheme(&entry.url, "http") {
-            return Ok(None);
-        }
-        let https = to_https(&entry.url);
         let was = std::mem::replace(&mut entry.url, https);
         self.dirty = true;
         Ok(Some((was, entry.url.clone())))
@@ -2753,6 +2793,53 @@ kind = "pat"
             .set("X-A: 1".parse().unwrap());
         let again = h.add_host("git.example.org").unwrap();
         assert!(!again.settings.headers.is_empty());
+    }
+
+    /// Bug this prevents: a saved http entry moved to https by naming it over https (`auth
+    /// login --host https://NAME`, `config set --host https://NAME`) onto an address another
+    /// entry is saved at, one instance saved twice under two names.
+    #[test]
+    fn an_entry_is_not_moved_onto_another_entrys_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"http://git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://git.lan:443\"\n",
+        )
+        .unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let e = h.add_host("https://git.lan").map(|_| ()).expect_err("box is there");
+        assert!(e.to_string().contains("box"), "{e}");
+        let e = h.move_to_https("https://git.lan").expect_err("box is there");
+        assert!(e.to_string().contains("box"), "{e}");
+        let git_lan = HostKey::parse("git.lan").unwrap();
+        assert_eq!(h.get(&git_lan).unwrap().url, "http://git.lan", "nothing moved");
+        // Bug this prevents: an entry already saved over https refused when named over https,
+        // where there is nothing to move.
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"https://git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://git.lan:443\"\n",
+        )
+        .unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        h.add_host("https://box").expect("box is saved over https already");
+        h.add_host("https://git.lan").expect("git.lan is saved over https already");
+        // Bug this prevents: the refusal printing the password a saved address carries.
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"http://me:s3cr3tPw@git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://git.lan\"\n",
+        )
+        .unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let git_lan = HostKey::parse("git.lan").unwrap();
+        let e = h
+            .refuse_a_move_onto_another(&git_lan, "https://me:s3cr3tPw@git.lan")
+            .expect_err("box is there");
+        assert!(!e.to_string().contains("s3cr3tPw"), "{e}");
+        let _ = h.move_to_https("https://git.lan");
     }
 
     fn tls_fixtures() -> &'static Path {

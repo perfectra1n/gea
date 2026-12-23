@@ -283,6 +283,28 @@ async fn a_silent_server_and_a_stopped_upload_are_told_apart() {
     assert_eq!(*phase, Phase::Send);
 }
 
+/// A connect that never completes (a TLS handshake the server never answers) is the connect
+/// failing, `Phase::Connect`, whatever the stall limit: nothing was sent, which is what
+/// `repo migrate` and a retry of a write rely on. (A body the server stops reading is
+/// `Phase::Send`: [`a_silent_server_and_a_stopped_upload_are_told_apart`].)
+#[tokio::test]
+async fn a_connect_that_never_completes_is_a_connect_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = listener.accept().await {
+            held.push(tcp);
+        }
+    });
+    let trusted = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
+    // With a stall limit far shorter than the connect's own: the connect still fails as itself.
+    let timeout = HttpTimeout::after(Duration::from_millis(300));
+    let e = version(port, connection(&trusted, timeout)).await.expect_err("never connected");
+    let ErrorKind::Timeout { phase, .. } = e.kind() else { panic!("{e:?}") };
+    assert_eq!(*phase, Phase::Connect, "{e:?}");
+}
+
 /// A download from `https://localhost:{instance}`, which redirects to `location`, with the
 /// instance's CA and a client certificate configured.
 async fn download_through(location: &'static str) -> gitea_core::Result<()> {

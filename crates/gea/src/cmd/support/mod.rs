@@ -295,6 +295,10 @@ pub fn aside(message: &str) {
 /// Same discarded `writeln!` as `note`, for the same reason: `eprintln!` panics on `EPIPE`; and
 /// made inert as a note is.
 pub fn warn(message: &str) {
+    #[cfg(test)]
+    if testing::warned(message) {
+        return;
+    }
     let _ = writeln!(std::io::stderr(), "{}", crate::output::table::inert(message));
 }
 

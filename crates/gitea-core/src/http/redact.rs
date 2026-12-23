@@ -971,16 +971,33 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 /// that was cut short is masked up to where it ends.
 pub fn secrets_in_json_text(s: &str) -> Cow<'_, str> {
     let mut spans = Vec::new();
-    // The key the next value is under, kept through a list: `"tokens": ["…", "…"]`.
-    let mut key = "";
-    let mut listed = false;
+    // One frame a nesting level: the key its next value is under, and whether it is a list,
+    // whose items are all under the key the list is (`"tokens": ["…", {…}, "…"]`).
+    // The first is the text around any braces (a fragment of a body), and is never closed.
+    let mut frames: Vec<(&str, bool)> = vec![("", false)];
     let mut at = 0;
     while let Some(open) = s[at..].find('"').map(|i| at + i) {
         for b in s[at..open].bytes() {
             match b {
-                b'[' => listed = true,
-                b'{' | b'}' | b']' => (key, listed) = ("", false),
-                b',' if !listed => key = "",
+                b'[' => {
+                    let key = frames.last().map_or("", |f| f.0);
+                    frames.push((key, true));
+                }
+                b'{' => frames.push(("", false)),
+                b'}' | b']' => {
+                    if frames.len() > 1 {
+                        frames.pop();
+                    }
+                    // The value the closed one was is done: an object's next key is to come.
+                    if let Some(top) = frames.last_mut().filter(|f| !f.1) {
+                        top.0 = "";
+                    }
+                }
+                b',' => {
+                    if let Some(top) = frames.last_mut().filter(|f| !f.1) {
+                        top.0 = "";
+                    }
+                }
                 _ => {}
             }
         }
@@ -988,8 +1005,11 @@ pub fn secrets_in_json_text(s: &str) -> Cow<'_, str> {
         let end = json_string_end(s, start);
         let text = &s[start..end];
         at = (end + 1).min(s.len());
+        let key = frames.last().map_or("", |f| f.0);
         if s[at..].trim_start().starts_with(':') {
-            (key, listed) = (text, false);
+            if let Some(top) = frames.last_mut() {
+                top.0 = text;
+            }
         } else if !text.is_empty() && (key.eq_ignore_ascii_case("sha1") || is_sensitive_name(key)) {
             spans.push(start..end);
         }
@@ -1026,6 +1046,21 @@ mod tests {
             ),
             // Cut short in the middle of it.
             (r#"{"token":"abc"#, r#"{"token":"<redacted>"#),
+            // Bug this prevents: a secret in a list after an object in it printed, as the
+            // object's end forgot the list's key.
+            (
+                r#"{"tokens":["a",{"id":1},"SECRET"],"n":"c"}"#,
+                r#"{"tokens":["<redacted>",{"id":1},"<redacted>"],"n":"c"}"#,
+            ),
+            (r#"{"a":{"token":"t"},"b":"x"}"#, r#"{"a":{"token":"<redacted>"},"b":"x"}"#),
+            // Bug this prevents: a key and its value quoted outside any braces (a fragment of a
+            // body, or text around it) left unmasked once the masking kept a frame per level.
+            (r#""token":"abc", "n":"x""#, r#""token":"<redacted>", "n":"x""#),
+            (r#"cut: "sha1": "abc"#, r#"cut: "sha1": "<redacted>"#),
+            (
+                r#"{"token":["x",["y"]],"z":"q"}"#,
+                r#"{"token":["<redacted>",["<redacted>"]],"z":"q"}"#,
+            ),
             (r#"{"token":null,"name":"n","code":404}"#, r#"{"token":null,"name":"n","code":404}"#),
             (r#"{"message":"token is \"expired\""}"#, r#"{"message":"token is \"expired\""}"#),
             ("say \"token\" or \"x\"", "say \"token\" or \"x\""),

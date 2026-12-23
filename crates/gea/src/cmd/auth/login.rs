@@ -197,6 +197,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // name it is saved under: a host already saved under another spelling keeps its name. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
     let saved = setup.hosts.keys().len();
+    // The address of the saved entry the input names, which `add_host` moves to https when the
+    // input names it over https.
+    let named_at = setup.hosts.naming(&host_input)?.map(|h| h.url.clone());
     let (mut key, mut url, mut settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
         (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
@@ -205,22 +208,42 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // any client is built; like everything else here, they reach disk only on success.
     let mut cleared = apply_settings(&mut setup, &key, args)?;
     let mut connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
-    // A new host at an http:// address: asked first, with no credential, whether the instance
+    // An http:// address, new or saved: asked first, with no credential, whether the instance
     // moves to https, so the credential never crosses plain http and the https address is saved.
-    if url.starts_with("http://") && setup.hosts.keys().len() > saved {
+    // A saved host's address before it moved to https, for git's helper entries: named so
+    // here, or found moved below.
+    let mut moved_from: Option<String> = named_at
+        .filter(|was| is_http(was))
+        .filter(|_| url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")));
+    if is_http(&url) {
         let moved = crate::runtime::block_on_value(gitea_core::http::https_address(
             &url,
             &crate::runtime::user_agent(),
             &connection,
         ))?;
         if let Some(https) = moved {
+            let new = setup.hosts.keys().len() > saved;
+            let (moved_key, more) = move_to_https(&mut setup, &key, &https, new, args)?;
             // name on purpose: both are addresses the user or the instance's own redirect gave
-            support::warn(&format!("note: {url} moves to {https}; logging in there"));
-            setup.hosts.remove_host(&key);
-            let entry = setup.hosts.add_host(&https)?;
-            (key, url, settings_url) =
-                (entry.name.clone(), entry.url.clone(), entry.token_settings_url());
-            cleared = apply_settings(&mut setup, &key, args)?;
+            support::warn(&format!(
+                "note: {} moves to {}; logging in there",
+                gitea_core::http::redact::url(&url),
+                gitea_core::http::redact::url(&https)
+            ));
+            key = moved_key;
+            for k in more {
+                if !cleared.contains(&k) {
+                    cleared.push(k);
+                }
+            }
+            let entry = setup
+                .hosts
+                .get(&key)
+                .ok_or_else(|| support::usage(format!("{key} is not saved")))?;
+            if !new {
+                moved_from = Some(url.clone());
+            }
+            (url, settings_url) = (entry.url.clone(), entry.token_settings_url());
             connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
         }
     }
@@ -229,6 +252,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if outcome.is_ok() {
         // Said once the settings are saved, as `config set` says it.
         crate::cmd::config::say_cleared(&key, InstanceKey::ClientCert, &cleared);
+        // git's helper entries for the old address follow it, where `setup-git` wrote them.
+        if let Some(from) = &moved_from
+            && let Ok(saved) = Setup::load()
+            && let Some(entry) = saved.hosts.get(&key)
+        {
+            super::setup_git::move_helpers(crate::runtime::work_dir_git().as_ref(), entry, from);
+        }
         // A new instance on an address another one gea answers git for is told from it by the
         // path alone, which git sends only when asked to: asked now, not at the next push.
         if let Ok(saved) = Setup::load() {
@@ -452,6 +482,49 @@ struct Verified<'a> {
 struct Minted<'a> {
     name: &'a TokenName,
     signed_in_as: &'a str,
+}
+
+/// Whether `url` is an `http://` address, the scheme in any case (`HTTP://`, as hosts.toml may
+/// save it by hand).
+fn is_http(url: &str) -> bool {
+    url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+}
+
+/// Move the login's host `key` to `https`, the address its http one moves to, and say which
+/// settings that cleared ([`apply_settings`]).
+///
+/// A new host is saved at the https address instead, with the login's settings. A saved one keeps
+/// its name, logins and settings (already applied to it), at the https address; one that
+/// another saved entry is already at is refused, as the two would be one instance under two
+/// names.
+fn move_to_https(
+    setup: &mut Setup,
+    key: &HostKey,
+    https: &str,
+    new: bool,
+    args: &Args,
+) -> Result<(HostKey, Vec<InstanceKey>)> {
+    if new {
+        // An address another entry is saved at is that entry, not a second one.
+        if let Some(other) = setup.hosts.saved_at(https, key) {
+            let other = other.name.clone();
+            // raw on purpose: the names hosts.toml saves, which the user gave
+            return Err(support::usage(format!(
+                "{key} moves to {}, where the saved host {other} is: log in to {other} \
+                 instead (`gea auth login --host {other}`)",
+                gitea_core::http::redact::url(https)
+            )));
+        }
+        setup.hosts.remove_host(key);
+        let moved = setup.hosts.add_host(https)?.name.clone();
+        let cleared = apply_settings(setup, &moved, args)?;
+        return Ok((moved, cleared));
+    }
+    setup.hosts.refuse_a_move_onto_another(key, https)?;
+    if let Some(entry) = setup.hosts.get_mut(key) {
+        entry.url = https.to_owned();
+    }
+    Ok((key.clone(), Vec::new()))
 }
 
 /// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
@@ -733,6 +806,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--with-token"), "{e}");
+    }
+
+    /// Bug this prevents: a saved host moved onto an address another entry is saved at, but
+    /// spelled another way (`https://git.lan:443` for `https://git.lan`), as the two addresses
+    /// were compared as text.
+    #[test]
+    fn a_move_onto_another_spelling_of_a_saved_address_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"http://git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://GIT.lan:443/\"\n",
+        )
+        .unwrap();
+        let mut setup = Setup {
+            config: gitea_core::config::Config::empty_at(dir.path()),
+            hosts: gitea_core::config::Hosts::load_at(&path).unwrap(),
+        };
+        let args = Args {
+            with_token: true,
+            token: None,
+            insecure_storage: false,
+            scopes: Vec::new(),
+            web: false,
+            with_password: false,
+            create_token: false,
+            token_name: None,
+            ssh_key: None,
+            ssh_agent_key: None,
+            no_browser: false,
+            client_id: None,
+            timeout: 120,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
+            headers: Vec::new(),
+        };
+        let key = HostKey::parse("git.lan").unwrap();
+        let e = move_to_https(&mut setup, &key, "https://git.lan", false, &args)
+            .expect_err("box is already there");
+        assert!(e.to_string().contains("box"), "{e}");
     }
 
     /// Gitea's scopes are not GitHub's, and the suggested set must be spelled in Gitea's

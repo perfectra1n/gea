@@ -762,17 +762,33 @@ pub async fn listed_label_names(
             pick(&repo, name, label_name, Matching::IgnoreCase).ok().map(|l| l.name.clone())
         });
         if let Some(spelled) = spelled {
-            let shared: Vec<String> =
+            let exact: Vec<String> =
                 repo.iter().filter(|l| l.name == spelled).map(|l| l.id.to_string()).collect();
-            if let [_, _, ..] = shared.as_slice() {
+            if let [_, _, ..] = exact.as_slice() {
                 // raw on purpose: the name the user typed, quoted
                 return Err(usage(format!(
                     "{spelled:?} is the name of {} labels of {slug} (ids {}), and Gitea lists \
                      only the issues that carry every label of a name, which it takes by name \
                      alone: rename all but one of them to filter by it",
-                    shared.len(),
-                    shared.join(", ")
+                    exact.len(),
+                    exact.join(", ")
                 )));
+            }
+            // Names that differ in case alone are one on MySQL, whose collation ignores case,
+            // and two elsewhere: the one typed is sent, and the others named.
+            let twins: Vec<String> = repo
+                .iter()
+                .filter(|l| l.name != spelled && same_name_ci(&l.name, &spelled))
+                // raw on purpose: quoted, and `warn` makes its line inert
+                .map(|l| format!("{:?}", l.name))
+                .collect();
+            if !twins.is_empty() {
+                // raw on purpose: names the repository holds, quoted
+                super::warn(&format!(
+                    "warning: on MySQL Gitea also matches {} for the label {spelled:?}, and then \
+                     lists only the issues that carry all of them",
+                    twins.join(" and ")
+                ));
             }
             out.push(spelled);
             continue;
@@ -859,15 +875,37 @@ pub async fn listed_milestone_names(
     Ok(out)
 }
 
-/// What to send for the milestones of `all` titled `title`: the title, when one has it; their
-/// ids, when several do, which Gitea reads as ids unless a milestone is titled so.
+/// What to send for the milestones of `all` titled `title`: the title, when one has it in any
+/// case; otherwise the ids of those titled exactly so (or, with none, of those titled so in
+/// another case), since MySQL takes titles that differ in case alone as one and Gitea takes one
+/// milestone of a title. Gitea reads them as ids unless a milestone is titled so.
 fn titled(all: &[Milestone], title: &str, slug: &RepoSlug) -> Result<Vec<String>> {
-    let ids: Vec<String> =
-        all.iter().filter(|m| m.title == title).map(|m| m.id.to_string()).collect();
-    if ids.len() < 2 {
+    let ids_of = |exact: bool| -> Vec<String> {
+        all.iter()
+            .filter(|m| if exact { m.title == title } else { same_name_ci(&m.title, title) })
+            .map(|m| m.id.to_string())
+            .collect()
+    };
+    let (exact, cased) = (ids_of(true), ids_of(false));
+    if cased.len() < 2 {
         return Ok(vec![title.to_owned()]);
     }
+    // The milestones titled exactly so, when there are any; those of another case only without.
+    let one_exact = exact.len() == 1;
+    let ids = if exact.is_empty() { cased } else { exact };
     if let Some(clash) = all.iter().find(|m| ids.contains(&m.title)) {
+        // One milestone titled exactly so: its title finds it, though MySQL, whose collation
+        // ignores case, may take its twin in case instead.
+        if one_exact {
+            // raw on purpose: names the repository holds, quoted
+            super::warn(&format!(
+                "warning: the id {} of the milestone {title:?} is another milestone's title, so \
+                 it is sent by title; on MySQL Gitea may take a milestone titled so in another \
+                 case instead",
+                ids.join(", ")
+            ));
+            return Ok(vec![title.to_owned()]);
+        }
         // raw on purpose: names the repository holds, quoted
         return Err(usage(format!(
             "{title:?} is the title of milestones {} of {slug}, which Gitea takes one of by \
@@ -2126,10 +2164,27 @@ mod tests {
         ]));
         assert_eq!(titled(&all, "v1", &slug).unwrap(), ["7", "9"]);
         assert_eq!(titled(&all, "v2", &slug).unwrap(), ["v2"]);
+        // Bug this prevents: titles that differ in case alone taken as two, where MySQL takes
+        // one of them for either.
+        let cased = of(serde_json::json!([{"id": 7, "title": "v1"}, {"id": 8, "title": "V1"}]));
+        assert_eq!(titled(&cased, "v1", &slug).unwrap(), ["7"]);
+        assert_eq!(titled(&cased, "V1", &slug).unwrap(), ["8"]);
+        // Bug this prevents: the milestones of another case sent with the one typed exactly,
+        // so an exact title listed another's issues too. Only without an exact one are they all.
+        let twice = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 8, "title": "V1"}, {"id": 9, "title": "v1"},
+        ]));
+        assert_eq!(titled(&twice, "v1", &slug).unwrap(), ["7", "9"]);
         let all = of(serde_json::json!([
             {"id": 7, "title": "v1"}, {"id": 9, "title": "v1"}, {"id": 10, "title": "9"},
         ]));
         let e = titled(&all, "v1", &slug).expect_err("an id is a title");
         assert_eq!(e.exit_code(), 2, "{e}");
+        // Bug this prevents: one milestone titled exactly so refused because its id is another's
+        // title, where its title, typed exactly, finds it (on MySQL, maybe its twin in case).
+        let one = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 8, "title": "V1"}, {"id": 12, "title": "7"},
+        ]));
+        assert_eq!(titled(&one, "v1", &slug).unwrap(), ["v1"]);
     }
 }

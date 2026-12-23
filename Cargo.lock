@@ -1483,6 +1483,7 @@ dependencies = [
  "open",
  "predicates",
  "rustix",
+ "rustls",
  "secrecy",
  "serde",
  "serde_json",
