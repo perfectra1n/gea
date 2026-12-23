@@ -1449,7 +1449,9 @@ pub enum ErrorKind {
         ///
         /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
         /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
-        /// pattern outside this crate must now name this field (or end in `..`).
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
         note: Option<String>,
     },
     /// `gea doctor` found at least one check that failed. The report, with each check's fix, is
@@ -1483,7 +1485,9 @@ pub enum ErrorKind {
         ///
         /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
         /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
-        /// pattern outside this crate must now name this field (or end in `..`).
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
         note: Option<String>,
     },
     /// Gitea Actions produced no run at all for one commit, and `gea ci watch` gave up waiting
@@ -1513,7 +1517,9 @@ pub enum ErrorKind {
         ///
         /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
         /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
-        /// pattern outside this crate must now name this field (or end in `..`).
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
         note: Option<String>,
     },
     /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
@@ -1695,7 +1701,9 @@ pub enum ErrorKind {
         ///
         /// Added after gitea-core 0.1.0, a breaking change for its users: a variant cannot be
         /// `#[non_exhaustive]` while `gea` builds it, so a struct literal or an exhaustive
-        /// pattern outside this crate must now name this field (or end in `..`).
+        /// pattern outside this crate must now name this field (or end in `..`). gitea-core is
+        /// not versioned by release-please (only `gea` is) nor published by any workflow; its
+        /// version is set by hand, so whoever publishes it next must bump the minor version.
         retry_note: Option<String>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
