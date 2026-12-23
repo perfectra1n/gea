@@ -155,7 +155,10 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     // hostname several saved instances share, before any that names one plainly, says only that
     // it is one of them, and guessing which (the active one) would act on another's repository:
     // refused, as resolution refuses it.
+    // A remote with one URL that names an instance plainly (a push URL beside an SSH fetch URL)
+    // is on that one, whatever its other URL says.
     for remote in &remotes {
+        let mut on_several = None;
         for url in remote.urls() {
             match remote_url::resolve(url, &keys) {
                 Resolution::Matched { host, .. } => {
@@ -163,10 +166,13 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
                     return hosts.lookup_seen(host.as_str()).map(Some);
                 }
                 Resolution::Ambiguous { url, hosts: on } => {
-                    return Err(ambiguous_remote(&remote.name, &url, &on));
+                    on_several.get_or_insert_with(|| ambiguous_remote(&remote.name, &url, &on));
                 }
                 _ => {}
             }
+        }
+        if let Some(e) = on_several {
+            return Err(e);
         }
     }
     Ok(None)
@@ -619,6 +625,8 @@ pub fn resolve_repo(
     // An ambiguous remote that would be chosen (no other remote names a repository, or none
     // outranks it) is refused, naming the instances; one outranked is passed over. With
     // `--host`, only the remotes on that instance are candidates, and it settled the others.
+    // A remote another of whose URLs names an instance plainly is on that one, not ambiguous.
+    ambiguous.retain(|(_, name, ..)| !matched.iter().any(|(_, remote, ..)| remote.name == **name));
     let outranking = matched.iter().map(|(s, ..)| *s).max();
     if host_pref.is_none()
         && let Some((_, remote, url, on)) = ambiguous
@@ -909,6 +917,23 @@ mod tests {
         let opts = ResolveOptions { host: Some("h.example:4000"), ..Default::default() };
         let ctx = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap();
         assert_eq!((ctx.host.as_str(), ctx.slug.to_string().as_str()), ("h.example:4000", "me/r"));
+    }
+
+    /// Bug this prevents: a remote whose fetch URL is on a hostname two instances share but
+    /// whose push URL names one plainly refused as ambiguous, though the remote says which
+    /// instance it is on. Its plain URL decides, for the repository and for the host alike.
+    #[test]
+    fn a_remote_with_one_plain_url_is_not_ambiguous() {
+        let hosts = hosts_with(&["https://h.example:3000", "https://h.example:4000"]);
+        let git = FakeGit::repo().with_split_remote(
+            "origin",
+            "git@h.example:o/r.git",
+            "https://h.example:4000/o/r.git",
+        );
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string().as_str()), ("h.example:4000", "o/r"));
+        let host = host_from_remotes(&hosts, &git).unwrap();
+        assert_eq!(host.as_ref().map(HostKey::as_str), Some("h.example:4000"));
     }
 
     /// Bug this prevents: `-R o/r`, a repository named without its host, in a checkout whose
