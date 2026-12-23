@@ -23,11 +23,23 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub(super) struct Lock(#[allow(dead_code, reason = "held, never read")] Option<File>);
 
-/// The file whose lock stands for `path`'s. `path` itself is replaced by every save, and a lock on
-/// it would be one on a file that is gone.
-fn lock_file(path: &Path) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!(".{name}.lock"))
+/// The file whose lock stands for `path`'s, which is `target` once its links are followed.
+/// `path` itself is replaced by every save, and a lock on it would be one on a file that is gone.
+///
+/// Beside `path` either way: in gea's own directory, never beside a link's target (a dotfiles
+/// repository, which would be left a stray file). A link's is named for its target (its full
+/// path, read whole), so every link there to one file takes one lock.
+fn lock_file(path: &Path, target: &Path) -> PathBuf {
+    if path == target {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return path.with_file_name(format!(".{name}.lock"));
+    }
+    use sha2::{Digest, Sha256};
+    let whole = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let digest = Sha256::digest(whole.as_os_str().as_encoded_bytes());
+    let key: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.{key}.lock"))
 }
 
 /// Takes the lock for `path`, waiting up to `patience` for whoever has it.
@@ -39,7 +51,7 @@ pub(super) fn lock(path: &Path, patience: Duration) -> Result<Lock> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let at = lock_file(path);
+    let at = lock_file(path, &super::through_links(path)?);
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -278,7 +290,31 @@ mod tests {
         assert!(lock(&path, Duration::ZERO).unwrap().0.is_some());
 
         let none = dir.path().join("other.toml");
-        std::fs::create_dir(lock_file(&none)).unwrap();
+        std::fs::create_dir(lock_file(&none, &none)).unwrap();
         assert!(lock(&none, PATIENCE).unwrap().0.is_none());
+    }
+
+    /// Bug this prevents: the lock of a `hosts.toml` kept as a link into a dotfiles repository
+    /// left as a stray file in that repository, beside the link's target. It is kept in gea's
+    /// own directory, beside the link, under a name the target decides, so two links to one
+    /// file there share it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_is_locked_beside_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, dotfiles) = (dir.path().join("gea"), dir.path().join("dotfiles"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("hosts.toml");
+        std::fs::write(&target, "").unwrap();
+        let (link, again) = (config.join("hosts.toml"), config.join("hosts-again.toml"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::os::unix::fs::symlink(&target, &again).unwrap();
+        let held = lock(&link, PATIENCE).unwrap();
+        assert!(held.0.is_some());
+        let left: Vec<_> =
+            std::fs::read_dir(&dotfiles).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("hosts.toml")], "{left:?}");
+        assert!(lock(&again, Duration::ZERO).is_err(), "two links to one file share a lock");
     }
 }

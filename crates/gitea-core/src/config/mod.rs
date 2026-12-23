@@ -807,7 +807,7 @@ impl Config {
         let serialize = |t: &toml::Table| {
             toml::to_string_pretty(t).map_err(|e| local_failure("cannot serialize config", e))
         };
-        let _lock = save::lock(&through_links(&self.path)?, save::PATIENCE)?;
+        let _lock = save::lock(&self.path, save::PATIENCE)?;
         let now = match std::fs::read_to_string(&self.path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

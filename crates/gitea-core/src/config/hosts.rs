@@ -1050,8 +1050,8 @@ impl Hosts {
     /// commands run at once keep each other's changes. A login another gea removed meanwhile
     /// stays removed, unless this run is the one that logged in to it ([`Hosts::logged_in`]).
     pub fn save(&mut self) -> Result<()> {
-        // Beside the file itself, where this is a link: every link to it shares one lock.
-        let _lock = super::save::lock(&super::through_links(&self.path)?, super::save::PATIENCE)?;
+        // Beside `hosts.toml` as named, in gea's own directory, keyed by the file a link leads to.
+        let _lock = super::save::lock(&self.path, super::save::PATIENCE)?;
         let now = match std::fs::read_to_string(&self.path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
