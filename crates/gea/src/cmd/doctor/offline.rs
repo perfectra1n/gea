@@ -586,9 +586,20 @@ fn same_site(endpoint: &str, host: &str) -> bool {
 
 // --------------------------------------------------------------------------------- completion
 
-/// The installed completion scripts, each judged by the marker on its last line: one this
-/// version wrote is current, anything else describes another command tree.
+/// `completion_with` with no `gea` on `PATH`, for the tests that do not care.
+#[cfg(test)]
 pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) -> Check {
+    completion_with(files, program, None)
+}
+
+/// The installed completion scripts, each judged by its marker: one this version wrote is
+/// current, anything else describes another command tree. `on_path` is the `gea` on `PATH`, which
+/// a PowerShell script that calls a gea by its path should be calling.
+pub fn completion_with(
+    files: &[(String, PathBuf, Option<String>)],
+    program: &str,
+    on_path: Option<&Path>,
+) -> Check {
     if files.is_empty() {
         return Check::skipped(
             CheckName::Completion,
@@ -600,8 +611,20 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
     let mut problems: Vec<String> = Vec::new();
     let mut fixes: Vec<Fix> = Vec::new();
     for (shell, path, text) in files {
+        let calls_another = text.as_deref().filter(|_| shell == "powershell").and_then(|t| {
+            let named = crate::cmd::completion::embedded_program(t)?;
+            let same = on_path.is_some_and(|p| same_file(Path::new(&named), p));
+            (!same).then_some(named)
+        });
         let problem = match text.as_deref() {
             None => format!("cannot read {}", path.display()),
+            // It calls a gea by its path, and PATH has another (or none): say which it calls.
+            Some(t) if calls_another.is_some() && !crate::cmd::completion::edited(t) => format!(
+                "{} calls {}, not the gea on PATH ({})",
+                path.display(),
+                calls_another.as_deref().unwrap_or_default(),
+                on_path.map_or_else(|| "none".to_owned(), |p| p.display().to_string())
+            ),
             Some(t) if crate::cmd::completion::is_current(t) => continue,
             // Someone's own lines are in it: said, with no command that writes over them.
             Some(t) if crate::cmd::completion::edited(t) => {
@@ -965,6 +988,30 @@ mod tests {
         let edited = Some("#compdef gea\n# gea 0.0.1 static completion\nmine\n".to_owned());
         let c = completion(&[("zsh".to_owned(), path, edited)], "/opt/my gea/gea");
         assert!(c.detail.contains("`'/opt/my gea/gea' completion zsh --static`"), "{}", c.detail);
+    }
+
+    /// Bug this prevents: a PowerShell script that calls a gea by its path, while the `gea` on
+    /// `PATH` is another one (an upgrade put the new one elsewhere), going unremarked: every TAB
+    /// ran the old binary. Doctor says which it calls, and names the command that writes it
+    /// again for the `gea` on `PATH`.
+    #[test]
+    fn a_powershell_script_calling_another_gea_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_path = dir.path().join("gea");
+        std::fs::write(&on_path, "").unwrap();
+        let mut text = Vec::new();
+        crate::cmd::completion::write_dynamic_for(
+            crate::cmd::completion::Shell::PowerShell,
+            "/old/1.0/gea",
+            &mut text,
+        )
+        .unwrap();
+        let text = Some(String::from_utf8(text).unwrap());
+        let path = PathBuf::from("/c/gea.ps1");
+        let c = completion_with(&[("powershell".to_owned(), path, text)], "gea", Some(&on_path));
+        assert_eq!(c.status, super::super::check::Status::Warning, "{}", c.detail);
+        assert!(c.detail.contains("/old/1.0/gea"), "{}", c.detail);
+        assert!(c.fix.is_some_and(|f| f.as_str().starts_with("gea completion powershell")));
     }
 
     /// Bug this prevents: a script this version wrote, with the user's own line added after it,

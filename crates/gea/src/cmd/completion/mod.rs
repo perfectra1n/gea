@@ -159,7 +159,7 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
 }
 
 /// [`write_dynamic`], with the PowerShell script calling `program` (see [`powershell_script`]).
-fn write_dynamic_for(
+pub(crate) fn write_dynamic_for(
     shell: Shell,
     program: &str,
     out: &mut dyn std::io::Write,
@@ -207,13 +207,68 @@ fn finish(body: &[u8], kind: Kind, out: &mut dyn std::io::Write) -> std::io::Res
 /// release archives' scripts are written by a `gea` found on `PATH`, so they name no path.
 fn completer_program() -> String {
     let Some(argv0) = std::env::args_os().next() else { return "gea".to_owned() };
-    let path = std::path::PathBuf::from(argv0);
-    let path = if path.components().count() > 1 && path.is_relative() {
-        std::env::current_dir().map_or(path.clone(), |d| d.join(&path))
+    let exe = std::env::current_exe().ok();
+    let on_path =
+        crate::cmd::doctor::find_on_path(std::env::var_os("PATH"), std::env::var("PATHEXT").ok());
+    program_for(std::path::Path::new(&argv0), exe.as_deref(), on_path.as_deref())
+}
+
+/// [`completer_program`], from what it reads: `argv0` as gea was run, the running binary, and
+/// the `gea` `PATH` finds. Plain `gea` when gea was run by that name, or when the `gea` on `PATH`
+/// is this very file (a version manager's bin directory on `PATH`: the script must follow its
+/// upgrades, not stay on this version); the path only when `PATH` would find another, or none.
+fn program_for(
+    argv0: &std::path::Path,
+    exe: Option<&std::path::Path>,
+    on_path: Option<&std::path::Path>,
+) -> String {
+    if argv0.components().count() <= 1 {
+        return "gea".to_owned();
+    }
+    let same = |a: &std::path::Path, b: &std::path::Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+    if let (Some(exe), Some(found)) = (exe, on_path)
+        && same(exe, found)
+    {
+        return "gea".to_owned();
+    }
+    let path = if argv0.is_relative() {
+        std::env::current_dir().map_or(argv0.to_path_buf(), |d| d.join(argv0))
     } else {
-        path
+        argv0.to_path_buf()
     };
     path.to_string_lossy().into_owned()
+}
+
+/// The program a PowerShell completion script names, decoded from its base64; `None` for one
+/// that calls the `gea` on `PATH` (or is not gea's).
+pub fn embedded_program(script: &str) -> Option<String> {
+    let start = script.find("FromBase64String('")? + "FromBase64String('".len();
+    let encoded = &script[start..start + script[start..].find('\'')?];
+    String::from_utf8(unbase64(encoded)?).ok()
+}
+
+/// Standard base64, with padding, decoded; `None` when it is not.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let bytes = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (i, c) in chunk.iter().enumerate() {
+            n |= u32::from(value(*c)?) << (18 - 6 * i);
+        }
+        for i in 0..chunk.len().saturating_sub(1) {
+            out.push((n >> (16 - 8 * i) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// [`POWERSHELL`] calling `program`. A path that is gone by the time of a TAB (gea moved, or
@@ -718,6 +773,35 @@ mod tests {
         // Bug this prevents: the fallback, for when that path is gone, rewritten to the same
         // path, so a moved gea completed nothing instead of using the one on PATH.
         assert!(ps.contains("-PathType Leaf)) { $program = 'gea' }"), "{ps}");
+    }
+
+    /// Bug this prevents: a gea run by its path while that same file is the `gea` on `PATH` (a
+    /// version manager's own bin directory on `PATH`) writing its exact path into the script,
+    /// pinning completion to that one version after the next upgrade. The path is written only
+    /// when the `gea` on `PATH` is another file, or there is none.
+    #[test]
+    fn the_program_is_named_only_when_path_would_find_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("1.2.3/bin/gea");
+        let other = dir.path().join("other/gea");
+        for f in [&exe, &other] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        let exe_s = exe.to_string_lossy().into_owned();
+        assert_eq!(program_for(std::path::Path::new("gea"), Some(&exe), Some(&other)), "gea");
+        assert_eq!(program_for(&exe, Some(&exe), Some(&exe)), "gea");
+        assert_eq!(program_for(&exe, Some(&exe), Some(&other)), exe_s);
+        assert_eq!(program_for(&exe, Some(&exe), None), exe_s);
+    }
+
+    /// The program a PowerShell script names, read back, for doctor to compare with the `gea`
+    /// on `PATH`.
+    #[test]
+    fn the_named_program_reads_back() {
+        let ps = powershell_script("/opt/my gea’s/gea");
+        assert_eq!(embedded_program(&ps).as_deref(), Some("/opt/my gea’s/gea"));
+        assert_eq!(embedded_program(&powershell_script("gea")), None);
     }
 
     /// Bug this prevents: a PowerShell script saved through PowerShell (doctor's own

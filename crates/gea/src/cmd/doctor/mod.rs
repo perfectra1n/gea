@@ -22,6 +22,8 @@
 
 pub mod check;
 mod offline;
+
+pub use offline::find_on_path;
 mod online;
 
 use std::path::{Path, PathBuf};
@@ -149,7 +151,11 @@ fn collect(
     checks.push(offline::git(local.git.as_ref(), local));
     checks.extend(offline::ssh(local.git.as_ref(), local));
     let program = offline::program(machine.exe.as_deref(), machine.on_path.as_deref());
-    checks.push(offline::completion(&machine.completions, &program));
+    checks.push(offline::completion_with(
+        &machine.completions,
+        &program,
+        machine.on_path.as_deref(),
+    ));
     checks.sort_by_key(|c| c.name);
     online::absorb(&mut checks, &warnings);
     checks
