@@ -1434,7 +1434,9 @@ mod tests {
 
         use crate::cmd::support::testing;
 
-        let gone = || Canned::json(404, r#"{"message":"not found"}"#);
+        let gone = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         let boom = || Canned::json(500, r#"{"message":"x"}"#);
         // (the fake, why it is kept, what the note says was not looked into)
         let cases = [
@@ -1670,7 +1672,7 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/up/r",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
         );
         let fake = testing::on(
             fake,
@@ -1707,7 +1709,8 @@ mod tests {
         let fork =
             r#"{"full_name":"o/r","fork":true,"forks_count":0,"parent":{"full_name":"up/r"}}"#;
         let fake = closable_fake(Some("abc"), None, fork);
-        let gone = Canned::json(404, r#"{"message":"not found"}"#);
+        let gone =
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#);
         let fake = testing::on(fake, "GET", "/api/v1/repos/up/r", gone);
         assert_eq!(kept_b9_noting(fake), (None, None));
     }

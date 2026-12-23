@@ -2201,7 +2201,7 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/o/r/tags/main",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
         );
         let fake = testing::on(
             fake,
@@ -2252,7 +2252,9 @@ mod tests {
     /// branch and a tag before anything is written: neither, or both, is refused.
     #[test]
     fn a_ref_must_be_one_branch_or_tag() {
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         for (branch, tag, said) in [
             (missing(), missing(), "has no branch or tag \"v1\""),
             (
@@ -2291,7 +2293,9 @@ mod tests {
     /// branch or tag at all). A commit id goes as it is, unchecked.
     #[test]
     fn a_ref_that_cannot_be_checked_or_a_commit_goes_as_typed() {
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let denied = || Canned::json(403, r#"{"message":"no"}"#);
         let off = Canned::json(200, r#"{"full_name":"o/r","has_code":false}"#);
@@ -2321,7 +2325,9 @@ mod tests {
     /// as it is; abbreviated hex is looked up as a commit.
     #[test]
     fn another_kind_of_ref_or_a_short_commit_is_taken() {
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         for (name, commit, sent) in [
             ("refs/pull/3/head", None, Some("refs/pull/3/head")),
             ("abc1234", Some(Canned::json(200, r#"{"sha":"abc1234def"}"#)), Some("abc1234")),
@@ -2362,9 +2368,20 @@ mod tests {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         for (commit, sent) in [
             (Canned::json(200, format!(r#"{{"sha":"{sha}"}}"#)), true),
-            (Canned::json(404, r#"{"message":"not found"}"#), false),
+            (
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#,
+                ),
+                false,
+            ),
         ] {
-            let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+            let missing = || {
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#,
+                )
+            };
             let fake = Arc::try_unwrap(writable()).expect("one owner");
             let fake =
                 testing::on(fake, "GET", &format!("/api/v1/repos/o/r/branches/{sha}"), missing());
@@ -2394,7 +2411,9 @@ mod tests {
     /// off. A missing field is code on: the ref is refused.
     #[test]
     fn a_repository_without_has_code_has_code() {
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         let fake = Arc::try_unwrap(writable()).expect("one owner");
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/v9", missing());
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/tags/v9", missing());
@@ -2415,7 +2434,9 @@ mod tests {
     #[test]
     fn a_whole_hex_ref_that_is_no_commit_may_be_a_branch() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         let fake = Arc::try_unwrap(writable()).expect("one owner");
         let fake =
             testing::on(fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{sha}"), missing());
@@ -2695,7 +2716,9 @@ mod tests {
     fn an_edits_bad_ref_is_refused_before_the_editor_opens() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("opened");
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         let fake = Arc::try_unwrap(writable()).expect("one owner");
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/nope", missing());
         let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/nope", missing()));
@@ -2712,7 +2735,9 @@ mod tests {
     fn a_bad_ref_is_refused_before_the_editor_opens() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("opened");
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#)
+        };
         let fake =
             testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/branches/nope", missing());
         let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/nope", missing()));

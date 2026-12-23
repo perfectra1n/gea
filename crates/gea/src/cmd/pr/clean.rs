@@ -1068,7 +1068,7 @@ mod tests {
             base(),
             "GET",
             "/api/v1/repos/o2/r/pulls",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
         );
         let off =
             in_a_network(off, testing::one_page(r#"[{"full_name":"o/r"},{"full_name":"o2/r"}]"#));
