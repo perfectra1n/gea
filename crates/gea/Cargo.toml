@@ -72,6 +72,9 @@ predicates.workspace = true
 socket2 = "0.6"
 # A key file for `auth login --ssh-key`, written at test time; already in the tree.
 ssh-key.workspace = true
+# The TLS side of a test instance that moved to https (tests/setup.rs); already in the tree
+# through reqwest.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # A pseudo-terminal for the test that a unit test never sees a terminal, even run on one; rustix

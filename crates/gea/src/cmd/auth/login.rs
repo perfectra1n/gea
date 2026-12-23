@@ -217,20 +217,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let new = setup.hosts.keys().len() > saved;
             // name on purpose: both are addresses the user or the instance's own redirect gave
             support::warn(&format!("note: {url} moves to {https}; logging in there"));
-            if new {
-                setup.hosts.remove_host(&key);
-                let entry = setup.hosts.add_host(&https)?;
-                key = entry.name.clone();
-            } else if let Some(entry) = setup.hosts.get_mut(&key) {
-                // A saved host keeps its name, logins and settings, at its https address.
-                entry.url = https;
+            let (moved_key, more) = move_to_https(&mut setup, &key, &https, new, args)?;
+            key = moved_key;
+            for k in more {
+                if !cleared.contains(&k) {
+                    cleared.push(k);
+                }
             }
             let entry = setup
                 .hosts
                 .get(&key)
                 .ok_or_else(|| support::usage(format!("{key} is not saved")))?;
             (url, settings_url) = (entry.url.clone(), entry.token_settings_url());
-            cleared = apply_settings(&mut setup, &key, args)?;
             connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
         }
     }
@@ -469,6 +467,30 @@ struct Minted<'a> {
 /// `--client-cert` drops a stored `client_key`, which belonged to the old certificate; with
 /// `--client-key` the two are checked and set as a pair. Returns the settings dropped, to be
 /// said.
+/// Move the login's host `key` to `https`, the address its http one moves to, and say which
+/// settings that cleared ([`apply_settings`]).
+///
+/// A new host is saved at the https address instead, with the login's settings. A saved one keeps
+/// its name, logins and settings (already applied to it), at the https address.
+fn move_to_https(
+    setup: &mut Setup,
+    key: &HostKey,
+    https: &str,
+    new: bool,
+    args: &Args,
+) -> Result<(HostKey, Vec<InstanceKey>)> {
+    if new {
+        setup.hosts.remove_host(key);
+        let moved = setup.hosts.add_host(https)?.name.clone();
+        let cleared = apply_settings(setup, &moved, args)?;
+        return Ok((moved, cleared));
+    }
+    if let Some(entry) = setup.hosts.get_mut(key) {
+        entry.url = https.to_owned();
+    }
+    Ok((key.clone(), Vec::new()))
+}
+
 fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<InstanceKey>> {
     let cwd = std::env::current_dir()?;
     let text = |flag: &str, p: &Path| {

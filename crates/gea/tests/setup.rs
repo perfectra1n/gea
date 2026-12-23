@@ -1803,3 +1803,153 @@ fn a_login_again_at_a_saved_http_host_on_https_sends_no_token_over_http() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(&format!("https://{addr}")), "{stderr}");
 }
+
+/// A loopback instance on `localhost` that moved to https on the same port: a plain request is
+/// answered with a 301 to its https address, and one over TLS (the test CA's `server.pem`) with
+/// `GET /user`'s reply for `login`. Its port, and each plain request head it read.
+fn moved_to_tls(login: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::{BufRead, BufReader, Write};
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(tls_fixture("server.pem"))
+            .expect("server.pem")
+            .collect::<Result<_, _>>()
+            .expect("certs");
+    let key = PrivateKeyDer::from_pem_file(tls_fixture("server.key")).expect("server.key");
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
+    let config = std::sync::Arc::new(config);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("an address").port();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let mut first = [0u8; 1];
+            if tcp.peek(&mut first).is_err() {
+                continue;
+            }
+            let body = format!(r#"{{"id":1,"login":"{login}"}}"#);
+            if first[0] == 0x16 {
+                let Ok(conn) = rustls::ServerConnection::new(config.clone()) else { continue };
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut reader = BufReader::new(&mut tls);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                continue;
+            }
+            let mut tcp = tcp;
+            let Ok(clone) = tcp.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let (mut head, mut path) = (String::new(), String::new());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+                }
+                head.push_str(&line);
+            }
+            let _ = tx.send(head);
+            let _ = write!(
+                tcp,
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://localhost:{port}{path}\r\n\
+                 Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    });
+    (port, rx)
+}
+
+/// `hosts.toml` in `dir`, at 0600, as `text` writes it.
+fn write_hosts_toml(dir: &Path, text: &str) {
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// A saved `http://` host on `localhost:{port}` with a client certificate and key and the test
+/// CA, logged in to again with a new certificate holding its own key; git's global file in `dir`
+/// has gea's helper for the old address. The login's stderr, and git's `config --file` on that
+/// file.
+fn log_in_again_after_the_move(
+    dir: &Path,
+    port: u16,
+) -> (String, impl Fn(&[&str]) -> String + use<>) {
+    let pem = |f: &str| tls_fixture(f).to_str().unwrap().to_owned();
+    let old = format!("http://localhost:{port}");
+    write_hosts_toml(
+        dir,
+        &format!(
+            "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"{old}\"\nca_file = \"{}\"\n\
+             client_cert = \"{}\"\nclient_key = \"{}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"old-token\"\n",
+            pem("ca.pem"),
+            pem("client.pem"),
+            pem("client.key"),
+        ),
+    );
+    let gitconfig = dir.join("gitconfig");
+    let file = gitconfig.clone();
+    let git = move |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&file)
+            .args(args)
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["--add", &format!("credential.{old}.helper"), ""]);
+    git(&["--add", &format!("credential.{old}.helper"), "!/usr/local/bin/gea auth git-credential"]);
+    let both = dir.join("both.pem");
+    let read = |f: &str| std::fs::read_to_string(tls_fixture(f)).unwrap();
+    std::fs::write(&both, read("server.pem") + &read("server.key")).unwrap();
+    let out = cmd(dir)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "login", "--host", &old, "--with-token", "--client-cert"])
+        .arg(&both)
+        .write_stdin("new-token\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    let saved = std::fs::read_to_string(dir.join("hosts.toml")).unwrap();
+    assert!(saved.contains(&format!("url = \"https://localhost:{port}\"")), "{saved}");
+    (stderr, git)
+}
+
+/// Bug this prevents: the note that a saved host's old client key was cleared lost when it
+/// moved to https, as the login's settings were applied again after the move.
+#[test]
+fn a_saved_host_that_moved_to_https_says_its_client_key_was_cleared() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let (stderr, _) = log_in_again_after_the_move(dir.path(), port);
+    assert!(stderr.contains("client_key cleared"), "{stderr}");
+}
