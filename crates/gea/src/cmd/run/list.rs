@@ -56,9 +56,11 @@ impl Filter {
             Some(w) => Some(workflow::resolve_file(api, slug, w, None).await?.name),
             None => None,
         };
-        let git = resolve::checkout_is_of(rt, ctx).await?.then(|| rt.git());
         let head_sha = match &args.commit {
-            Some(rev) => Some(target::revision(git, api, slug, rev).await?),
+            Some(rev) => {
+                let git = resolve::git_for_a_revision(rt, ctx, rev.as_str()).await?;
+                Some(target::revision(git, api, slug, rev).await?)
+            }
             None => None,
         };
         let actor = match &args.user {
@@ -547,6 +549,31 @@ mod tests {
         assert_eq!(out.trim(), r#"[{"id":9}]"#);
         let runs = testing::calls(&fake, "GET", RUNS);
         assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
+    }
+
+    /// Bug this prevents: asking the server whether a pinned fork is a checkout of its upstream
+    /// for an answer nothing then uses: `run list` with no `--commit`, a full commit id (which
+    /// needs no git to read), and the same in `commit pr` and `gea ci`. The question costs a
+    /// request, and a refused token on it fails a command that never needed the answer.
+    #[test]
+    fn the_checkout_is_asked_about_only_where_the_answer_is_used() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        for argv in [
+            &["run", "list", "--json", "id"][..],
+            &["run", "list", "--commit", SHA, "--json", "id"],
+            &["commit", "pr", SHA],
+            &["ci", SHA],
+        ] {
+            let fake = Arc::new(testing::transport());
+            let _ = testing::run_captured(argv, Arc::clone(&fake), fork);
+            let asked = fake.calls().iter().filter(|c| c.path.ends_with("/repos/me/r")).count();
+            assert_eq!(asked, 0, "{argv:?}");
+        }
     }
 
     /// Bug this prevents: a token the server refuses (401) taken for "the server cannot say

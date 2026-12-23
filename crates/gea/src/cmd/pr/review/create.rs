@@ -1106,7 +1106,7 @@ async fn expand(
     // The checkout's git, when this is a checkout of the pull request's repository however
     // it was named ([`resolve::checkout_is_of`]).
     let local = match rt.repo(globals).ok().filter(|ctx| ctx.slug == *slug) {
-        Some(ctx) => resolve::checkout_is_of(rt, ctx).await?.then(|| rt.git()),
+        Some(ctx) => resolve::git_for_a_revision(rt, ctx, short.as_str()).await?,
         None => None,
     };
     resolve::expand_sha(local, api, slug, short).await

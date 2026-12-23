@@ -1049,6 +1049,20 @@ pub async fn current_branch_of(
     Ok(branch)
 }
 
+/// The checkout's git to read the revision `rev` with, when this is a checkout of `repo`
+/// ([`checkout_is_of`]): asked only for a revision git has to read. A full commit id names
+/// itself, and needs neither git nor the question, which costs a request.
+pub async fn git_for_a_revision<'a>(
+    rt: &'a crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+    rev: &str,
+) -> Result<Option<&'a dyn GitCtx>> {
+    if rev.parse::<gitea_core::types::CommitSha>().is_ok() {
+        return Ok(None);
+    }
+    Ok(checkout_is_of(rt, repo).await?.then(|| rt.git()))
+}
+
 /// Refuses to go by what is checked out in `rt`'s checkout when it is not one of `repo`
 /// ([`checkout_is_of`]): `-R x/y` inside a checkout of `o/r` on `feat` means x/y, whose `feat`
 /// is another branch.

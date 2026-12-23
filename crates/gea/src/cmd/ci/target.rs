@@ -222,7 +222,7 @@ pub(crate) async fn resolve_target(
         Some(Target::Commit(c)) => {
             let ctx = rt.repo(globals)?;
             // The checkout's objects only say anything about the checkout's repository.
-            let local = resolve::checkout_is_of(rt, ctx).await?.then(|| rt.git());
+            let local = resolve::git_for_a_revision(rt, ctx, c.as_str()).await?;
             resolve_commit(local, api, &ctx.slug, c).await
         }
     }?;
