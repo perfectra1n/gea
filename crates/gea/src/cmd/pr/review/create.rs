@@ -1465,14 +1465,19 @@ mod tests {
         me: Canned,
         head: Canned,
     ) -> Arc<gitea_core::http::FakeTransport> {
+        build_fake_over(testing::transport(), (first, then), me, head)
+    }
+
+    /// [`build_fake`] on top of `base`, whose routes win.
+    fn build_fake_over(
+        base: gitea_core::http::FakeTransport,
+        (first, then): (&str, &str),
+        me: Canned,
+        head: Canned,
+    ) -> Arc<gitea_core::http::FakeTransport> {
         let lists = std::sync::atomic::AtomicUsize::new(0);
         let (first, then) = (first.to_owned(), then.to_owned());
-        let fake = testing::on(
-            testing::transport(),
-            "GET",
-            "/api/v1/repos/o/r/pulls/42",
-            Canned::json(200, PR),
-        );
+        let fake = testing::on(base, "GET", "/api/v1/repos/o/r/pulls/42", Canned::json(200, PR));
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", head);
         let fake = testing::on(fake, "GET", "/api/v1/user", me);
         let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls/42/reviews", move |_| {
@@ -1856,6 +1861,45 @@ mod tests {
                 assert!(note.contains("ignore_stale_approvals"), "{note}");
             }
         }
+    }
+
+    /// Bug this prevents: inline comments sent after a question that was not about the head
+    /// (a `--commit` that moves a draft written on another commit), the head read again only for
+    /// a question about it, so a push while the question was open put the comments on lines
+    /// nobody saw: Gitea places them on the head's. With inline comments, the head is read again
+    /// after any question, and a move refuses the review.
+    #[test]
+    fn inline_comments_refuse_a_head_moved_during_any_question() {
+        let draft = r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"old","comments_count":1,"user":{"login":"me"}}]"#;
+        let full = "abc1234000000000000000000000000000000000";
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let moving = testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/git/refs/pull/42/head",
+            move |_| {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                pull_ref(if n < 2 { full } else { "pushed" })
+            },
+        );
+        let me = Canned::json(200, r#"{"login":"me"}"#);
+        let fake = build_fake_over(moving, (draft, draft), me, pull_ref(full));
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--commit",
+            "abc1234",
+            "--line",
+            "README.md:1=x",
+            "--yes",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("moved"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
     /// Bug this prevents: a refusal of a review whose verdict came only from `--line` said to run
