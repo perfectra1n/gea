@@ -258,7 +258,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         )),
     )?;
     let milestone = milestone(&api, &found.slug, args.milestone.as_deref(), pr).await?;
-    let at = Opening { api: &api, slug: &found.slug, git, remote: &push_to, pr, milestone };
+    let at = Opening {
+        api: &api,
+        slug: &found.slug,
+        git,
+        remote: &push_to,
+        fetch_from: &remote,
+        pr,
+        milestone,
+    };
 
     // What finishes a kept backport, reaching this pull request's repository from anywhere,
     // with the milestone asked for (recorded on the branch too).
@@ -1227,19 +1235,37 @@ struct Opening<'a> {
     api: &'a Api,
     slug: &'a RepoSlug,
     git: &'a dyn GitCtx,
+    /// The remote it is pushed to.
     remote: &'a str,
+    /// The remote the base repository is fetched from, which the branch tracks.
+    fetch_from: &'a str,
     pr: &'a PullRequest,
     milestone: Option<i64>,
 }
 
+/// Push `branch` to `push_to`. Through the remote it fetches from (`fetch_from`), with `-u`, so
+/// it tracks the branch pushed; through another (a push-only remote), without, the branch set to
+/// fetch from `fetch_from` and push to `push_to` (`branch.<name>.remote`, `.merge`, `.pushRemote`),
+/// so a `git pull` fetches from where the remote fetches, not from where it only pushes.
+fn push_backport(git: &dyn GitCtx, push_to: &str, fetch_from: &str, branch: &str) -> Result<()> {
+    let same = push_to == fetch_from;
+    git.push_or_fail(
+        &PushSpec::new(push_to)
+            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
+            .setting_upstream(same),
+    )?;
+    if !same {
+        git.config_set_local(&format!("branch.{branch}.remote"), fetch_from)?;
+        git.config_set_local(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}"))?;
+        git.config_set_local(&format!("branch.{branch}.pushRemote"), push_to)?;
+    }
+    Ok(())
+}
+
 /// Push the backport branch and open its pull request; then forget the backport's state.
 async fn finish(at: &Opening<'_>, to: &str, branch: &str) -> Result<PullRequest> {
-    let Opening { api, slug, git, remote, pr, milestone } = *at;
-    git.push_or_fail(
-        &PushSpec::new(remote)
-            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
-            .setting_upstream(true),
-    )?;
+    let Opening { api, slug, git, remote, fetch_from, pr, milestone } = *at;
+    push_backport(git, remote, fetch_from, branch)?;
     let n = pr.number.get();
     let body = CreatePullRequestOption {
         // raw on purpose: the new pull request's title, sent to the server
@@ -1339,7 +1365,16 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     )?;
     let title = requested_milestone(args.milestone.as_deref(), get(KEY_MILESTONE));
     let milestone = milestone(api, &found.slug, title.as_deref(), &found.pr).await?;
-    let at = Opening { api, slug: &found.slug, git, remote: &remote, pr: &found.pr, milestone };
+    let fetch_from = remote_of(rt, &found).unwrap_or_else(|_| remote.clone());
+    let at = Opening {
+        api,
+        slug: &found.slug,
+        git,
+        remote: &remote,
+        fetch_from: &fetch_from,
+        pr: &found.pr,
+        milestone,
+    };
     // Asked, and the push under way: the picks `--skip-missing` lets it go without are recorded
     // skipped now, and never in a dry run, which pushes nothing.
     if !given_up.is_empty() && crate::session::dry_run().is_none() {
@@ -2314,6 +2349,26 @@ mod tests {
         let said = push_remote_in(&git, target, &found).expect_err("none pushes here").to_string();
         assert!(!said.contains(secret), "{said}");
         assert!(said.contains("redacted"), "{said}");
+    }
+
+    /// Bug this prevents: a backport pushed through a push-only remote with `-u`, so the branch
+    /// tracked that remote and the next `git pull` fetched from where it only pushes. Through
+    /// another remote than the one it fetches from, the branch fetches from that one and pushes
+    /// to the other (`branch.<name>.remote` and `.pushRemote`); through one remote, `-u` as ever.
+    #[test]
+    fn a_backport_pushed_through_another_remote_tracks_the_fetch_remote() {
+        let git = FakeGit::repo();
+        push_backport(&git, "pushes", "upstream", "b").unwrap();
+        let lines = git.command_lines();
+        assert!(lines.iter().any(|l| l == "push pushes refs/heads/b:refs/heads/b"), "{lines:?}");
+        let config = git.config_snapshot();
+        assert_eq!(config.get("branch.b.remote").map(String::as_str), Some("upstream"));
+        assert_eq!(config.get("branch.b.merge").map(String::as_str), Some("refs/heads/b"));
+        assert_eq!(config.get("branch.b.pushRemote").map(String::as_str), Some("pushes"));
+        let one = FakeGit::repo();
+        push_backport(&one, "origin", "origin", "b").unwrap();
+        let lines = one.command_lines();
+        assert!(lines.iter().any(|l| l == "push -u origin refs/heads/b:refs/heads/b"), "{lines:?}");
     }
 
     /// Bug this prevents: backports to `fix` and to `fix/x` given worktrees one inside the other
