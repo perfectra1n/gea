@@ -1811,12 +1811,10 @@ mod tests {
         assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls/42.diff").is_empty());
     }
 
-    /// Bug this prevents: without a login, with two drafts in view, an edit to the body of one
-    /// of them refused the review, though the review is folded into the caller's own draft only,
-    /// whichever it is, and its body is replaced anyway. What can change what this review does is
-    /// compared: the drafts in view (by id), each one's commit, and, when only one is in view
-    /// (the one it would be folded into), its body and comments. Listed in another order is no
-    /// change.
+    /// Without a login, what is compared before sending is what can change what this review
+    /// does: the drafts in view (by id), each one's commit and body (any of them may be the
+    /// caller's), and, when only one is in view (the one it would be folded into), its comments.
+    /// Listed in another order is no change.
     #[test]
     fn with_no_login_only_changes_that_affect_the_review_refuse_it() {
         let draft = |id: u8, body: &str, commit: &str, who: &str| {
@@ -1843,10 +1841,9 @@ mod tests {
             let fake = fake_listing(&two, &then, no_read_user(), "abc");
             testing::run_argv(&argv, fake.clone(), testing::checkout).map(|()| sent(&fake))
         };
-        // Reordered, or another's body edited: nothing this review depends on.
+        // Reordered: no change.
         goes(list(&[draft(8, "b", "c2", "other"), draft(7, "a", "c1", "someone")])).unwrap();
-        // Bug this prevents: another draft's body edited, with two in view, ignored; either may be
-        // the caller's, so a body edit is a change.
+        // Either draft's body edited, with two in view: a change, as either may be the caller's.
         goes(list(&[draft(7, "a", "c1", "someone"), draft(8, "b, edited", "c2", "other")]))
             .unwrap_err();
         goes(list(&[draft(7, "a", "c1", "someone"), draft(8, "b", "c2", "other")])).unwrap();
