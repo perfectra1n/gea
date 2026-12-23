@@ -21,13 +21,14 @@ use std::path::Path;
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
+use gitea_core::context::git::refname::{branch_name_problem, is_object_id};
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::error::render::{self, Command};
 use gitea_core::types::RepoSlug;
 use gitea_model::PullRequest;
 
 use super::common;
-use crate::args::PrSelector;
+use crate::args::{PrSelector, RefName};
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -39,6 +40,10 @@ Check out a pull request locally.
 
 Supports forks and AGit pull requests by fetching refs/pull/<number>/head from
 the base repository. Use -f to force checkout; --force is a separate global option.
+
+--detach records the commit it checked out as refs/gea/pr/<number>, so moving off it
+later is not taken for leaving commits behind; the record goes when another checkout
+moves off it, or with `gea pr clean <number>`.
 
   gea pr checkout 42
   gea pr checkout 42 -b review/42
@@ -52,7 +57,7 @@ pub struct Args {
     /// Local branch name. Defaults to the head branch of a pull request from this repository,
     /// otherwise (a fork's, an AGit one, or a head named like the base) `pr/<number>`
     #[arg(short = 'b', long, value_name = "NAME")]
-    pub branch: Option<String>,
+    pub branch: Option<RefName>,
 
     /// Check out a detached HEAD instead of creating a branch
     #[arg(long, conflicts_with_all = ["branch", "worktree"])]
@@ -99,14 +104,27 @@ fn checkout(
     let pull_ref = format!("refs/pull/{index}/head");
     // What a refusal advises running again, reaching this pull request from anywhere.
     let again = retry(args, index, rt.host(), slug).to_string();
+    // Every way but `--worktree` moves this work tree's HEAD.
+    let (left, stood_on) = match &args.worktree {
+        Some(_) => (Vec::new(), Vec::new()),
+        None => {
+            refuse_mid_operation(git, index)?;
+            (detached_commits(git)?, detached_records_here(git))
+        }
+    };
 
     if args.detach {
         // No local ref at all: fetch the pull request's head and detach onto its commit, named by
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
-        support::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
+        support::in_the_way(git.checkout(&Checkout::Detach(head.clone())), "checkout")?;
+        if let Err(e) = record_detached(git, index, &head) {
+            support::warn(&format!("could not record #{index}'s head under {DETACHED}: {e}"));
+        }
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
+        say_left_behind(git, &left);
+        prune_detached(git, &stood_on, Some(index));
         return post(rt, git, args);
     }
 
@@ -123,24 +141,134 @@ fn checkout(
     refuse_checked_out_elsewhere(git, &branch, index)?;
     let before = git.ref_id(&format!("refs/heads/{branch}"))?;
     update_branch(git, remote, pr, &branch, args.force, &again)?;
-    place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
+    place(rt.term(), git, (remote, slug, pr), (&branch, before.as_deref()), || {
+        say_left_behind(git, &left);
+        prune_detached(git, &stood_on, None);
+    })?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     post(rt, git, args)
 }
 
+/// Refuse to move this work tree's HEAD while git has an operation stopped half-way in it: a
+/// switch under a rebase, a merge, a cherry-pick, a revert or a bisect breaks it without a word.
+fn refuse_mid_operation(git: &dyn GitCtx, index: i64) -> Result<()> {
+    let elsewhere = format!("check out #{index} into a new worktree with `--worktree PATH`");
+    support::refuse_mid_operation(git, &format!("checking out #{index} here"), Some(&elsewhere))
+}
+
+/// Where a `--detach` checkout records the head commit it fetched (`refs/gea/pr/<n>`): a commit
+/// the server has, which moving off it leaves behind nothing that is lost.
+const DETACHED: &str = "refs/gea/pr";
+
+/// What holds a commit besides `HEAD`: a branch, a tag, a remote-tracking branch, or a
+/// [`DETACHED`] record of a pull request's head.
+const HELD_ELSEWHERE: [&str; 4] = ["--branches", "--tags", "--remotes", "--glob=refs/gea/pr/*"];
+
+/// Record `head`, pull request `index`'s head commit a `--detach` checkout fetched, under
+/// [`DETACHED`]: moving off it later is not leaving commits behind.
+fn record_detached(git: &dyn GitCtx, index: i64, head: &str) -> Result<()> {
+    git.run(&["update-ref", &format!("{DETACHED}/{index}"), head]).map(|_| ())
+}
+
+/// The [`DETACHED`] records this work tree's HEAD is on, detached: those a checkout that moves it
+/// may forget ([`prune_detached`]). None on a branch.
+fn detached_records_here(git: &dyn GitCtx) -> Vec<String> {
+    if !matches!(git.current_branch(), Ok(None)) {
+        return Vec::new();
+    }
+    let on = git.stdout_of(&["for-each-ref", "--points-at=HEAD", "--format=%(refname)", DETACHED]);
+    on.map(|on| on.lines().map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Forget `stood_on`, the [`DETACHED`] records this work tree's HEAD was on before a checkout moved
+/// it ([`detached_records_here`]), but `keep`'s (the pull request just checked out detached) and
+/// any another worktree's HEAD is on still. Best-effort: one left over only keeps a commit the
+/// server has.
+fn prune_detached(git: &dyn GitCtx, stood_on: &[String], keep: Option<i64>) {
+    let kept = keep.map(|n| format!("{DETACHED}/{n}"));
+    for refname in stood_on.iter().filter(|r| Some(r.as_str()) != kept.as_deref()) {
+        forget_unless_stood_on(git, refname);
+    }
+}
+
+/// Forget pull request `index`'s [`DETACHED`] record (`pr clean`), unless a worktree's HEAD is on
+/// it still.
+pub(crate) fn forget_detached(git: &dyn GitCtx, index: i64) {
+    forget_unless_stood_on(git, &format!("{DETACHED}/{index}"));
+}
+
+/// Delete `refname`, a [`DETACHED`] record, unless any worktree's HEAD is on its commit
+/// (`git worktree list --porcelain`), and only from where it was read. Best-effort.
+fn forget_unless_stood_on(git: &dyn GitCtx, refname: &str) {
+    let Ok(Some(at)) = git.ref_id(refname) else { return };
+    let Ok(listed) = git.stdout_of(&["worktree", "list", "--porcelain"]) else { return };
+    if listed.lines().filter_map(|l| l.strip_prefix("HEAD ")).any(|head| head == at) {
+        return;
+    }
+    let _ = git.try_run(&["update-ref", "-d", refname, &at]);
+}
+
+/// On a detached HEAD, the commits it has that no branch, tag or remote-tracking branch holds,
+/// newest first: what a checkout that moves HEAD would leave behind.
+fn detached_commits(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
+    if git.current_branch()?.is_some() {
+        return Ok(Vec::new());
+    }
+    git.commits_only_in("HEAD", &HELD_ELSEWHERE)
+}
+
+/// Name the commits [`detached_commits`] found that the checkout really left behind (HEAD may
+/// now be on them), and how to keep them: git's own warning about them is never shown, since
+/// gea captures what git says.
+///
+/// Best-effort: the checkout is done by then, so a failure to look is a warning naming the
+/// commits as they were before, never the command's failure.
+fn say_left_behind(git: &dyn GitCtx, before: &[(String, String)]) {
+    let Some((tip, _)) = before.first() else { return };
+    let mut held = vec!["HEAD"];
+    held.extend(HELD_ELSEWHERE);
+    let left = match git.commits_only_in(tip, &held) {
+        Ok(left) => left,
+        Err(e) => {
+            support::warn(&crate::output::table::defang_prose_line(&format!(
+                "could not tell whether the commits on the detached HEAD this checkout left are \
+                 held elsewhere ({e}); {}",
+                left_behind(before).unwrap_or_default()
+            )));
+            return;
+        }
+    };
+    if let Some(warning) = left_behind(&left) {
+        support::warn(&crate::output::table::defang_prose_line(&warning));
+    }
+}
+
+/// The warning for commits a checkout left behind on the detached HEAD it moved from, newest
+/// first, naming each and the command that keeps them; `None` when there are none.
+fn left_behind(left: &[(String, String)]) -> Option<String> {
+    let (tip, _) = left.first()?;
+    Some(format!(
+        "the detached HEAD this checkout left had {} commit(s) that no branch holds: {}; keep \
+         them with `{}`",
+        left.len(),
+        support::name_commits(left),
+        support::git_hint(&["branch", "NAME", tip])
+    ))
+}
+
 /// Check out `branch` ([`switch_to`]), then give it its upstream and record ([`track`]): only
 /// once it is checked out, so a refused switch leaves the branch as it was configured, with
-/// only its move to undo.
+/// only its move to undo. `switched` runs as soon as the switch is done, before anything that
+/// may fail after it: what the move left behind is said whatever follows.
 fn place(
     term: &crate::output::Term,
     git: &dyn GitCtx,
-    remote: &str,
-    slug: &RepoSlug,
-    pr: &PullRequest,
-    branch: &str,
-    before: Option<&str>,
+    (remote, slug, pr): (&str, &RepoSlug, &PullRequest),
+    (branch, before): (&str, Option<&str>),
+    switched: impl FnOnce(),
 ) -> Result<()> {
     switch_to(git, branch, before)?;
+    switched();
     track(term, git, remote, slug, pr, branch)
 }
 
@@ -284,7 +412,7 @@ fn retry(args: &Args, index: i64, host: &HostKey, slug: &RepoSlug) -> Command {
         Some(slug),
     );
     let cmd = match &args.branch {
-        Some(name) => cmd.flag_value("-b", name),
+        Some(name) => cmd.flag_value("-b", name.as_str()),
         None => cmd,
     };
     let cmd = if args.detach { cmd.flag("--detach") } else { cmd };
@@ -399,7 +527,7 @@ fn fetch_head_commit(
     // Not advertised, so not fetched by that name: the API's commit, if it is here already or
     // the head branch, in the repository `remote` points at, brings it.
     let head = pr.head.as_ref();
-    let from_api = head.map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
+    let from_api = head.map(|h| h.sha.as_str()).filter(|sha| is_object_id(sha));
     if let Some(sha) = from_api {
         let commit = format!("{sha}^{{commit}}");
         if git.rev_exists(&commit)? {
@@ -409,7 +537,10 @@ fn fetch_head_commit(
             side.and_then(|b| b.repo.as_ref()).map(|r| r.full_name.to_lowercase())
         };
         let in_base = name(head).is_some() && name(head) == name(pr.base.as_ref());
-        if let Some(branch) = head.map(|h| h.r#ref.as_str()).filter(|b| in_base && !b.is_empty()) {
+        // A name git would take as a branch: anything else (`a:refs/heads/main`) is a refspec
+        // that writes a local ref, or an option.
+        let named = |b: &&str| in_base && branch_name_problem(b).is_none();
+        if let Some(branch) = head.map(|h| h.r#ref.as_str()).filter(named) {
             let refname = format!("refs/heads/{branch}");
             // A fallback: a failure falls through to the explanation below, except a dry run's
             // withheld fetch, which is what the preview stops at.
@@ -492,10 +623,12 @@ fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
 /// either somebody else's or does not exist. It is also collision-proof, which a contributor's
 /// `patch-1` very much is not: a fork's `main` taken for the local `main` would move it onto the
 /// fork's unmerged commits. A head in this repository named like the base or the default branch
-/// ([`super::cleanup::protected_name`]) is `pr/<number>` too; only `-b` names one of those.
+/// ([`super::cleanup::protected_name`]) is `pr/<number>` too; only `-b` names one of those. So
+/// is a head branch git would not take as a branch name: the server's name is somebody else's
+/// text, and one starting with `-` would reach git as an option.
 pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> String {
     if let Some(name) = &args.branch {
-        return name.clone();
+        return name.as_str().to_owned();
     }
     let index = pr.number.get();
     match pr.head.as_ref() {
@@ -503,6 +636,7 @@ pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> St
             if common::head_in_repo(slug, pr)
                 && !head.r#ref.is_empty()
                 && !head.r#ref.contains('/')
+                && branch_name_problem(&head.r#ref).is_none()
                 && !super::cleanup::protected_name(&head.r#ref, pr) =>
         {
             head.r#ref.clone()
@@ -596,6 +730,186 @@ mod tests {
         });
         assert_eq!(at(&["gea"], &default), "pr/42", "named like the default branch");
         assert_eq!(at(&["gea", "-b", "main"], &into_main), "main", "-b is what was asked for");
+    }
+
+    /// Bug this prevents: a pull request from this repository whose head branch is called `-f`
+    /// checked out as the local branch `-f`, so the switch ran `git checkout -f --` and threw
+    /// away the staged and unstaged work in the checkout. A head branch git would not take as a
+    /// branch name is `pr/<number>`, and `-b` takes only a name git would.
+    #[test]
+    fn a_head_branch_git_would_not_take_as_a_name_is_never_the_local_branch() {
+        for head in ["-f", "--force", "a..b", "x.lock", "a b", "HEAD", "@"] {
+            let at = local_branch(&args(&["gea"]), &base(), &pr(head, Some("them/proj"), 0));
+            assert_eq!(at, "pr/42", "{head:?}");
+        }
+        for bad in ["-f", "a..b"] {
+            #[derive(clap::Parser, Debug)]
+            struct Harness {
+                #[command(flatten)]
+                args: Args,
+            }
+            let parsed = <Harness as clap::Parser>::try_parse_from(["gea", &format!("-b={bad}")]);
+            assert!(parsed.is_err(), "-b {bad:?} was taken");
+        }
+    }
+
+    /// Bug this prevents, with real git: a branch called `-f` (from the server, or there already)
+    /// switched to as `git checkout -f --`, discarding the work tree's changes. Refused, the work
+    /// as it was.
+    #[test]
+    fn switching_to_a_branch_named_like_an_option_keeps_the_work() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f"), "committed\n").unwrap();
+        sh(&["add", "f"]);
+        sh(&["commit", "-q", "-m", "a"]);
+        sh(&["update-ref", "refs/heads/-f", "HEAD"]);
+        std::fs::write(root.join("f"), "my edit\n").unwrap();
+        let git = GitCli::in_dir(root);
+        let e = switch_to(&git, "-f", None).expect_err("refused");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "my edit\n");
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("main"));
+    }
+
+    /// Bug this prevents: `pr checkout` in a work tree stopped half-way through a merge (or a
+    /// rebase, cherry-pick, revert or bisect) switching branches under it, which breaks it
+    /// without a word. Refused, naming it, how to finish it, and `--worktree`.
+    #[test]
+    fn a_checkout_in_the_middle_of_a_merge_is_refused() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(sh(&["init", "-q", "-b", "main"]));
+        std::fs::write(root.join("f"), "a\n").unwrap();
+        assert!(sh(&["add", "f"]) && sh(&["commit", "-q", "-m", "a"]));
+        assert!(sh(&["checkout", "-q", "-b", "other"]));
+        std::fs::write(root.join("f"), "other\n").unwrap();
+        assert!(sh(&["commit", "-q", "-am", "other"]));
+        assert!(sh(&["checkout", "-q", "main"]));
+        std::fs::write(root.join("f"), "main\n").unwrap();
+        assert!(sh(&["commit", "-q", "-am", "main"]));
+        let git = GitCli::in_dir(root);
+        refuse_mid_operation(&git, 42).expect("nothing stopped yet");
+        assert!(!sh(&["merge", "other"]), "stopped on the conflict");
+        let e = refuse_mid_operation(&git, 42).expect_err("in the middle of a merge");
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("in the middle of a merge"), "{said}");
+        assert!(said.contains("git merge --abort") && said.contains("--worktree PATH"), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents, with real git: `pr checkout 5 --detach` then `pr checkout 6` warning
+    /// that #5's head commit, which nothing local held, was left behind, though the server has it.
+    /// A detached checkout records the commit it fetched under `refs/gea/pr/<n>`, and what is
+    /// held there is never left behind.
+    #[test]
+    fn a_detached_pull_requests_head_is_never_left_behind() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "the pull request's"]);
+        let head = sh(&["rev-parse", "HEAD"]);
+        sh(&["reset", "-q", "--hard", "HEAD~1"]);
+        let git = GitCli::in_dir(root);
+        git.checkout(&Checkout::Detach(head.clone())).unwrap();
+        record_detached(&git, 5, &head).unwrap();
+        assert!(detached_commits(&git).unwrap().is_empty(), "the server's, recorded");
+        sh(&["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let left = detached_commits(&git).unwrap();
+        assert_eq!(left.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["mine"]);
+        // Bug this prevents: every `--detach` leaving a `refs/gea/pr/<n>` behind for good, or
+        // the other way, moving off one record dropping another worktree's. A checkout drops
+        // only the records this worktree stood on and moved off, and never one another
+        // worktree's HEAD is on.
+        let records = || sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]);
+        sh(&["checkout", "-q", "--detach", &head]);
+        let other = repo.path().join("other");
+        sh(&["worktree", "add", "-q", "--detach", other.to_str().unwrap(), &head]);
+        record_detached(&git, 6, "HEAD~1").unwrap(); // a record this worktree is not on
+        let stood_on = detached_records_here(&git);
+        assert_eq!(stood_on, ["refs/gea/pr/5"]);
+        sh(&["checkout", "-q", "main"]);
+        prune_detached(&git, &stood_on, None);
+        assert_eq!(records(), "refs/gea/pr/5\nrefs/gea/pr/6", "the other worktree is on 5");
+        sh(&["worktree", "remove", "--force", other.to_str().unwrap()]);
+        prune_detached(&git, &stood_on, None);
+        assert_eq!(records(), "refs/gea/pr/6", "moved off 5; 6 was never stood on here");
+        // Bug this prevents: `pr clean 6` dropping the record a worktree's HEAD is on. Forgetting
+        // one by its number keeps it while any worktree stands on it.
+        sh(&["checkout", "-q", "--detach", "refs/gea/pr/6"]);
+        forget_detached(&git, 6);
+        assert_eq!(records(), "refs/gea/pr/6", "this worktree is on it");
+        sh(&["checkout", "-q", "--detach", &head]);
+        forget_detached(&git, 6);
+        assert_eq!(records(), "", "no worktree is on it");
+    }
+
+    /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its
+    /// own, which no branch holds, leaving them behind without a word (gea captures git's
+    /// warning). Each is named, and how to keep them; commits a branch still holds are not.
+    #[test]
+    fn commits_a_detached_head_leaves_behind_are_named() {
+        use gitea_core::context::git::FakeGit;
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let lines = [format!("{a} second"), format!("{b} first")];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let git = FakeGit::repo().with_commits_only_in("HEAD", &lines);
+        let before = detached_commits(&git).unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(detached_commits(&git.with_branch("main")).unwrap().is_empty(), "on a branch");
+        let said = left_behind(&before).expect("two left");
+        assert!(said.contains("2 commit(s) that no branch holds"), "{said}");
+        assert!(said.contains("aaaaaaaaaaaa second; bbbbbbbbbbbb first"), "{said}");
+        assert!(said.contains(&format!("git branch NAME {a}")), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+        assert_eq!(left_behind(&[]), None);
+        // Bug this prevents: a checkout that was done reported as failed (and `post` never
+        // run) because looking again at what it left behind failed. That is a warning.
+        let unreadable = [("-not-an-id".to_owned(), "s".to_owned())];
+        let () = say_left_behind(&FakeGit::repo(), &unreadable);
     }
 
     /// Bug this prevents: naming a local branch after an AGit pull request's internal ref, which is
@@ -726,7 +1040,7 @@ mod tests {
     fn a_failed_fallback_fetch_is_explained() {
         use gitea_core::context::git::{FakeGit, GitOutput};
         let pull = "refs/pull/5/head";
-        let mut same_repo = with_sha("apisha");
+        let mut same_repo = with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5");
         let repo = |full: &str| {
             Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
         };
@@ -751,11 +1065,18 @@ mod tests {
     fn an_unadvertised_head_falls_back_to_the_api_commit_only_when_present() {
         use gitea_core::context::git::FakeGit;
         let pull = "refs/pull/5/head";
-        let present = FakeGit::repo().with_rev("apisha^{commit}");
-        let head = fetch_head_commit(&present, "origin", pull, &with_sha("apisha"), AGAIN).unwrap();
-        assert_eq!(head, "apisha^{commit}");
+        let present = FakeGit::repo().with_rev("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5^{commit}");
+        let head = fetch_head_commit(
+            &present,
+            "origin",
+            pull,
+            &with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"),
+            AGAIN,
+        )
+        .unwrap();
+        assert_eq!(head, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5^{commit}");
 
-        for p in [with_sha("apisha"), with_sha("")] {
+        for p in [with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"), with_sha("")] {
             let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p, AGAIN).unwrap_err();
             assert_eq!(e.exit_code(), 2);
             assert!(
@@ -773,7 +1094,7 @@ mod tests {
     fn an_unadvertised_head_is_never_fetched_by_its_pull_ref() {
         use gitea_core::context::git::FakeGit;
         let pull = "refs/pull/5/head";
-        let mut same_repo = with_sha("apisha");
+        let mut same_repo = with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5");
         let repo = |full: &str| {
             Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
         };
@@ -790,8 +1111,15 @@ mod tests {
         assert!(lines.contains("fetch origin refs/heads/feature"), "{lines}");
         assert!(!lines.contains(&format!("fetch origin {pull}")), "{lines}");
 
-        let present = FakeGit::repo().with_rev("apisha^{commit}");
-        fetch_head_commit(&present, "origin", pull, &with_sha("apisha"), AGAIN).unwrap();
+        let present = FakeGit::repo().with_rev("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5^{commit}");
+        fetch_head_commit(
+            &present,
+            "origin",
+            pull,
+            &with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"),
+            AGAIN,
+        )
+        .unwrap();
         assert!(!present.command_lines().iter().any(|l| l.starts_with("fetch")), "already here");
     }
 
@@ -850,7 +1178,9 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
-            lines.contains("merge-base --is-ancestor refs/heads/feature fresh^{commit}"),
+            lines.contains(
+                "merge-base --is-ancestor --end-of-options refs/heads/feature fresh^{commit}"
+            ),
             "{lines}"
         );
         assert!(lines.contains("update-ref refs/heads/feature fresh^{commit} old"), "{lines}");
@@ -913,16 +1243,40 @@ mod tests {
         let git = gitea_core::context::git::FakeGit::repo().with_in_the_way(&["local.toml"]);
         let slug = RepoSlug::new("them", "proj");
         let pr = pr("tabs", Some("them/proj"), 0);
-        let e = place(&testing_term(), &git, "origin", &slug, &pr, "tabs", Some("0ld"))
+        let e = place(&testing_term(), &git, ("origin", &slug, &pr), ("tabs", Some("0ld")), || {})
             .expect_err("refused");
         assert!(e.to_string().contains("local.toml"), "{e}");
         assert!(git.config_snapshot().is_empty(), "{:?}", git.config_snapshot());
         let fine = gitea_core::context::git::FakeGit::repo();
-        place(&testing_term(), &fine, "origin", &slug, &pr, "tabs", Some("0ld")).unwrap();
+        place(&testing_term(), &fine, ("origin", &slug, &pr), ("tabs", Some("0ld")), || {})
+            .unwrap();
         assert_eq!(
             fine.config_snapshot().get("branch.tabs.merge").map(String::as_str),
             Some("refs/heads/tabs")
         );
+    }
+
+    /// Bug this prevents: a switch that went through, whose upstream or record then failed to be
+    /// written, never saying what it left behind on the detached HEAD it moved off (nor forgetting
+    /// the record it stood on). Once the switch is done, that is said first, whatever follows.
+    #[test]
+    fn what_a_done_switch_left_behind_is_said_though_tracking_fails() {
+        let git = gitea_core::context::git::FakeGit::repo().with_refused_config("gea-pr");
+        let slug = RepoSlug::new("them", "proj");
+        let pr = pr("tabs", Some("them/proj"), 0);
+        let said = std::cell::Cell::new(false);
+        let e = place(&testing_term(), &git, ("origin", &slug, &pr), ("tabs", None), || {
+            said.set(true);
+        })
+        .expect_err("the record could not be written");
+        assert!(e.to_string().contains("could not lock config file"), "{e}");
+        assert!(said.get(), "the switch was done: what it left is said");
+        // A refused switch says nothing of the kind: nothing moved.
+        let refused = gitea_core::context::git::FakeGit::repo().with_in_the_way(&["x"]);
+        let said = std::cell::Cell::new(false);
+        place(&testing_term(), &refused, ("origin", &slug, &pr), ("tabs", None), || said.set(true))
+            .expect_err("refused");
+        assert!(!said.get());
     }
 
     fn testing_term() -> crate::output::Term {
@@ -1010,7 +1364,10 @@ mod tests {
         let git = current_feature();
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}"),
+            "{lines}"
+        );
         assert!(!lines.contains(":feature"), "no refspec into the checked-out branch: {lines}");
     }
 
@@ -1043,7 +1400,10 @@ mod tests {
         let git = current_feature().with_status(" M f.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}"),
+            "{lines}"
+        );
 
         let refused = current_feature().with_status(" M f.txt\n").with_diverged_branch();
         let e = update_branch(&refused, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
@@ -1099,7 +1459,7 @@ mod tests {
         assert!(
             git.command_lines()
                 .join("\n")
-                .contains("merge --ff-only --no-overwrite-ignore fresh^{commit}")
+                .contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}")
         );
         let git = diverged_feature().with_status("?? scratch.txt\n");
         let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN)
@@ -1116,7 +1476,10 @@ mod tests {
         let git = current_feature().with_status("?? scratch.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}"),
+            "{lines}"
+        );
         assert!(!lines.contains("-B feature"), "{lines}");
     }
 
@@ -1135,8 +1498,8 @@ mod tests {
         let said = |argv: &[&str]| retry(&parse(argv), 5, &host, &slug).to_string();
         assert_eq!(said(&["x", "5"]), "gea pr checkout 5 --host h -R o/r");
         assert_eq!(
-            said(&["x", "5", "-b", "my work", "-f"]),
-            "gea pr checkout 5 --host h -R o/r -b 'my work' -f"
+            said(&["x", "5", "-b", "my$work", "-f"]),
+            "gea pr checkout 5 --host h -R o/r -b 'my$work' -f"
         );
         assert_eq!(said(&["x", "5", "--detach"]), "gea pr checkout 5 --host h -R o/r --detach");
     }
@@ -1165,7 +1528,10 @@ mod tests {
         let lines = git.command_lines();
         // On the branch, not detached at its tip: the branch is free, and the push configuration
         // `track` writes is for the branch the worktree is on.
-        assert!(lines.iter().any(|l| l == "worktree add ../review feature"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "worktree add --end-of-options ../review feature"),
+            "{lines:?}"
+        );
         assert!(!lines.iter().any(|l| l.starts_with("checkout")), "{lines:?}");
     }
 
@@ -1242,7 +1608,9 @@ mod tests {
         assert_eq!(placed, Placed::Detached("/fake/feature".into()));
         let lines = git.command_lines();
         assert!(
-            lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
+            lines
+                .iter()
+                .any(|l| l == "worktree add --detach --end-of-options ../review fresh^{commit}"),
             "{lines:?}"
         );
         assert!(
@@ -1287,7 +1655,7 @@ mod tests {
             assert!(matches!(placed, Placed::Detached(_)), "{placed:?}");
             let lines = git.command_lines();
             assert!(
-                lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
+                lines.iter().any(|l| l == "worktree add --detach --end-of-options ../review fresh^{commit}"),
                 "{lines:?}"
             );
             assert!(

@@ -484,11 +484,93 @@ pub async fn run(
                 let place = BaseBranch { slug: &found.slug, name: base, remote: remote.as_deref() };
                 return Err(explain_manual_refusal(err, commit, &place));
             }
-            (Err(err), _) => return Err(err),
+            // `--auto` that failed may have been scheduled all the same: what it says about that
+            // is kept, never replaced by a reading of the dependencies.
+            (Err(err), Strategy::Merge { when: When::ChecksPass, .. }) => {
+                return Err(maybe_scheduled(err, &found, rt.host()));
+            }
+            (Err(err), _) => return Err(blocked_by_dependencies(&api, &found, err).await),
         }
     }
     report(rt, &found, &strategy);
     Ok(())
+}
+
+/// A merge refused with a bare 500, as Gitea answers one blocked by an open dependency (its
+/// `ErrDependenciesLeft` reaches the API as an internal error, whose message only an admin
+/// sees): when the pull request has open dependencies, the refusal names them. Any other error,
+/// or one the dependencies cannot be read for, is returned as it came.
+async fn blocked_by_dependencies(
+    api: &gitea_client::Api,
+    found: &common::Found,
+    err: Error,
+) -> Error {
+    use futures::TryStreamExt;
+    if !matches!(err.kind(), ErrorKind::ServerError { status: 500, .. }) {
+        return err;
+    }
+    let index = found.pr.number.to_string();
+    let q = gitea_client::query::IssueListIssueDependenciesQuery::default();
+    let Ok(deps) = api
+        .issue()
+        .list_issue_dependencies(&found.slug.owner, &found.slug.name, &index, &q)
+        .try_collect::<Vec<_>>()
+        .await
+    else {
+        return err;
+    };
+    let open: Vec<String> = deps
+        .iter()
+        .filter(|d| d.state == gitea_model::StateType::Open)
+        .map(|d| match d.repository.as_ref().map(|r| r.full_name.as_str()) {
+            Some(repo) if !found.slug.is_full_name(repo) => format!("{repo}#{}", d.number),
+            _ => format!("#{}", d.number),
+        })
+        .collect();
+    if open.is_empty() {
+        return err;
+    }
+    Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("pull request #{}", found.pr.number)),
+        state: Some("blocked by open dependencies".to_owned()),
+        server_message: crate::output::table::defang_line(&format!(
+            "#{} depends on {}, which {} still open; Gitea merges it only once {} closed or \
+             merged",
+            found.pr.number,
+            open.join(", "),
+            if open.len() == 1 { "is" } else { "are" },
+            if open.len() == 1 { "that is" } else { "they are" },
+        )),
+    })
+}
+
+/// `--auto` that failed where the server may have scheduled the merge before the failure (the
+/// answer lost, a timeout once connected, a server error after the request): gea cannot tell, so
+/// the error says how to look, and how to cancel a merge that should not happen. Not for a
+/// request that never left.
+fn maybe_scheduled(err: Error, found: &common::Found, host: &HostKey) -> Error {
+    // A request that never left scheduled nothing: a name that did not resolve, a connection,
+    // a TLS handshake or a proxy that never opened, a timeout while connecting.
+    let never_left = err.ctx.unsent
+        || matches!(
+            err.kind(),
+            ErrorKind::Dns { .. }
+                | ErrorKind::Connect { .. }
+                | ErrorKind::Tls { .. }
+                | ErrorKind::TlsElsewhere { .. }
+                | ErrorKind::Proxy { .. }
+                | ErrorKind::Timeout { phase: gitea_core::error::Phase::Connect, .. }
+        );
+    if never_left || !matches!(err.exit_code(), 6 | 7) {
+        return err;
+    }
+    let n = found.pr.number;
+    let view = found.command(host, &format!("pr view {n}"));
+    let cancel = found.command(host, &format!("pr merge {n} --disable-auto"));
+    err.with_hint(format!(
+        "the server may have scheduled the merge before this failed; `{view}` shows whether it \
+         did, and `{cancel}` cancels it"
+    ))
 }
 
 /// The base branch a manual merge's commit has to be on, and the checkout's remote for its
@@ -1056,6 +1138,147 @@ mod tests {
         (testing::run_argv(&argv, fake.clone(), testing::checkout), fake)
     }
 
+    /// Bug this prevents: `pr merge --auto` whose answer was lost (a server error, a timeout)
+    /// failing with no word of the merge the server may have scheduled before it; nothing in gea
+    /// could clear it up afterwards. The error says how to look, and how to cancel it.
+    #[test]
+    fn an_auto_merge_that_may_have_been_scheduled_says_how_to_cancel_it() {
+        let (result, _) = merge_answering(Canned::json(502, r#"{"message":""}"#), &["--auto"]);
+        let err = result.expect_err("a server error");
+        let hint = err.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("may have scheduled the merge"), "{hint}");
+        assert!(
+            hint.contains("`gea pr merge 5 --disable-auto --host forge.test -R acme/r`"),
+            "{hint}"
+        );
+        testing::assert_pasteable(&hint);
+        // A refusal is not a lost answer: nothing was scheduled.
+        let (result, _) =
+            merge_answering(Canned::json(405, r#"{"message":"not allowed"}"#), &["--auto"]);
+        assert!(result.unwrap_err().ctx.hint.is_none_or(|h| !h.contains("--disable-auto")));
+    }
+
+    /// Bug this prevents: "the server may have scheduled the merge" said of a request that never
+    /// left (a name that did not resolve, a connection or a proxy that never opened). Only a
+    /// failure after the request may have reached the server says it.
+    #[test]
+    fn only_a_request_that_may_have_been_sent_may_have_scheduled_the_merge() {
+        use gitea_core::error::Phase;
+        let found = common::Found { slug: RepoSlug::new("o", "r"), pr: PullRequest::default() };
+        let host = HostKey::parse("forge.test").unwrap();
+        let hinted = |e: Error| maybe_scheduled(e, &found, &host).ctx.hint.is_some();
+        let never_left = [
+            Error::new(ErrorKind::Dns { host: "h".into() }),
+            Error::new(ErrorKind::Connect {
+                host: "h".into(),
+                port: 443,
+                cause: "refused".into(),
+                scheme: "https".into(),
+            }),
+            Error::new(ErrorKind::Proxy { proxy: "p".into(), cause: "refused".into() }),
+            Error::new(ErrorKind::Timeout {
+                host: "h".into(),
+                after: std::time::Duration::from_secs(1),
+                phase: Phase::Connect,
+            }),
+            Error::new(ErrorKind::Timeout {
+                host: "h".into(),
+                after: std::time::Duration::from_secs(1),
+                phase: Phase::Headers,
+            })
+            .unsent(),
+        ];
+        for e in never_left {
+            assert!(!hinted(e), "never sent");
+        }
+        let timeout = ErrorKind::Timeout {
+            host: "h".into(),
+            after: std::time::Duration::from_secs(1),
+            phase: Phase::Headers,
+        };
+        assert!(hinted(Error::new(timeout)), "the answer was lost");
+        let server = ErrorKind::ServerError { status: 502, server_message: String::new() };
+        assert!(hinted(Error::new(server)), "the server failed after it");
+    }
+
+    /// Bug this prevents: a merge blocked by an open dependency shown as a bare 500 (Gitea's
+    /// `ErrDependenciesLeft` is an internal error, its message shown to admins only). The
+    /// refusal names the open dependencies; a 500 with none open stays the server's error.
+    #[test]
+    fn a_merge_blocked_by_an_open_dependency_names_it() {
+        let run_with = |extra: &[&str], deps: &'static str| {
+            let pr = r#"{"number":5,"title":"t","state":"open","mergeable":true,
+                "html_url":"https://forge.test/acme/r/pulls/5",
+                "head":{"ref":"feature","sha":"0123456789abcdef0123456789abcdef01234567"},
+                "base":{"ref":"main"}}"#;
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/acme/r/pulls/5",
+                Canned::json(200, pr),
+            );
+            let fake = testing::on_fn(
+                fake,
+                "GET",
+                "/api/v1/repos/acme/r/issues/5/dependencies",
+                move |c| testing::paged(c, deps),
+            );
+            let fake =
+                Arc::new(testing::on(fake, "POST", MERGE, Canned::json(500, r#"{"message":""}"#)));
+            let mut argv = vec!["pr", "merge", "5", "-R", "acme/r"];
+            argv.extend_from_slice(extra);
+            testing::run_argv(&argv, fake, testing::checkout)
+        };
+        let run = |deps: &'static str| run_with(&[], deps);
+        // `--auto` whose request failed may have been scheduled all the same: that says so, and
+        // is never replaced by the dependencies.
+        let err = run_with(&["--auto"], r#"[{"number":3,"state":"open"}]"#).expect_err("failed");
+        let hint = err.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("--disable-auto"), "{hint}");
+        let err = run(r#"[{"number":3,"state":"open"},{"number":4,"state":"closed"},{"number":9,"state":"open","repository":{"full_name":"other/lib"}}]"#)
+            .expect_err("blocked");
+        assert_eq!(err.exit_code(), 1, "{err}");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("#5 depends on #3, other/lib#9, which are still open"), "{said}");
+        assert!(!said.contains("#4"), "{said}");
+        let err = run("[]").expect_err("a server error");
+        assert!(matches!(err.kind(), ErrorKind::ServerError { .. }), "{err:?}");
+    }
+
+    /// `pr merge -d` on a pull request that is already merged deletes nothing: gea deletes the
+    /// head branch only through the merge itself (Gitea's own `delete_branch_after_merge`,
+    /// which retargets what is stacked on it), and the server refuses that merge. No branch on
+    /// the server is touched, a fork's another pull request comes from included, and no local
+    /// branch either.
+    #[test]
+    fn merge_d_on_a_merged_pull_request_deletes_nothing() {
+        let pr = r#"{"number":5,"title":"t","state":"closed","merged":true,
+            "html_url":"https://forge.test/acme/r/pulls/5",
+            "head":{"ref":"feature","sha":"0123456789abcdef0123456789abcdef01234567",
+                    "repo":{"full_name":"alice/r"}},
+            "base":{"ref":"main"}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/acme/r/pulls/5",
+            Canned::json(200, pr),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            MERGE,
+            Canned::json(405, r#"{"message":"The PR is already merged"}"#),
+        ));
+        let result =
+            testing::run_argv(&["pr", "merge", "5", "-R", "acme/r", "-d"], fake.clone(), || {
+                gitea_core::context::git::FakeGit::repo().with_branch("feature")
+            });
+        result.expect_err("already merged");
+        let deletes: Vec<String> =
+            testing::requests(&fake).into_iter().filter(|r| r.starts_with("DELETE")).collect();
+        assert!(deletes.is_empty(), "{deletes:?}");
+    }
+
     /// Bug this prevents: a refused merge reported as done, exit 0. The refusal handling for a
     /// manual merge once swallowed every other style's error, and no test ran the command
     /// whole: the tests above call the client or the helper, never `run`, which is where the
@@ -1375,7 +1598,7 @@ mod tests {
     }
 
     fn deleted(git: &gitea_core::context::git::FakeGit) -> bool {
-        git.action_starting_with(&["branch", "-D", "topic"]).is_some()
+        git.action_starting_with(&["branch", "-D", "--end-of-options", "topic"]).is_some()
     }
 
     /// The local branch goes when everything on it reached the server: its tip is the pull
@@ -1405,6 +1628,47 @@ mod tests {
             "nothing switched either: {:?}",
             git.command_lines()
         );
+    }
+
+    /// The same with real git, as `pr merge -d` meets it: on `topic`, pushed and then given a
+    /// commit of its own. The branch and the commit stay, and nothing is switched; once the
+    /// commit is the head's too, the branch goes and the checkout moves to the base.
+    #[test]
+    fn a_checked_out_branch_with_an_unpushed_commit_survives_merge_d_with_real_git() {
+        use gitea_core::context::git::{GitCli, GitCtx};
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path();
+        let sh = |args: &[&str]| -> String {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&["checkout", "-q", "-b", "topic"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "pushed"]);
+        let pushed = sh(&["rev-parse", "HEAD"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "not pushed"]);
+        let mine = sh(&["rev-parse", "HEAD"]);
+        let mut found = merged_pr();
+        found.pr.head.as_mut().unwrap().sha = pushed;
+        let git = GitCli::in_dir(root);
+        prune_local(&git, &testing::term(), &found, Some("origin"));
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("topic"), "not switched");
+        assert_eq!(git.ref_id("refs/heads/topic").unwrap(), Some(mine.clone()), "kept");
+
+        found.pr.head.as_mut().unwrap().sha = mine;
+        prune_local(&git, &testing::term(), &found, Some("origin"));
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("main"));
+        assert_eq!(git.ref_id("refs/heads/topic").unwrap(), None, "everything on it is the head's");
     }
 
     /// Bug this prevents: a head commit this clone never fetched read as "the branch has unpushed

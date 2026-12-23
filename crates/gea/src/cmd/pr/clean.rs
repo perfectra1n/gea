@@ -84,6 +84,8 @@ async fn tidy(
     by: Match,
 ) -> Result<()> {
     let Here { git, api, term, target } = *here;
+    // The base's fast-forward, done, that left the uncommitted changes in conflict: the answer.
+    let mut left_in_conflict: Option<String> = None;
     let host = target.key;
     let n = found.pr.number;
     if PrState::from(&found.pr).is_open() {
@@ -126,6 +128,7 @@ async fn tidy(
         ),
         Some(Pruned::Deleted { branch, switched_to }) => {
             if let Some(base) = switched_to {
+                let mut conflicts = None;
                 let level =
                     remote.map_or(FastForward::Failed, |r| cleanup::fast_forward(git, base, r));
                 let said = match level {
@@ -139,12 +142,24 @@ async fn tidy(
                         blocked.said(),
                         blocked.them()
                     ),
+                    // Warned at once, so no later failure can drop it, and the command's answer
+                    // once the rest is cleaned up.
+                    FastForward::Conflicts(said) => {
+                        support::warn(&conflicts_warning(base, &said));
+                        conflicts = Some(base.clone());
+                        format!("switched to {base}, but its fast-forward left conflicts")
+                    }
                 };
                 support::note(term, &defang_line(&said));
+                left_in_conflict = conflicts;
             }
             support::note(term, &defang_line(&format!("deleted local branch {branch}")));
         }
     }
+
+    // The record `pr checkout --detach` kept of its head goes with its local branch.
+    // (Not while a worktree's HEAD is on it.)
+    super::checkout::forget_detached(git, n.get());
 
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
     if let Some(refused) = refusal(&done, host) {
@@ -157,7 +172,8 @@ async fn tidy(
     cleanup::note_remote_head(term, host, &done);
 
     if let Some(fork) = fork_slug(found)
-        && let Ok(Some(fork_remote)) = crate::cmd::repo::remote_in(git, target, &fork)
+        && let Ok(Some(fork_remote)) =
+            crate::cmd::repo::remote_in(git, target, &fork, crate::cmd::repo::RemoteUse::Fetch)
         && let Some(outcome) = cleanup::drop_unused_fork_remote(git, &fork_remote, remote)
     {
         let said = match outcome {
@@ -172,7 +188,25 @@ async fn tidy(
         };
         support::note(term, &defang_line(&said));
     }
-    Ok(())
+    // Done, but in conflict (exit 1); what and how to recover is in the warning already said.
+    match left_in_conflict {
+        Some(base) => Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(defang_line(&format!("branch {base}"))),
+            state: Some("in conflict".to_owned()),
+            server_message: defang_line(&format!(
+                "#{n} is cleaned up, but fast-forwarding {base} left the uncommitted changes in \
+                 conflict: see the warning above"
+            )),
+        })),
+        None => Ok(()),
+    }
+}
+
+/// The warning for the base's fast-forward that left the uncommitted changes in conflict, said as
+/// soon as it is found: `said` names the files, where the changes are kept, and how to have them
+/// back.
+fn conflicts_warning(base: &str, said: &str) -> String {
+    defang_line(&format!("warning: switched to {base}, but {said}"))
 }
 
 /// The error for a head branch on the server that has to stay, which `pr clean` exits with;
@@ -408,7 +442,7 @@ mod tests {
     }
 
     fn deleted(git: &FakeGit, branch: &str) -> bool {
-        git.action_starting_with(&["branch", "-D", branch]).is_some()
+        git.action_starting_with(&["branch", "-D", "--end-of-options", branch]).is_some()
     }
 
     fn merged_checkout() -> FakeGit {
@@ -435,6 +469,18 @@ mod tests {
         let fake = server();
         clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
         assert!(!deleted(&git, "mine"));
+    }
+
+    /// `pr clean` forgets the record `pr checkout --detach` kept of the pull request's head
+    /// (`refs/gea/pr/<n>`), with its branches.
+    #[tokio::test]
+    async fn clean_forgets_a_detached_checkouts_record() {
+        let git = merged_checkout().with_ref("refs/gea/pr/7", HEAD);
+        let fake = server();
+        clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        let lines = git.command_lines();
+        let forgot = format!("update-ref -d refs/gea/pr/7 {HEAD}");
+        assert!(lines.contains(&forgot), "{lines:?}");
     }
 
     /// Bug this prevents: `topic-b`, cut from `topic`'s tip and the head of its own open pull
@@ -628,8 +674,31 @@ mod tests {
         assert!(lines.contains("checkout --no-overwrite-ignore main"), "{lines}");
         // The commit the fetch brought, not `origin/main`, which a single-branch clone (or a
         // narrowed refspec) never updates.
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore basetip"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options basetip"),
+            "{lines}"
+        );
         assert!(deleted(&git, "topic"));
+    }
+
+    /// Bug this prevents: a clean whose base fast-forward left autostash conflicts exiting 2,
+    /// as a usage error, though it did what it was asked, and repeating the warning's whole text.
+    /// It exits 1, done but in conflict, pointing at the warning.
+    #[tokio::test]
+    async fn a_clean_that_left_conflicts_exits_one() {
+        let git = merged_checkout()
+            .with_advertised("refs/heads/main", "basetip")
+            .with_rev("basetip^{commit}")
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD)
+            .with_status("UU f.txt");
+        let e = clean(&git, &server(), &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("git stash list"), "said once, in the warning: {shown}");
+        assert!(shown.contains("the warning above"), "{shown}");
+        assert!(deleted(&git, "topic"), "the clean itself was done");
     }
 
     /// Bug this prevents: switching to the base replacing an ignored file the base tracks, or
@@ -739,6 +808,22 @@ mod tests {
             cleanup::fast_forward(&FakeGit::repo(), "main", "origin"),
             cleanup::FastForward::Failed
         );
+        // Bug this prevents: with `merge.autoStash`, a fast-forward whose stashed changes came
+        // back as conflicts reported as done. It says so, naming them.
+        let clashed = advertised().with_status("UU f.txt");
+        match cleanup::fast_forward(&clashed, "main", "origin") {
+            cleanup::FastForward::Conflicts(said) => {
+                assert!(said.contains("now conflicts in f.txt"), "{said}");
+                // Bug this prevents: the conflicts said only by the error at the very end, which
+                // a later failure (the server's branch, a fork remote) replaced. A warning says
+                // them at once: the files, where the changes are, and how to have them back.
+                let warned = conflicts_warning("main", &said);
+                assert!(warned.starts_with("warning: switched to main, but"), "{warned}");
+                assert!(warned.contains("f.txt") && warned.contains("git stash list"), "{warned}");
+                assert!(warned.contains("git stash pop"), "{warned}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -804,8 +889,7 @@ mod tests {
     async fn a_head_branch_other_open_pull_requests_use_is_kept() {
         let open = r#"[{"number":8,"base":{"ref":"topic"}},{"number":9,"base":{"ref":"main"}},
             {"number":10,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"rel"}},
-            {"number":11,"head":{"ref":"topic","repo":{"full_name":"alice/r"}},"base":{"ref":"rel"}},
-            {"number":7,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+            {"number":11,"head":{"ref":"topic","repo":{"full_name":"alice/r"}},"base":{"ref":"rel"}}]"#;
         let fake = stacked_on(HEAD, open);
         let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
             .await
@@ -819,12 +903,31 @@ mod tests {
         );
         testing::assert_pasteable(&said);
         assert!(said.contains("merge or close the ones whose head it is"), "{said}");
-        for other in ["#9", "#11", "#7"] {
+        for other in ["#9", "#11"] {
             assert!(!said.contains(other), "{other} does not use it: {said}");
         }
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
         let asked = testing::calls(&fake, "GET", PULLS);
         assert_eq!(asked[0].query_param("state"), Some("open"));
+    }
+
+    /// Bug this prevents: `pr clean` deleting the head branch of a pull request reopened after it
+    /// was read as merged or closed, which made Gitea close it again. The open pull requests are
+    /// read again right before the delete; found among them, it keeps its branch, here and on
+    /// the server, and the refusal says it was reopened.
+    #[tokio::test]
+    async fn a_pull_request_reopened_meanwhile_keeps_its_branch() {
+        let open = r#"[{"number":7,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+        let git =
+            merged_checkout().with_rev("refs/heads/topic").with_ancestor("refs/heads/topic", HEAD);
+        let fake = stacked_on(HEAD, open);
+        let err =
+            clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.expect_err("reopened");
+        assert_eq!(err.exit_code(), 1);
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("#7 (reopened since: its head again)"), "{said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
+        assert!(!deleted(&git, "topic"), "{:?}", git.command_lines());
     }
 
     /// Bug this prevents: `pr clean` deleting the local branch, which is the open #10's too,

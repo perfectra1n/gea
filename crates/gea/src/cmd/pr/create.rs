@@ -233,9 +233,25 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         Some(base) => base,
         None => support::resolve::default_branch(&api, &slug).await?,
     };
-    // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
-    // needs it to know where to push.
+    // Resolved once: `--fill` needs it (fetched from) to find the base's remote-tracking ref.
     let remote = args.remote.clone().or(crate::cmd::repo::remote_for(rt, &slug)?);
+    // `--agit` pushes: through the remote whose push URL names the repository, unless one is
+    // named, found (or said why there is none) before the editor takes a description.
+    let push_to = match (&head, &args.remote) {
+        (Some(_), _) => None,
+        (None, Some(named)) => Some(named.clone()),
+        (None, None) => Some(crate::cmd::repo::push_remote_or_explain(
+            rt.git(),
+            rt.remote_target(),
+            &slug,
+            || {
+                usage(format!(
+                    "an AGit pull request is created by pushing, and no git remote in this \
+                     checkout points at {slug}; add one, or pass --remote"
+                ))
+            },
+        )?),
+    };
     // `--fill` measures "my commits" against the base *as the server has it*. A local
     // remote-tracking ref can be any amount behind, and every commit it is missing used to
     // end up in the title and body (gea#2). Asked for only when filling, for the same reason
@@ -276,7 +292,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
 
     let created = match head {
-        None => agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await,
+        None => agit(rt, &api, args, &slug, &base, &draft, push_to.as_deref()).await,
         Some(head) => classic(&api, args, &slug, &base, head, &draft).await.map(|pr| (pr, None)),
     };
 
@@ -1389,5 +1405,33 @@ mod tests {
                 "{flag:?}: {sent}"
             );
         }
+    }
+
+    /// Bug this prevents: `pr create --agit` in a clone whose remote fetches from the repository
+    /// but pushes to a fork told that no remote points at the repository, and only after the
+    /// editor had taken the description. The remote is found, by its push URL, before anything
+    /// is typed, and one that only fetches from the repository is named, with how to push there.
+    #[test]
+    fn agit_names_a_remote_that_fetches_from_the_repository_but_pushes_elsewhere() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::context::git::FakeGit;
+        let fake = std::sync::Arc::new(t::transport());
+        let git = || {
+            FakeGit::repo().with_branch("topic").with_split_remote(
+                "origin",
+                "https://forge.test/o/r.git",
+                "https://forge.test/me/fork.git",
+            )
+        };
+        let argv = [
+            "pr", "create", "--agit", "-R", "o/r", "--base", "main", "--title", "t", "--body", "b",
+        ];
+        let err = t::run_argv(&argv, fake.clone(), git).expect_err("no remote pushes there");
+        let said = err.to_string();
+        assert!(
+            said.contains("origin fetches from o/r but pushes to https://forge.test/me/fork.git"),
+            "{said}"
+        );
+        assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET ")), "nothing sent");
     }
 }

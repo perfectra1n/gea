@@ -26,7 +26,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{MergeUpstreamRequest, MergeUpstreamResponse};
 
-use crate::args::{DefaultOwner, RepoArg};
+use crate::args::{DefaultOwner, RefName, RepoArg};
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -37,7 +37,8 @@ use crate::runtime::Runtime;
 Update a fork from its source repository.
 
 Without a destination, fetches and fast-forwards the current checkout.
--f uses a hard reset if the branch has diverged; local changes can be lost.
+-f resets a branch that has diverged, giving up its commits that a remote has;
+it refuses, naming them, when any exist only in this clone.
 
 With a destination, asks Gitea to sync that fork. That is a fast-forward only,
 unless --merge allows a merge commit when the fork has diverged. Server-side
@@ -55,14 +56,14 @@ pub struct Args {
 
     /// Branch to sync. Defaults to the current branch locally, or the default branch on the server
     #[arg(short = 'b', long, value_name = "BRANCH")]
-    pub branch: Option<String>,
+    pub branch: Option<RefName>,
 
     /// Repository to sync *from*, when syncing this checkout
     #[arg(short = 's', long, value_name = "OWNER/NAME")]
     pub source: Option<RepoArg>,
 
-    /// Reset a diverged local branch instead of refusing. The long form is the global `--force`,
-    /// which means something else, so only `-f` is available here
+    /// Reset a diverged local branch instead of refusing, unless it has commits no remote has.
+    /// The long form is the global `--force`, which means something else, so only `-f` here
     #[arg(short = 'f')]
     pub force: bool,
 
@@ -83,7 +84,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
                 ));
             }
             let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
-            remote_sync(rt, &api, &slug, args.branch.as_deref(), args.merge).await
+            remote_sync(rt, &api, &slug, args.branch.as_ref().map(RefName::as_str), args.merge)
+                .await
         }
         None => local_sync(rt, globals, &api, args).await,
     }
@@ -157,7 +159,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     let remote = super::remote_for(rt, &base)?.ok_or_else(|| no_remote(&base))?;
 
     let branch = match &args.branch {
-        Some(b) => b.clone(),
+        Some(b) => b.as_str().to_owned(),
         None => support::resolve::current_branch(rt.git(), "-b <branch>")?,
     };
 
@@ -168,16 +170,39 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
         // directly.
         return fast_forward(rt, git, &remote, &branch, args.force);
     }
-    // `<branch>:<branch>` updates the local ref without checking anything out. Non-fast-forward is
-    // refused by git unless forced, which is the behaviour we want and is why `--force` is threaded
-    // through rather than always passed.
-    git.fetch(
-        &FetchSpec::new(&remote)
-            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
-            .forced(args.force),
-    )?;
+    update_elsewhere(git, &remote, &branch, args.force)?;
     support::note(rt.term(), &format!("Updated local {branch} from {remote}/{branch}"));
     Ok(())
+}
+
+/// Bring `branch`, which is not checked out here, to `remote`'s, without checking anything out.
+///
+/// Not forced, `<branch>:<branch>` updates the local ref, and git refuses one that would not
+/// fast-forward, or one checked out in another worktree. Forced, over a branch that exists, the
+/// remote's tip is fetched and checked first: nothing on the branch only this clone has
+/// ([`refuse_to_lose`]), and no worktree has it. Then the branch is moved to exactly that tip,
+/// and only from where it was read (`update-ref`'s compare-and-swap): a second, forced fetch would
+/// write whatever the remote had by then, checked or not.
+fn update_elsewhere(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<()> {
+    let full = format!("refs/heads/{branch}");
+    if force && let Some(old) = git.ref_id(&full)? {
+        if let Some(path) = git.branch_in_use(branch)? {
+            return Err(usage(format!(
+                "{branch} is in use (checked out, or held by a rebase or bisect) in the worktree \
+                 at {}; sync it there",
+                path.display()
+            )));
+        }
+        let tip = support::fetch_remote_tip(git, remote, branch, false)?
+            .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
+        refuse_to_lose(git, remote, branch, &tip)?;
+        return git.update_ref(&full, &tip, Some(&old));
+    }
+    git.fetch(
+        &FetchSpec::new(remote)
+            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
+            .forced(force),
+    )
 }
 
 /// Fast-forward the checked-out branch, or explain what to do about a divergence.
@@ -200,6 +225,9 @@ fn fast_forward(
 /// moves the branch with `checkout -B`, the same move on the clean tree it requires.
 fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<String> {
     let target = format!("{remote}/{branch}");
+    // Before the fetch: moving the branch under a stopped merge or rebase breaks it, and the
+    // advice over uncommitted changes (stash them) would throw it away.
+    support::refuse_mid_operation(git, &format!("syncing {branch} here"), None)?;
     let tip = support::fetch_remote_tip(git, remote, branch, false)?
         .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
     match support::fast_forward_to(git, branch, &tip)? {
@@ -215,11 +243,15 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     if !force {
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
-             pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
-             `{}`",
-            support::git_hint(&["rebase", &target])
+             rebase them yourself with `{}`, or pass -f to reset {branch} to {target}: -f gives \
+             up only commits a remote already has, and those only this clone has must be pushed \
+             or kept on another branch (`{}`) first",
+            support::git_hint(&["rebase", &target]),
+            support::git_hint(&["branch", "NAME", branch])
         )));
     }
+    // `-f` moves the branch off commits it has; never off ones that exist nowhere else.
+    refuse_to_lose(git, remote, branch, &tip)?;
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
     // history, and nobody types `-f` meaning "and also delete the file I am editing".
     let dirty = git.porcelain_status()?;
@@ -235,6 +267,23 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     let reset = Checkout::new_branch(branch).from_point(&tip).forced(true).no_track();
     support::in_the_way(git.checkout(&reset), "checkout")?;
     Ok(format!("Reset {branch} to {target}"))
+}
+
+/// Refuse to move `branch` to `tip` by force while it has commits that neither `tip` nor any
+/// remote-tracking branch holds: `-f` gives up commits the remote has elsewhere, never ones that
+/// exist only in this clone. Named, with the two ways to keep them.
+fn refuse_to_lose(git: &dyn GitCtx, remote: &str, branch: &str, tip: &str) -> Result<()> {
+    let only_here = support::unpushed(git, branch, tip)?;
+    if only_here.is_empty() {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "-f would move {branch} to {remote}/{branch} and lose {} commit(s) no remote has: {}; \
+         push them first, or keep them on another branch with `{}`, then sync again",
+        only_here.len(),
+        support::name_commits(&only_here),
+        support::git_hint(&["branch", "NAME", &format!("refs/heads/{branch}")])
+    )))
 }
 
 /// No remote in this checkout points at `base`.
@@ -260,6 +309,194 @@ mod tests {
     use gitea_core::http::FakeTransport;
     use gitea_core::http::transport::Canned;
     use std::sync::Arc;
+
+    /// `git` in `dir`, with only the test's identity and none of the caller's repository or
+    /// configuration; whether it succeeded.
+    fn sh(dir: &std::path::Path, args: &[&str]) -> bool {
+        let mut git = std::process::Command::new("git");
+        gitea_core::context::git::find_repository_from_dir(git.current_dir(dir));
+        let out = git
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+            .args(args)
+            .output()
+            .unwrap();
+        out.status.success()
+    }
+
+    /// A parent repository with `main` at one commit, and a clone of it (`upstream`) whose
+    /// `main` and `topic` each have a commit of their own, pushed nowhere: `(scratch, clone)`.
+    fn ahead_of_upstream() -> (tempfile::TempDir, std::path::PathBuf) {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let parent = scratch.path().join("parent");
+        let clone = scratch.path().join("clone");
+        std::fs::create_dir(&parent).unwrap();
+        assert!(sh(&parent, &["init", "-q", "-b", "main"]));
+        assert!(sh(&parent, &["commit", "-q", "--allow-empty", "-m", "base"]));
+        assert!(sh(&parent, &["branch", "topic"]));
+        let (from, to) = (parent.to_str().unwrap(), clone.to_str().unwrap());
+        assert!(sh(scratch.path(), &["clone", "-q", "-o", "upstream", from, to]));
+        assert!(sh(&clone, &["branch", "topic", "upstream/topic"]));
+        assert!(sh(&clone, &["commit", "-q", "--allow-empty", "-m", "only here on main"]));
+        assert!(sh(&clone, &["checkout", "-q", "topic"]));
+        assert!(sh(&clone, &["commit", "-q", "--allow-empty", "-m", "only here on topic"]));
+        assert!(sh(&clone, &["checkout", "-q", "main"]));
+        // The parent moves on, so each branch has diverged from it.
+        assert!(sh(&parent, &["commit", "-q", "--allow-empty", "-m", "parent main"]));
+        assert!(sh(&parent, &["checkout", "-q", "topic"]));
+        assert!(sh(&parent, &["commit", "-q", "--allow-empty", "-m", "parent topic"]));
+        (scratch, clone)
+    }
+
+    /// Bug this prevents: `repo sync -b topic -f` (and `-f` on the checked-out branch) moving a
+    /// branch whose commits exist nowhere else to the parent's, losing them for good. `-f` gives
+    /// up only commits a remote has; these are refused, each named, and the branch is untouched.
+    #[test]
+    fn a_forced_sync_never_loses_commits_no_remote_has() {
+        use gitea_core::context::git::GitCli;
+        let (_scratch, clone) = ahead_of_upstream();
+        let git = GitCli::in_dir(&clone);
+        let tip = |b: &str| git.ref_id(&format!("refs/heads/{b}")).unwrap();
+        let (main, topic) = (tip("main"), tip("topic"));
+
+        let e = update_elsewhere(&git, "upstream", "topic", true).expect_err("refused");
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("lose 1 commit(s) no remote has"), "{said}");
+        assert!(said.contains("only here on topic"), "{said}");
+        testing::assert_pasteable(&said);
+        assert_eq!(tip("topic"), topic, "topic is where it was");
+
+        let e = move_branch(&git, "upstream", "main", true).expect_err("refused");
+        assert!(e.to_string().contains("only here on main"), "{e}");
+        assert_eq!(tip("main"), main, "main is where it was");
+
+        // Once a remote has them, -f gives them up as it says.
+        assert!(sh(&clone, &["update-ref", "refs/remotes/fork/topic", "topic"]));
+        update_elsewhere(&git, "upstream", "topic", true).expect("nothing only here");
+        assert_ne!(tip("topic"), topic);
+    }
+
+    /// Bug this prevents: the refusal of a diverged sync saying `-f` resets the branch "and
+    /// loses" its commits, though `-f` gives up only commits a remote already has and refuses
+    /// over the rest. It says so, and that commits only this clone has are pushed or kept on a
+    /// branch first.
+    #[test]
+    fn the_diverged_refusal_says_what_f_gives_up() {
+        use gitea_core::context::git::GitCli;
+        let (_scratch, clone) = ahead_of_upstream();
+        let said = move_branch(&GitCli::in_dir(&clone), "upstream", "main", false)
+            .expect_err("diverged")
+            .to_string();
+        assert!(said.contains("-f gives up only commits a remote already has"), "{said}");
+        assert!(said.contains("git branch NAME"), "{said}");
+        assert!(!said.contains("and lose them"), "{said}");
+    }
+
+    /// Bug this prevents: the refusal's own advice (`git branch NAME refs/heads/topic`) not
+    /// letting the sync through, because a commit another local branch or a tag holds still
+    /// counted as one that would be lost. Kept on a branch or a tag, it is not.
+    #[test]
+    fn a_commit_kept_on_another_branch_or_a_tag_lets_a_forced_sync_through() {
+        use gitea_core::context::git::GitCli;
+        let (_scratch, clone) = ahead_of_upstream();
+        let git = GitCli::in_dir(&clone);
+        update_elsewhere(&git, "upstream", "topic", true).expect_err("only here");
+        assert!(sh(&clone, &["branch", "keep", "refs/heads/topic"]));
+        update_elsewhere(&git, "upstream", "topic", true).expect("kept on another branch");
+        move_branch(&git, "upstream", "main", true).expect_err("main's is only on main");
+        assert!(sh(&clone, &["tag", "kept", "refs/heads/main"]));
+        move_branch(&git, "upstream", "main", true).expect("kept on a tag");
+    }
+
+    /// Bug this prevents: `repo sync` in a work tree stopped half-way through a merge advising
+    /// to stash the changes, which throws the merge away (`MERGE_HEAD` goes with them). It is
+    /// refused, naming the merge and how to finish or abort it.
+    #[test]
+    fn a_sync_in_the_middle_of_a_merge_is_refused() {
+        use gitea_core::context::git::GitCli;
+        let (_scratch, clone) = ahead_of_upstream();
+        assert!(sh(&clone, &["checkout", "-q", "-b", "side", "HEAD~1"]));
+        std::fs::write(clone.join("f"), "side\n").unwrap();
+        assert!(sh(&clone, &["add", "f"]) && sh(&clone, &["commit", "-q", "-m", "side"]));
+        assert!(sh(&clone, &["checkout", "-q", "main"]));
+        std::fs::write(clone.join("f"), "main\n").unwrap();
+        assert!(sh(&clone, &["add", "f"]) && sh(&clone, &["commit", "-q", "-m", "main f"]));
+        assert!(!sh(&clone, &["merge", "side"]), "stopped on the conflict");
+        let e = move_branch(&GitCli::in_dir(&clone), "upstream", "main", false).expect_err("mid");
+        let said = e.to_string();
+        assert!(said.contains("in the middle of a merge"), "{said}");
+        assert!(said.contains("git merge --abort") && !said.contains("stash"), "{said}");
+    }
+
+    /// Bug this prevents: `-b topic -f` checking the tip it read and then moving the branch with
+    /// a second, forced fetch, which writes whatever the remote has by then, checked or not. The
+    /// branch is moved to the tip that was checked, and only from where it was read.
+    #[test]
+    fn a_forced_sync_moves_the_branch_to_the_tip_it_checked() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("topic", "old", None)
+            .with_advertised("refs/heads/topic", "tip")
+            .with_rev("tip^{commit}");
+        update_elsewhere(&git, "upstream", "topic", true).expect("nothing only here");
+        let lines = git.command_lines();
+        assert!(lines.iter().any(|l| l == "update-ref refs/heads/topic tip old"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("fetch --force")), "{lines:?}");
+    }
+
+    /// Bug this prevents: `-b topic -f` moving a branch checked out in another worktree from under
+    /// it, which `update-ref` would not refuse as a fetch does.
+    #[test]
+    fn a_forced_sync_of_a_branch_checked_out_elsewhere_is_refused() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("topic", "old", None)
+            .with_worktree_branch("topic")
+            .with_advertised("refs/heads/topic", "tip")
+            .with_rev("tip^{commit}");
+        let e = update_elsewhere(&git, "upstream", "topic", true).expect_err("in use");
+        assert!(e.to_string().contains("/fake/topic"), "{e}");
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("update-ref")));
+    }
+
+    /// Bug this prevents: with `merge.autoStash`, a sync whose fast-forward clashed with the
+    /// uncommitted changes left them as conflicts (the stash kept) and exited 0, saying it had
+    /// fast-forwarded. It fails, naming the files and where the changes are.
+    #[test]
+    fn changes_an_autostash_could_not_put_back_fail_the_sync() {
+        use gitea_core::context::git::GitCli;
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let parent = scratch.path().join("parent");
+        let clone = scratch.path().join("clone");
+        std::fs::create_dir(&parent).unwrap();
+        // Named so that `status` without `-z` quotes it (`"\303\274.txt"`).
+        let name = "\u{fc}.txt";
+        assert!(sh(&parent, &["init", "-q", "-b", "main"]));
+        std::fs::write(parent.join(name), "a\n").unwrap();
+        assert!(sh(&parent, &["add", name]) && sh(&parent, &["commit", "-q", "-m", "a"]));
+        let (from, to) = (parent.to_str().unwrap(), clone.to_str().unwrap());
+        assert!(sh(scratch.path(), &["clone", "-q", "-o", "upstream", from, to]));
+        std::fs::write(parent.join(name), "theirs\n").unwrap();
+        assert!(sh(&parent, &["commit", "-q", "-am", "theirs"]));
+        assert!(sh(&clone, &["config", "merge.autoStash", "true"]));
+        std::fs::write(clone.join(name), "mine\n").unwrap();
+        let git = GitCli::in_dir(&clone);
+        let e = move_branch(&git, "upstream", "main", false).expect_err("conflicts left");
+        // Done, but in conflict: a refusal of the state it left (1), not of the command line (2).
+        assert_eq!(e.exit_code(), 1);
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(said.contains(&format!("now conflicts in {name}")), "named as it is: {said}");
+        assert!(said.contains("git stash list"), "{said}");
+        // Bug this prevents: `git reset --hard` advised, which keeps the branch moved and puts
+        // the changes back onto what clashed with them. `ORIG_HEAD` is where it was before.
+        assert!(said.contains("`git reset --hard ORIG_HEAD` and `git stash pop`"), "{said}");
+    }
 
     fn resp(t: &str) -> MergeUpstreamResponse {
         MergeUpstreamResponse { merge_type: t.to_owned() }
@@ -315,7 +552,11 @@ mod tests {
         );
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("ls-remote upstream refs/heads/main"), "{lines}");
-        assert!(lines.contains(&format!("merge --ff-only --no-overwrite-ignore {tip}")), "{lines}");
+        assert!(
+            lines
+                .contains(&format!("merge --ff-only --no-overwrite-ignore --end-of-options {tip}")),
+            "{lines}"
+        );
         assert!(!lines.contains("upstream/main"), "{lines}");
 
         let git = FakeGit::repo()
@@ -356,7 +597,10 @@ mod tests {
             "Fast-forwarded main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore tip"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options tip"),
+            "{lines}"
+        );
         assert!(!lines.contains("checkout") && !lines.contains("stash"), "{lines}");
 
         // Edits git refuses to overwrite: named as such, not as a divergence.

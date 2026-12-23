@@ -110,9 +110,13 @@ pub enum Forwarded {
 /// A branch that only lags, with a clean tree, that git still would not move (an `index.lock`
 /// left behind, a failing hook) is neither: git's own failure is returned as it came.
 pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<Forwarded> {
-    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+    gitea_core::context::git::refname::refuse_option("a revision to fast-forward to", target)?;
+    let mut argv = vec!["merge", "--ff-only", "--no-overwrite-ignore"];
+    argv.extend(git.end_of_options());
+    argv.push(target);
     let out = git.try_run(&argv)?;
     if out.ok {
+        refuse_conflicts_left(git, branch)?;
         return Ok(Forwarded::Done);
     }
     let failure = || {
@@ -134,6 +138,94 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
         return Ok(Forwarded::Uncommitted);
     }
     Err(failure())
+}
+
+/// After a move git reported as done: the files left in conflict, if any. With
+/// `merge.autoStash`, git stashes the uncommitted changes, moves, and puts them back, and when
+/// they clash with what came in, it leaves them as conflicts, keeps the stash, and still exits 0.
+/// That is not done: it is an error naming the files and where the changes are.
+pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
+    // Unmerged, in `status --porcelain`'s two letters: either side `U`, or both added or deleted.
+    // `-z`: each path as it is, NUL-ended, where a plain `--porcelain` quotes one with anything
+    // unusual in it (`"\303\274.txt"`). No renames among unmerged entries, so no second path.
+    let status = git.run(&["status", "--porcelain", "-z", "--untracked-files=no"])?.stdout;
+    let files = unmerged_paths(&status);
+    if files.is_empty() {
+        return Ok(());
+    }
+    // Done, but in conflict: the state it left refuses to be called done (exit 1), which is no
+    // fault of the command line (a usage error's 2).
+    Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+        resource: Some(defang_line(&format!("branch {branch}"))),
+        state: Some("in conflict".to_owned()),
+        server_message: defang_line(&format!(
+            "{branch} was moved, but the uncommitted changes git put back afterwards \
+         (merge.autoStash) clash with it, and are now conflicts in {}; they are kept in \
+         `git stash list` too. Resolve them and `git stash drop`; or put the branch back where it \
+         was with `git reset --hard ORIG_HEAD` and `git stash pop` to have them back as they \
+         were",
+            files.join(", ")
+        )),
+    }))
+}
+
+/// Refuse `doing` (a checkout, a sync) in a work tree git has an operation stopped half-way in:
+/// a rebase, `git am`, a merge, a cherry-pick, a revert or a bisect, which moving the branch or
+/// `HEAD` breaks, and which a stash (the usual advice over changes) throws away. Names it, how to
+/// finish or abort it, and `instead`, another way that leaves the work tree alone.
+pub fn refuse_mid_operation(git: &dyn GitCtx, doing: &str, instead: Option<&str>) -> Result<()> {
+    let Some(op) = git.operation_in_progress()? else { return Ok(()) };
+    let instead = instead.map(|i| format!(", or {i}")).unwrap_or_default();
+    Err(super::usage(format!(
+        "this work tree is in the middle of {}, which {doing} would break; finish it or give it \
+         up first ({}){instead}",
+        op.noun(),
+        op.way_out()
+    )))
+}
+
+/// The unmerged paths in `status --porcelain -z`'s output: either side `U`, or both added or
+/// deleted. A rename's or a copy's record (`R`, `C`) is followed by a field of its own, the path
+/// it came from, which is skipped rather than read as a record.
+fn unmerged_paths(status: &str) -> Vec<&str> {
+    let mut fields = status.split('\0');
+    let mut paths = Vec::new();
+    while let Some(record) = fields.next() {
+        let code = record.get(..2).unwrap_or_default();
+        if code.contains(['R', 'C']) {
+            fields.next();
+            continue;
+        }
+        if matches!(code, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
+            && let Some(path) = record.get(3..)
+        {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, nor
+/// a remote-tracking branch), newest first: what moving it to `tip` by force would lose for good.
+/// Kept on another branch (`git branch NAME`, as a refusal advises), a commit is not lost.
+pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String, String)>> {
+    let full = format!("refs/heads/{branch}");
+    // `--exclude` before `--branches` matches the name `--branches` lists, without `refs/heads/`.
+    let not_itself = format!("--exclude={branch}");
+    git.commits_only_in(&full, &[tip, &not_itself, "--branches", "--tags", "--remotes"])
+}
+
+/// `commits`, newest first, as a list a message can carry: each one's short id and subject, the
+/// first ten of them.
+pub fn name_commits(commits: &[(String, String)]) -> String {
+    let listed: Vec<String> = commits
+        .iter()
+        .take(10)
+        .map(|(id, subject)| format!("{} {subject}", &id[..id.len().min(12)]))
+        .collect();
+    let more = commits.len().saturating_sub(listed.len());
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    defang_line(&format!("{}{more}", listed.join("; ")))
 }
 
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
@@ -211,6 +303,15 @@ fn refused_as(paths: &[String], does: &str, which: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: a rename's second field (the path it came from) read as a record of
+    /// its own, so a renamed-from path that looked like a conflict (`UU x`) was named as one.
+    #[test]
+    fn a_renames_source_path_is_not_a_record() {
+        assert_eq!(super::unmerged_paths("R  new\0UU x\0UU real\0"), ["real"]);
+        assert_eq!(super::unmerged_paths("C  copy\0AA y\0 M f\0AA both\0"), ["both"]);
+        assert!(super::unmerged_paths("").is_empty());
+    }
+
     use super::*;
 
     /// Bug this prevents: a ref force-pushed between `ls-remote` and the fetch, so the id gea

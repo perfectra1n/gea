@@ -45,6 +45,7 @@
 pub mod agit;
 mod cli;
 mod fake;
+pub mod refname;
 mod scrub;
 mod spec;
 mod trust;
@@ -71,7 +72,7 @@ impl GitVersion {
         Some(Self(major, minor))
     }
 }
-pub use cli::GitCli;
+pub use cli::{GitCli, REPOSITORY_ENV, find_repository_from_dir};
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
 pub use trust::{GitTls, InstanceRoot, Learned, RootRefusal, TrustedRoots};
@@ -83,7 +84,11 @@ pub use trust::{GitTls, InstanceRoot, Learned, RootRefusal, TrustedRoots};
 pub struct Remote {
     pub name: String,
     pub fetch: Option<String>,
+    /// The first push URL.
     pub push: Option<String>,
+    /// Every push URL, in git's order: a remote with `pushurl` set more than once pushes to
+    /// each. `push` is the first of them.
+    pub push_urls: Vec<String>,
 }
 
 /// A local branch: `refs/heads/<name>`, the commit at its tip, and the remote it tracks.
@@ -196,6 +201,17 @@ pub trait GitCtx {
         GitVersion::parse(&out.stdout)
     }
 
+    /// `--end-of-options`, where this git takes it (2.24 and later; an unknown version is taken
+    /// to be current): put before the names a command reads as revisions, so none is read as an
+    /// option. An older git rejects it as an unknown option; there the names are kept from git's
+    /// options by [`refname::refuse_option`] alone, which every caller applies first.
+    fn end_of_options(&self) -> Option<&'static str> {
+        match self.git_version() {
+            Some(v) if v < GitVersion(2, 24) => None,
+            _ => Some("--end-of-options"),
+        }
+    }
+
     // ------------------------------------------------------------------- generic escape hatch
 
     /// Run `git`, capturing both streams, treating a non-zero exit as data rather than failure.
@@ -229,6 +245,7 @@ pub trait GitCtx {
     /// `--quiet` as well as `--verify`, so a missing revision is an exit code and not a line
     /// of noise on the user's terminal.
     fn rev_exists(&self, rev: &str) -> Result<bool> {
+        refname::refuse_option("a revision", rev)?;
         self.succeeds(&["rev-parse", "--verify", "--quiet", rev])
     }
 
@@ -242,7 +259,11 @@ pub trait GitCtx {
 
     /// Whether `ancestor` is reachable from `descendant` — "can this fast-forward".
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
-        self.succeeds(&["merge-base", "--is-ancestor", ancestor, descendant])
+        refuse_options(&[("a revision", ancestor), ("a revision", descendant)])?;
+        let mut args = vec!["merge-base", "--is-ancestor"];
+        args.extend(self.end_of_options());
+        args.extend([ancestor, descendant]);
+        self.succeeds(&args)
     }
 
     /// `git status --porcelain`, trimmed. Empty means a clean work tree.
@@ -313,6 +334,7 @@ pub trait GitCtx {
     /// `git log` of every message in `<range>`, oldest first, each followed by a NUL.
     #[doc(hidden)]
     fn log_messages(&self, range: &str) -> Result<String> {
+        refname::refuse_option("a revision range", range)?;
         self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range, "--"])
     }
 
@@ -326,6 +348,7 @@ pub trait GitCtx {
     /// `None` when it advertises no such ref. A read: nothing local changes, and no object is
     /// fetched.
     fn ls_remote_ref(&self, remote: &str, refname: &str) -> Result<Option<String>> {
+        refuse_options(&[("a remote", remote), ("a ref", refname)])?;
         let out = self.run(&["ls-remote", remote, refname])?;
         Ok(out.stdout.lines().find_map(|line| {
             let (id, name) = line.split_once('\t')?;
@@ -334,11 +357,13 @@ pub trait GitCtx {
     }
 
     fn remote_add(&self, name: &str, url: &str) -> Result<()> {
+        refuse_options(&[("a remote's name", name), ("a remote's URL", url)])?;
         self.run(&["remote", "add", name, url]).map(|_| ())
     }
 
     /// `git remote rename`, which also rewrites every `branch.*.remote` that referred to it.
     fn remote_rename(&self, from: &str, to: &str) -> Result<()> {
+        refuse_options(&[("a remote's name", from), ("a remote's name", to)])?;
         self.run(&["remote", "rename", from, to]).map(|_| ())
     }
 
@@ -346,12 +371,17 @@ pub trait GitCtx {
 
     /// `git clone`, with git's progress meter on the terminal. Returns where it landed.
     fn clone_repo(&self, spec: &CloneSpec) -> Result<PathBuf> {
+        refname::refuse_option("a URL to clone", &spec.url)?;
         self.checked(&spec.argv(), GitIo::Inherit)?;
         Ok(spec.target_dir())
     }
 
     /// `git fetch`.
     fn fetch(&self, spec: &FetchSpec) -> Result<()> {
+        refname::refuse_option("a remote", &spec.remote)?;
+        for refspec in &spec.refspecs {
+            refname::refuse_option("a refspec", refspec)?;
+        }
         let io = if spec.progress { GitIo::Inherit } else { GitIo::Capture };
         self.checked(&spec.argv(), io).map(|_| ())
     }
@@ -363,6 +393,10 @@ pub trait GitCtx {
     /// that turned a refusal into an `Err` before the caller could relay it would discard the
     /// only useful part. Use [`GitCtx::push_or_fail`] when there is nothing to read.
     fn push(&self, spec: &PushSpec) -> Result<GitOutput> {
+        refname::refuse_option("a remote", &spec.remote)?;
+        for refspec in &spec.refspecs {
+            refname::refuse_option("a refspec", refspec)?;
+        }
         let io = if spec.progress { GitIo::Inherit } else { GitIo::Capture };
         self.exec(&spec.argv(), io)
     }
@@ -401,6 +435,7 @@ pub trait GitCtx {
 
     /// `git checkout`.
     fn checkout(&self, what: &Checkout) -> Result<()> {
+        refuse_options(&what.operands())?;
         self.checked(&what.argv(), GitIo::Capture).map(|_| ())
     }
 
@@ -410,12 +445,14 @@ pub trait GitCtx {
     /// be deleted — where failing the whole command for something that already succeeded on
     /// the server would be reporting the wrong outcome.
     fn try_checkout(&self, what: &Checkout) -> Result<bool> {
+        refuse_options(&what.operands())?;
         Ok(self.exec(&what.argv(), GitIo::Capture)?.ok)
     }
 
     /// `git show-ref --verify --hash <refname>`: the id `refname` (a full ref name) points at, or
     /// `None` when there is no such ref.
     fn ref_id(&self, refname: &str) -> Result<Option<String>> {
+        refname::refuse_option("a ref", refname)?;
         let out = self.try_run(&["show-ref", "--verify", "--hash", refname])?;
         Ok(out.ok.then(|| out.stdout.trim().to_owned()).filter(|id| !id.is_empty()))
     }
@@ -424,16 +461,22 @@ pub trait GitCtx {
     /// `old` (with `None`, only if it does not exist yet) — a compare-and-swap, so a ref someone
     /// moved meanwhile is refused rather than overwritten.
     fn update_ref(&self, refname: &str, new: &str, old: Option<&str>) -> Result<()> {
+        refuse_options(&[("a ref", refname), ("a commit", new), ("a commit", old.unwrap_or(""))])?;
         self.checked(&to_argv(&["update-ref", refname, new, old.unwrap_or("")]), GitIo::Capture)
             .map(|_| ())
     }
 
     /// `git branch [-f] <name> [<start-point>]` — create a branch without switching to it.
     fn create_branch(&self, name: &str, start_point: Option<&str>, force: bool) -> Result<()> {
+        refuse_options(&[
+            ("a branch to create", name),
+            ("a start point", start_point.unwrap_or("")),
+        ])?;
         let mut args: Vec<&str> = vec!["branch"];
         if force {
             args.push("--force");
         }
+        args.extend(self.end_of_options());
         args.push(name);
         if let Some(start) = start_point {
             args.push(start);
@@ -446,12 +489,19 @@ pub trait GitCtx {
     /// git refuses `-d` for an unmerged branch, and that refusal is information rather than a
     /// failure — the caller decides whether losing the commits is acceptable.
     fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
-        self.succeeds(&["branch", if force { "-D" } else { "-d" }, name])
+        refname::refuse_option("a branch to delete", name)?;
+        let mut args = vec!["branch", if force { "-D" } else { "-d" }];
+        args.extend(self.end_of_options());
+        args.push(name);
+        self.succeeds(&args)
     }
 
     /// `git merge --ff-only <target>`, reporting "it would not fast-forward" as `false`.
     fn merge_ff_only(&self, target: &str) -> Result<bool> {
-        let args = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+        refname::refuse_option("a revision to fast-forward to", target)?;
+        let mut args = vec!["merge", "--ff-only", "--no-overwrite-ignore"];
+        args.extend(self.end_of_options());
+        args.push(target);
         let out = self.try_run(&args)?;
         // Untracked or ignored files in the way, or that the move would remove, are not a
         // divergence: the caller says which.
@@ -510,13 +560,11 @@ pub trait GitCtx {
             }
         }
         let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        let common = self.common_git_dir().ok();
         for worktree in worktrees {
-            let Some(at) = worktree.to_str() else { continue };
-            let dir = self.try_run(&["-C", at, "rev-parse", "--absolute-git-dir"])?;
-            if !dir.ok {
-                continue;
-            }
-            let git_dir = PathBuf::from(dir.stdout.trim_end());
+            // Read from the worktree's own files, not by running git there: a repository the
+            // environment names (`GIT_DIR=~/.dotfiles`) is found by no git run in its work tree.
+            let Some(git_dir) = worktree_git_dir(&worktree, common.as_deref()) else { continue };
             let rebasing = ["rebase-merge/head-name", "rebase-apply/head-name"]
                 .iter()
                 .any(|f| read(git_dir.join(f)).trim() == full);
@@ -526,6 +574,19 @@ pub trait GitCtx {
             }
         }
         Ok(None)
+    }
+
+    /// The repository's common git directory, absolute: the one every worktree of it shares,
+    /// where `git worktree add` keeps them. The work tree's own git directory, or the one its
+    /// `commondir` file names. Asked of the repository git is pointed at, not by running git
+    /// elsewhere, so one the environment names (`GIT_DIR`) is found too.
+    fn common_git_dir(&self) -> Result<PathBuf> {
+        let dir = self.stdout_of(&["rev-parse", "--absolute-git-dir"])?;
+        let dir = PathBuf::from(dir);
+        Ok(match std::fs::read_to_string(dir.join("commondir")) {
+            Ok(common) => lexical_join(&dir, common.trim_end_matches(['\n', '\r'])),
+            Err(_) => dir,
+        })
     }
 
     /// Whether a cherry-pick is stopped in this work tree: one commit's (`CHERRY_PICK_HEAD`), or
@@ -539,12 +600,57 @@ pub trait GitCtx {
         Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
     }
 
+    /// The operation stopped half-way in this work tree, if any: a rebase, `git am`, a merge, a
+    /// cherry-pick, a revert or a bisect, each found by the state it keeps in the work tree's own
+    /// git directory. Switching branches under one breaks it without a word: a rebase goes on
+    /// rebasing onto the wrong branch, a merge commits with the wrong parents.
+    fn operation_in_progress(&self) -> Result<Option<InProgress>> {
+        let dir = self.try_run(&["rev-parse", "--absolute-git-dir"])?;
+        if !dir.ok {
+            return Ok(None);
+        }
+        let dir = Path::new(dir.stdout.trim_end());
+        if let Some(op) =
+            InProgress::ALL.into_iter().find(|op| op.marks().iter().any(|m| dir.join(m).exists()))
+        {
+            return Ok(Some(op));
+        }
+        // A cherry-pick or revert sequence stopped before a commit began leaves only the
+        // `sequencer`, whose next step names which it is.
+        if !dir.join("sequencer").is_dir() {
+            return Ok(None);
+        }
+        let todo = std::fs::read_to_string(dir.join("sequencer/todo")).unwrap_or_default();
+        let next = todo.split_whitespace().next().unwrap_or_default();
+        Ok(Some(if next == "revert" { InProgress::Revert } else { InProgress::CherryPick }))
+    }
+
+    /// The commits reachable from `rev` and from none of `exclude` (`--branches`, `--remotes`,
+    /// a ref or a commit), newest first, as `(id, subject)`: what moving away from `rev` would
+    /// leave behind, or what a branch has that nothing else holds.
+    fn commits_only_in(&self, rev: &str, exclude: &[&str]) -> Result<Vec<(String, String)>> {
+        refname::refuse_option("a revision", rev)?;
+        let mut args = vec!["log", "--format=%H %s", rev, "--not"];
+        args.extend(exclude);
+        args.push("--");
+        let out = self.stdout_of(&args)?;
+        Ok(out
+            .lines()
+            .filter_map(|l| {
+                let (id, subject) = l.split_once(' ').unwrap_or((l, ""));
+                (!id.is_empty()).then(|| (id.to_owned(), subject.to_owned()))
+            })
+            .collect())
+    }
+
     /// `git worktree add [--detach] <path> <rev>`.
     fn worktree_add(&self, path: &Path, rev: &str, detach: bool) -> Result<()> {
+        refname::refuse_option("a revision for a worktree", rev)?;
         let mut argv: Vec<OsString> = vec!["worktree".into(), "add".into()];
         if detach {
             argv.push("--detach".into());
         }
+        argv.extend(self.end_of_options().map(OsString::from));
         argv.push(path.as_os_str().to_owned());
         argv.push(OsString::from(rev));
         self.checked(&argv, GitIo::Capture).map(|_| ())
@@ -572,6 +678,93 @@ pub trait GitCtx {
         }
         Ok(out)
     }
+}
+
+/// An operation git stopped half-way in a work tree: [`GitCtx::operation_in_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InProgress {
+    Rebase,
+    /// `git am`, or a rebase with the apply backend: both keep `rebase-apply`.
+    Apply,
+    Merge,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+impl InProgress {
+    const ALL: [Self; 6] =
+        [Self::Rebase, Self::Apply, Self::Merge, Self::CherryPick, Self::Revert, Self::Bisect];
+
+    /// The files (or directories) in the work tree's git directory that mark it.
+    fn marks(self) -> &'static [&'static str] {
+        match self {
+            Self::Rebase => &["rebase-merge"],
+            Self::Apply => &["rebase-apply"],
+            Self::Merge => &["MERGE_HEAD"],
+            // A sequence stopped before a commit began leaves only `sequencer`: told apart by
+            // [`GitCtx::operation_in_progress`], after these.
+            Self::CherryPick => &["CHERRY_PICK_HEAD"],
+            Self::Revert => &["REVERT_HEAD"],
+            Self::Bisect => &["BISECT_LOG"],
+        }
+    }
+
+    /// What it is, as a noun: `a rebase`.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Rebase => "a rebase",
+            Self::Apply => "a rebase or `git am`",
+            Self::Merge => "a merge",
+            Self::CherryPick => "a cherry-pick",
+            Self::Revert => "a revert",
+            Self::Bisect => "a bisect",
+        }
+    }
+
+    /// How to finish it or give it up, as git commands.
+    pub fn way_out(self) -> &'static str {
+        match self {
+            Self::Rebase => "`git rebase --continue` or `git rebase --abort`",
+            Self::Apply => "`git rebase --continue`/`git am --continue`, or `--abort`",
+            Self::Merge => "commit the merge, or `git merge --abort`",
+            Self::CherryPick => "`git cherry-pick --continue` or `git cherry-pick --abort`",
+            Self::Revert => "`git revert --continue` or `git revert --abort`",
+            Self::Bisect => "`git bisect reset`",
+        }
+    }
+}
+
+/// `path` (absolute, or relative to `base`) joined to `base`, with `.` and `..` folded lexically.
+/// Not `canonicalize`, which on Windows answers a `\\?\\` verbatim path git misreads.
+fn lexical_join(base: &Path, path: &str) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in base.join(path).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    clean
+}
+
+/// The git directory of the worktree at `worktree`, from its files: a linked worktree's `.git`
+/// file names it (`gitdir: …`), a main worktree's `.git` is it, and a work tree with neither (a
+/// bare repository's, `core.worktree`) has the `common` one.
+fn worktree_git_dir(worktree: &Path, common: Option<&Path>) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if let Ok(file) = std::fs::read_to_string(&dot_git) {
+        let named = file.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+        return Some(lexical_join(worktree, named));
+    }
+    common.map(Path::to_path_buf)
 }
 
 /// The commits of [`GitCtx::log_messages`]' output, one per NUL-ended record, empty ones kept:
@@ -642,6 +835,11 @@ pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
         ErrorKind::GitFailed { stderr, .. } => files_git_would_remove(stderr),
         _ => None,
     }
+}
+
+/// [`refname::refuse_option`] for each `(what, value)`.
+fn refuse_options(operands: &[(&str, &str)]) -> Result<()> {
+    operands.iter().try_for_each(|(what, value)| refname::refuse_option(what, value))
 }
 
 fn to_argv(args: &[&str]) -> Vec<OsString> {

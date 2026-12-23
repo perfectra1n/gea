@@ -63,6 +63,12 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// Other refs than branches, by full name, and the ids they point at.
+    refs: BTreeMap<String, String>,
+    /// A config key (its ending) whose write git refuses, for a test of what a failed write does.
+    refused_config: Option<String>,
+    /// What `commits_only_in` finds for a revision, as `<id> <subject>` lines.
+    only_in: BTreeMap<String, Vec<String>>,
     branches: RefCell<Vec<LocalBranch>>,
     /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
     in_the_way: Vec<String>,
@@ -112,6 +118,7 @@ impl FakeGit {
             name: name.to_owned(),
             fetch: Some(url.to_owned()),
             push: Some(url.to_owned()),
+            push_urls: vec![url.to_owned()],
         });
         self
     }
@@ -124,6 +131,19 @@ impl FakeGit {
             name: name.to_owned(),
             fetch: Some(fetch.to_owned()),
             push: Some(push.to_owned()),
+            push_urls: vec![push.to_owned()],
+        });
+        self
+    }
+
+    /// Adds a remote that pushes to every one of `pushes` (`pushurl` set more than once).
+    #[must_use]
+    pub fn with_push_urls(self, name: &str, fetch: &str, pushes: &[&str]) -> Self {
+        self.remotes.borrow_mut().push(Remote {
+            name: name.to_owned(),
+            fetch: Some(fetch.to_owned()),
+            push: pushes.first().map(|p| (*p).to_owned()),
+            push_urls: pushes.iter().map(|p| (*p).to_owned()).collect(),
         });
         self
     }
@@ -274,6 +294,29 @@ impl FakeGit {
         GitOutput::failure(1, format!("{said}Aborting"))
     }
 
+    /// The commits reachable from `rev` that nothing excluded holds, as `<id> <subject>` lines:
+    /// what [`GitCtx::commits_only_in`] finds for it, whatever it excludes.
+    #[must_use]
+    pub fn with_commits_only_in(mut self, rev: &str, lines: &[&str]) -> Self {
+        self.only_in.insert(rev.to_owned(), lines.iter().map(|l| (*l).to_owned()).collect());
+        self
+    }
+
+    /// A ref other than a branch (`refs/gea/pr/7`), at `id`, as `show-ref` reads it.
+    #[must_use]
+    pub fn with_ref(mut self, refname: &str, id: &str) -> Self {
+        self.refs.insert(refname.to_owned(), id.to_owned());
+        self
+    }
+
+    /// Make every `config --local` write of a key ending in `key` fail, as a locked config file
+    /// does.
+    #[must_use]
+    pub fn with_refused_config(mut self, key: &str) -> Self {
+        self.refused_config = Some(key.to_owned());
+        self
+    }
+
     /// Make `git merge --ff-only` refuse, as it does on a diverged branch.
     #[must_use]
     pub fn with_diverged_branch(mut self) -> Self {
@@ -340,9 +383,16 @@ impl GitCtx for FakeGit {
         match as_str.as_slice() {
             // A local branch's tip, as `with_local_branch` set it.
             ["show-ref", "--verify", "--hash", refname] => {
-                let tip = refname.strip_prefix("refs/heads/").and_then(|name| {
-                    self.branches.borrow().iter().find(|b| b.name == name).map(|b| b.tip.clone())
-                });
+                let tip = refname
+                    .strip_prefix("refs/heads/")
+                    .and_then(|name| {
+                        self.branches
+                            .borrow()
+                            .iter()
+                            .find(|b| b.name == name)
+                            .map(|b| b.tip.clone())
+                    })
+                    .or_else(|| self.refs.get(*refname).cloned());
                 return Ok(match tip {
                     Some(tip) => GitOutput::success().with_stdout(format!("{tip}\n")),
                     None => GitOutput::failure(1, format!("fatal: '{refname}' - not a valid ref")),
@@ -359,7 +409,8 @@ impl GitCtx for FakeGit {
                 let line = id.map(|id| format!("{id}\t{refname}\n")).unwrap_or_default();
                 return Ok(GitOutput::success().with_stdout(line));
             }
-            ["merge-base", "--is-ancestor", a, b] => {
+            ["merge-base", "--is-ancestor", "--end-of-options", a, b]
+            | ["merge-base", "--is-ancestor", a, b] => {
                 let pair = ((*a).to_owned(), (*b).to_owned());
                 return Ok(ok_or_no(self.ancestors.contains(&pair)));
             }
@@ -378,12 +429,10 @@ impl GitCtx for FakeGit {
             ["rev-parse", "--show-toplevel"] => {
                 return Ok(GitOutput::success().with_stdout("/fake/repo\n".to_owned()));
             }
-            ["-C", _, "rev-parse", "--git-common-dir"] => {
-                return Ok(GitOutput::success().with_stdout(".git\n".to_owned()));
-            }
-            // No `sequencer` directory to find: a stopped pick is `with_rev("CHERRY_PICK_HEAD")`.
-            ["rev-parse", "--absolute-git-dir"] | ["-C", _, "rev-parse", "--absolute-git-dir"] => {
-                return Ok(GitOutput::failure(128, "fatal: not a real directory"));
+            // A directory nothing is in: no `sequencer`, no `commondir` (a stopped pick is
+            // `with_rev("CHERRY_PICK_HEAD")`).
+            ["rev-parse", "--absolute-git-dir"] => {
+                return Ok(GitOutput::success().with_stdout("/fake/repo/.git\n".to_owned()));
             }
             ["rev-parse", "--show-prefix"] => {
                 return Ok(match self.git_dir {
@@ -391,8 +440,15 @@ impl GitCtx for FakeGit {
                     None => GitOutput::failure(128, "fatal: not a git repository"),
                 });
             }
-            ["status", "--porcelain", "--untracked-files=normal"] => {
+            ["status", "--porcelain", "--untracked-files=normal"]
+            | ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
+            }
+            ["status", "--porcelain", "-z", "--untracked-files=no"] => {
+                let tracked: Vec<&str> =
+                    self.status.lines().filter(|l| !l.starts_with("??")).collect();
+                let ended: String = tracked.iter().map(|l| format!("{l}\0")).collect();
+                return Ok(GitOutput::success().with_stdout(ended));
             }
             ["status", "--porcelain", "--untracked-files=no"] => {
                 let tracked: Vec<&str> =
@@ -413,6 +469,21 @@ impl GitCtx for FakeGit {
             {
                 return Ok(self.refused("checkout"));
             }
+            // Where a push through a remote goes: its push URLs, as `with_*remote` set them.
+            ["remote", "get-url", "--push", "--all", name] => {
+                let remotes = self.remotes.borrow();
+                return Ok(match remotes.iter().find(|r| r.name == *name) {
+                    Some(r) => GitOutput::success().with_stdout(r.push_urls.join("\n")),
+                    None => GitOutput::failure(2, format!("error: No such remote '{name}'")),
+                });
+            }
+            // No file git was told to look away from.
+            ["ls-files", "-v", "-z"] => return Ok(GitOutput::success()),
+            // No `pr checkout --detach` records (`refs/gea/pr/*`), and forgetting one succeeds.
+            ["for-each-ref", .., "refs/gea/pr"] => return Ok(GitOutput::success()),
+            ["update-ref", "-d", refname, ..] if refname.starts_with("refs/gea/") => {
+                return Ok(GitOutput::success());
+            }
             ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {
                 let lines: Vec<String> = self
                     .branches
@@ -422,7 +493,7 @@ impl GitCtx for FakeGit {
                     .collect();
                 return Ok(GitOutput::success().with_stdout(lines.join("\n")));
             }
-            ["branch", "-D" | "-d", name] => {
+            ["branch", "-D" | "-d", "--end-of-options", name] | ["branch", "-D" | "-d", name] => {
                 self.branches.borrow_mut().retain(|b| b.name != *name);
                 return Ok(self
                     .responses
@@ -430,7 +501,8 @@ impl GitCtx for FakeGit {
                     .pop_front()
                     .unwrap_or_else(GitOutput::success));
             }
-            ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
+            ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", _]
+            | ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
                 if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() {
                     return Ok(self.refused("merge"));
                 }
@@ -439,6 +511,10 @@ impl GitCtx for FakeGit {
                 } else {
                     GitOutput::failure(1, "fatal: Not possible to fast-forward, aborting.")
                 });
+            }
+            ["log", "--format=%H %s", rev, "--not", ..] => {
+                let only = self.only_in.get(*rev).cloned().unwrap_or_default();
+                return Ok(GitOutput::success().with_stdout(only.join("\n")));
             }
             ["log", "--reverse", "--no-merges", pretty, range, "--"] => {
                 let commits = self.log.get(*range).cloned().unwrap_or_default();
@@ -457,6 +533,7 @@ impl GitCtx for FakeGit {
                     name: (*name).to_owned(),
                     fetch: Some((*url).to_owned()),
                     push: Some((*url).to_owned()),
+                    push_urls: vec![(*url).to_owned()],
                 });
                 return Ok(GitOutput::success());
             }
@@ -523,6 +600,9 @@ impl GitCtx for FakeGit {
             argv: vec!["config".to_owned(), "--local".to_owned(), key.to_owned(), value.to_owned()],
             io: GitIo::Capture,
         });
+        if self.refused_config.as_deref().is_some_and(|k| key.ends_with(k)) {
+            return Err(crate::error::usage(format!("error: could not lock config file ({key})")));
+        }
         self.config.borrow_mut().insert(key.to_owned(), value.to_owned());
         Ok(())
     }

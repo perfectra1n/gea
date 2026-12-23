@@ -11,7 +11,7 @@ use gitea_core::config::HostKey;
 use gitea_core::error::{CheckSubject, Resource};
 use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::CombinedStatus;
+use gitea_model::{CombinedStatus, PullRequest, StateType};
 
 use super::common;
 use crate::args::PrSelector;
@@ -39,11 +39,17 @@ checks, it says so and exits 0: nothing stands in the merge's way.
 the pull request's head when someone pushes. It exits 8 if --timeout comes first.
 It waits while no check has reported, because CI registers a moment after a push, so
 on a repository with no CI it waits until --timeout: run it without --watch there.
+When the checks pass it names the head commit they passed on: merge that commit, and
+nothing pushed after it, with `gea pr merge --match-head-commit SHA`. A pull request
+closed without merging while checks are still to come ends the watch: the checks are
+shown as they stand, and it exits 1 saying the pull request was closed, not that a check
+failed. A merged one's checks are watched to their end.
 
   gea pr checks
   gea pr checks 42
   gea pr checks --json state,statuses
-  gea pr checks --watch --required && gea pr merge
+  sha=$(gea pr checks 42 --watch --required --json sha --jq .sha) &&
+    gea pr merge 42 --match-head-commit \"$sha\"
   gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac";
 
 #[derive(Debug, ClapArgs)]
@@ -119,20 +125,86 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     } else {
         None
     };
+    // Closed unmerged when first read, before the watch began: how its stop is worded.
+    let already = closed_unmerged(&found.pr);
+    // What a watch saw last before it stopped on a pull request closed unmerged, and it.
+    let stopped: std::cell::RefCell<Option<(Observed, PullRequest)>> = Default::default();
+    // The pull request as the last poll read it: whether a merge is still there to advise.
+    let last_read: std::cell::RefCell<Option<PullRequest>> = Default::default();
     let observe = async || {
-        let sha = current_head(&api, &found).await?.unwrap_or_else(|| sha.clone());
-        let status = status_checks::combined(&api, &found.slug, &sha).await?;
-        Ok(Observed { sha, status: narrowed(required.as_ref(), status) })
+        let now = current(&api, &found).await?;
+        *last_read.borrow_mut() = Some(now.clone());
+        let sha = head_sha(&now).unwrap_or_else(|| sha.clone());
+        let mut status =
+            narrowed(required.as_ref(), status_checks::combined(&api, &found.slug, &sha).await?);
+        // The commit these checks are on, whatever the server filled in: what `--json sha`
+        // names for a merge pinned to it.
+        status.sha = sha.to_string();
+        // Closed unmerged with checks still to come: nothing will finish them for this pull
+        // request, so a watch stops rather than wait for its timeout, keeping what it saw last
+        // to show. Without `--watch` the checks are shown as they are.
+        let observed = Observed { sha, status };
+        // Merged, its head's checks still run (they belong to the commit): watched to their end.
+        if args.watch && closed_unmerged(&now) && !status_checks::settled(&observed.status) {
+            let e = gone(&now, already);
+            *stopped.borrow_mut() = Some((observed, now));
+            return Err(e);
+        }
+        Ok(observed)
     };
-    let (last, ended) = if args.watch {
+    let watched = if args.watch {
         let ticker = Ticker::start(args.interval, args.timeout)?;
-        status_checks::watch(ticker, observe, |line| support::note(rt.term(), line)).await?
+        status_checks::watch(ticker, observe, |line| support::note(rt.term(), line)).await
     } else {
-        (observe().await?, Ended::Settled)
+        observe().await.map(|last| (last, Ended::Settled))
+    };
+    let (last, ended) = match watched {
+        Ok(watched) => watched,
+        Err(e) => {
+            let Some((last, pr)) = stopped.take() else { return Err(e) };
+            // The checks as they stand, then the end of the watch, not their pending verdict.
+            let at =
+                Checked { host: rt.host(), slug: &found.slug, sha: &last.sha, subject: subject() };
+            let shown = status_checks::present(rt, emit, &last.status, at);
+            return match shown {
+                Err(e) if e.exit_code() != status_checks::EXIT_PENDING => Err(e),
+                _ => Err(gone(&pr, already)),
+            };
+        }
     };
     let at = Checked { host: rt.host(), slug: &found.slug, sha: &last.sha, subject: subject() };
     let shown = status_checks::present(rt, emit, &last.status, at);
+    if args.watch
+        && shown.is_ok()
+        && ended == Ended::Settled
+        && let Some(now) = last_read.borrow().as_ref()
+        && let Some(said) = passed_on(&found, rt.host(), &last.sha, now)
+    {
+        support::note(rt.term(), &said);
+    }
     after_watch(shown, ended, || timed_out(args, &found, rt.host(), waited_of(ended)))
+}
+
+/// What a watch whose checks passed says: the head commit they passed on, which may not be the
+/// head by the time anyone merges, and the merge of exactly that commit. A merge without it takes
+/// whatever was pushed since, which no check has seen.
+/// `None` when the pull request, as last read (`now`), is merged or closed: there is no merge to
+/// advise.
+fn passed_on(
+    found: &common::Found,
+    host: &HostKey,
+    sha: &CommitSha,
+    now: &PullRequest,
+) -> Option<String> {
+    if now.merged || now.state != StateType::Open {
+        return None;
+    }
+    let n = found.pr.number;
+    let merge = found.command(host, &format!("pr merge {n} --match-head-commit {sha}"));
+    Some(format!(
+        "the checks passed on {}; merge that commit, and nothing pushed after it, with `{merge}`",
+        sha.short()
+    ))
 }
 
 /// How long a watch that `ended` waited (zero when it settled).
@@ -194,11 +266,36 @@ fn nothing_required(
     Ok(())
 }
 
-/// The pull request's head as of now, which moves when someone pushes during a watch.
-async fn current_head(api: &Api, found: &common::Found) -> Result<Option<CommitSha>> {
+/// The pull request as of now: its head moves when someone pushes during a watch, and it may be
+/// closed or merged meanwhile.
+async fn current(api: &Api, found: &common::Found) -> Result<PullRequest> {
     let slug: &RepoSlug = &found.slug;
-    let pr = api.repo().get_pull_request(&slug.owner, &slug.name, found.index()).await?;
-    Ok(head_sha(&pr))
+    api.repo().get_pull_request(&slug.owner, &slug.name, found.index()).await
+}
+
+/// Whether `pr` is closed without being merged: what ends a watch early. A merged one's head
+/// still has its checks running, and they are watched to their end.
+fn closed_unmerged(pr: &PullRequest) -> bool {
+    pr.state == StateType::Closed && !pr.merged
+}
+
+/// The end of a watch on `pr`, closed without merging with checks still to come: exit 1, as a
+/// pull request that cannot be merged, said as that and never as a failed check. `already` when
+/// it was so before the watch began (the first read found it closed), rather than closed while it
+/// ran.
+fn gone(pr: &PullRequest, already: bool) -> Error {
+    let when = if already {
+        format!("#{} is closed and checks on it are still to come", pr.number)
+    } else {
+        format!("#{} was closed while checks on it were still to come", pr.number)
+    };
+    Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("pull request #{}", pr.number)),
+        state: Some("closed".to_owned()),
+        server_message: format!(
+            "{when}, so the watch stopped: no check failed, but there is nothing left to wait for"
+        ),
+    })
 }
 
 fn narrowed(required: Option<&Required>, status: CombinedStatus) -> CombinedStatus {
@@ -390,6 +487,201 @@ mod tests {
             &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
             Canned::json(200, format!(r#"{{"sha":"{SHA}","statuses":{checks}}}"#)),
         ))
+    }
+
+    /// Bug this prevents: the documented `pr checks --watch && pr merge` merging whatever was
+    /// pushed after the checks passed, which no check had seen. The watch names the commit the
+    /// checks passed on (`--json sha` for a script), and the merge pinned to it.
+    #[test]
+    fn a_watch_that_passed_names_the_commit_and_the_merge_pinned_to_it() {
+        let fake = forge(
+            r#"{"name":"main","enable_status_check":false}"#,
+            r#"[{"context":"ci/build","status":"success"}]"#,
+        );
+        let (result, out) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--watch", "--json", "sha", "--jq", ".sha"],
+            fake,
+            testing::checkout,
+        );
+        result.expect("passed");
+        assert_eq!(out.trim(), SHA);
+        let found = common::Found {
+            slug: RepoSlug::new("o", "r"),
+            pr: gitea_model::PullRequest { number: 7.into(), ..Default::default() },
+        };
+        let host = HostKey::parse("forge.test").unwrap();
+        let open = gitea_model::PullRequest { state: StateType::Open, ..Default::default() };
+        let said = passed_on(&found, &host, &SHA.parse().unwrap(), &open).expect("open");
+        // Bug this prevents: a merge advised for a pull request merged or closed by the time its
+        // checks passed, which can only be refused.
+        for gone in [
+            gitea_model::PullRequest {
+                state: StateType::Closed,
+                merged: true,
+                ..Default::default()
+            },
+            gitea_model::PullRequest { state: StateType::Closed, ..Default::default() },
+        ] {
+            assert_eq!(passed_on(&found, &host, &SHA.parse().unwrap(), &gone), None);
+        }
+        assert!(
+            said.contains(&format!(
+                "`gea pr merge 7 --match-head-commit {SHA} --host forge.test -R o/r`"
+            )),
+            "{said}"
+        );
+        testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents: `pr checks --watch` on a pull request closed or merged meanwhile
+    /// waiting out its timeout (an hour by default) for checks nothing will now run. It stops at
+    /// once, saying so.
+    #[test]
+    fn a_watch_stops_when_the_pull_request_is_closed_unmerged() {
+        use gitea_core::http::transport::Canned;
+        let (state, merged, said) = ("closed", false, "closed");
+        let pr = format!(
+            r#"{{"number":7,"state":"{state}","merged":{merged},"html_url":"https://forge.test/o/r/pulls/7",
+                "head":{{"ref":"feature","sha":"{SHA}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = std::sync::Arc::new(testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
+            Canned::json(
+                200,
+                format!(r#"{{"sha":"{SHA}","statuses":[{{"context":"ci","status":"pending"}}]}}"#),
+            ),
+        ));
+        let (result, out) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--watch", "-i", "1", "--timeout", "2"],
+            fake,
+            testing::checkout,
+        );
+        let err = result.expect_err("nothing to wait for");
+        assert_eq!(err.exit_code(), 1, "{state}/{merged}: {err}");
+        assert!(err.to_string().contains(said), "{err}");
+        assert!(!matches!(err.kind(), ErrorKind::ChecksFailed { .. }), "{err:?}");
+        assert!(out.contains("ci") && out.contains("pending"), "the checks shown: {out}");
+        // Closed or merged before the watch began: said as it is, never "while".
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        let joined = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains(&format!("#7 is {said} and checks on it")), "{joined}");
+        // Bug this prevents: a merged pull request's watch stopped as if nothing were left to wait
+        // for, though its head's checks go on (they belong to the commit, merged or not). It
+        // watches them to their end, and exits with what they say.
+        let merged = format!(
+            r#"{{"number":7,"state":"closed","merged":true,"html_url":"https://forge.test/o/r/pulls/7",
+                "head":{{"ref":"feature","sha":"{SHA}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, merged),
+        );
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let fake = std::sync::Arc::new(testing::on_fn(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
+            move |_| {
+                let n = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let state = if n == 0 { "pending" } else { "success" };
+                Canned::json(
+                    200,
+                    format!(
+                        r#"{{"sha":"{SHA}","statuses":[{{"context":"ci","status":"{state}"}}]}}"#
+                    ),
+                )
+            },
+        ));
+        let (result, _) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--watch", "-i", "1", "--timeout", "10"],
+            fake,
+            testing::checkout,
+        );
+        result.expect("its checks passed");
+
+        // Open when the watch began, closed by a later poll: "was closed while".
+        let open = format!(
+            r#"{{"number":7,"state":"open","html_url":"https://forge.test/o/r/pulls/7",
+                "head":{{"ref":"feature","sha":"{SHA}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let closed = open.replace(r#""state":"open""#, r#""state":"closed""#);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls/7", move |_| {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Canned::json(200, if n < 2 { open.clone() } else { closed.clone() })
+            });
+        let fake = std::sync::Arc::new(testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
+            Canned::json(
+                200,
+                format!(r#"{{"sha":"{SHA}","statuses":[{{"context":"ci","status":"pending"}}]}}"#),
+            ),
+        ));
+        let (result, _) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--watch", "-i", "1", "--timeout", "5"],
+            fake,
+            testing::checkout,
+        );
+        let err = result.expect_err("closed meanwhile");
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        let joined = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("#7 was closed while checks on it"), "{joined}");
+    }
+
+    /// Without `--watch`, a closed pull request's checks are shown as they are, with their own
+    /// exit codes: only a watch has anything to stop.
+    #[test]
+    fn a_closed_pull_requests_checks_without_watch_keep_their_exit_code() {
+        let pr = format!(
+            r#"{{"number":7,"state":"closed","html_url":"https://forge.test/o/r/pulls/7",
+                "head":{{"ref":"feature","sha":"{SHA}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            gitea_core::http::transport::Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/branches/main",
+            gitea_core::http::transport::Canned::json(
+                200,
+                r#"{"name":"main","enable_status_check":true,"status_check_contexts":["ci"]}"#,
+            ),
+        );
+        let fake = std::sync::Arc::new(testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
+            gitea_core::http::transport::Canned::json(
+                200,
+                format!(r#"{{"sha":"{SHA}","statuses":[{{"context":"ci","status":"pending"}}]}}"#),
+            ),
+        ));
+        let (result, out) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--required"],
+            fake,
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 8, "pending, as ever");
+        assert!(out.contains("pending"), "{out}");
     }
 
     /// E5: a base branch that requires nothing has nothing to wait for, so `--required` exits 0

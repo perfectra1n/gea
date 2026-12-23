@@ -22,6 +22,8 @@ pub struct GitCli {
     /// Asked as each git process starts: whether the person at the keyboard may be asked for
     /// something. `None` leaves git to prompt as it would. See [`GitCli::prompting_when`].
     may_prompt: Option<fn() -> bool>,
+    /// Variables set as if gea had been started with them: see [`GitCli::with_inherited_env`].
+    inherited: Vec<(OsString, OsString)>,
 }
 
 /// The configuration a git process that may not prompt runs with, beside its environment (see
@@ -40,9 +42,53 @@ const NO_PROMPT_ARGS: [&str; 4] = ["-c", "core.askPass=", "-c", "credential.inte
 /// and hooks git runs share its environment, and a gea run that way must never be taken for it.
 const REFUSING_ASKPASS: &str = "false";
 
+/// What every git gea runs carries before its subcommand: see [`GitCli::command`].
+const QUIET_SIGNATURES: [&str; 2] = ["-c", "log.showSignature=false"];
+
+/// The variables that tell git which repository, work tree and index to use, wherever it runs:
+/// git sets them for a hook, an `!` alias and `rebase --exec` (in a linked worktree, `GIT_DIR`
+/// and `GIT_WORK_TREE` among them), and a gea started from one inherits them. A git that gea
+/// points at another directory (`-C`, or a context made for another checkout) must find that
+/// directory's repository, not the one in its environment: with `GIT_DIR` and `GIT_WORK_TREE`
+/// inherited, a cherry-pick meant for a new worktree commits onto the branch checked out where
+/// gea was started.
+pub const REPOSITORY_ENV: [&str; 10] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+];
+
+/// Remove [`REPOSITORY_ENV`] from `cmd`'s environment, for a git run in a directory of gea's
+/// choosing (`-C`, or `current_dir`): there it finds the repository from that directory, as it
+/// would run by hand.
+pub fn find_repository_from_dir(cmd: &mut Command) -> &mut Command {
+    for var in REPOSITORY_ENV {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 impl GitCli {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Run every git as if gea's own environment held `key=value`: how a test stands in for gea
+    /// started by a hook or an `!` alias, or with `GIT_DIR` set by the user, without changing
+    /// the test process's environment. What [`find_repository_from_dir`] removes is removed from
+    /// these too.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_inherited_env(mut self, key: &str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        self.inherited.push((key.into(), value.as_ref().to_owned()));
+        self
     }
 
     /// Runs in `dir` instead of the current directory.
@@ -172,10 +218,21 @@ impl GitCli {
 
     fn command(&self, argv: &[OsString]) -> Command {
         let mut cmd = Command::new("git");
+        cmd.envs(self.inherited.iter().map(|(k, v)| (k, v)));
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
+        // In a directory gea chose (another checkout, a worktree, `--cwd`), the repository is
+        // that directory's: see [`REPOSITORY_ENV`]. Run where gea itself was started, git keeps
+        // the environment it was given, which may name the repository on purpose
+        // (`GIT_DIR=~/.dotfiles gea …`); nothing gea asks of that repository goes through `-C`.
+        if self.cwd.is_some() {
+            find_repository_from_dir(&mut cmd);
+        }
         cmd.args(self.trusted.git_args());
+        // No gpg lines among a `log` or `show` gea parses, whatever the user's configuration
+        // says: with `log.showSignature`, git prints them on stdout beside the commits.
+        cmd.args(QUIET_SIGNATURES);
         if self.may_prompt.is_some_and(|may| !may()) {
             cmd.args(NO_PROMPT_ARGS)
                 .env("GIT_TERMINAL_PROMPT", "0")
@@ -404,15 +461,23 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
             name: name.to_owned(),
             fetch: None,
             push: None,
+            push_urls: Vec::new(),
         });
         match kind {
             "(fetch)" => entry.fetch = Some(url.to_owned()),
-            "(push)" => entry.push = Some(url.to_owned()),
+            // One line per push URL: the first is `push`, and every one is kept.
+            "(push)" => {
+                entry.push.get_or_insert_with(|| url.to_owned());
+                entry.push_urls.push(url.to_owned());
+            }
             // No marker at all: treat it as both, so a future git format change degrades
             // into something usable rather than into "no remotes".
             _ => {
                 let whole = rest.to_owned();
                 entry.fetch.get_or_insert_with(|| whole.clone());
+                if entry.push.is_none() {
+                    entry.push_urls.push(whole.clone());
+                }
                 entry.push.get_or_insert(whole);
             }
         }
@@ -425,11 +490,17 @@ mod tests {
     use super::*;
     use crate::context::git::{Checkout, in_the_way};
 
+    /// The arguments of `git fetch origin` as `git` builds them, without [`QUIET_SIGNATURES`],
+    /// which every one carries (asserted here once).
     fn args_of(git: &GitCli) -> Vec<String> {
-        git.command(&[OsString::from("fetch"), OsString::from("origin")])
+        let mut args: Vec<String> = git
+            .command(&[OsString::from("fetch"), OsString::from("origin")])
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
-            .collect()
+            .collect();
+        let at = args.windows(2).position(|w| w == QUIET_SIGNATURES).expect("quiet signatures");
+        args.drain(at..at + 2);
+        args
     }
 
     /// Bug this prevents: `--insecure-skip-tls-verify` reaching the API client but not the
@@ -519,10 +590,33 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `pr backport` run from a hook, an `!` alias or `rebase --exec` in a
+    /// linked worktree, where git has set `GIT_DIR` and `GIT_WORK_TREE`: its cherry-pick in the
+    /// backport's own worktree found the user's checkout through them, and committed onto the
+    /// branch checked out there. A git gea runs in a directory it chose, or with `-C`, finds that
+    /// directory's repository; one run where gea was started keeps the environment it was given.
+    #[test]
+    fn a_git_run_in_another_directory_does_not_inherit_the_repository_from_the_environment() {
+        let removed = |git: &GitCli, argv: &[&str]| -> Vec<String> {
+            let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            let mut gone: Vec<String> = git
+                .command(&argv)
+                .get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            gone.sort();
+            gone
+        };
+        let mut every: Vec<String> = REPOSITORY_ENV.iter().map(|v| (*v).to_owned()).collect();
+        every.sort();
+        assert_eq!(removed(&GitCli::in_dir("/elsewhere"), &["cherry-pick", "x"]), every);
+        assert!(removed(&GitCli::new(), &["cherry-pick", "x"]).is_empty());
+    }
+
     /// `git` in `dir`, which must succeed.
     fn git_ok(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .current_dir(dir)
+        let out = find_repository_from_dir(std::process::Command::new("git").current_dir(dir))
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
             .args(args)
             .output()
@@ -710,11 +804,11 @@ mod tests {
         git_ok(&root, &["worktree", "add", "-q", other.to_str().unwrap(), "topic"]);
         std::fs::write(other.join("a"), "topic\n").unwrap();
         git_ok(&other, &["commit", "-q", "-am", "topic"]);
-        let rebase = std::process::Command::new("git")
-            .current_dir(&other)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
-            .output()
-            .unwrap();
+        let rebase =
+            find_repository_from_dir(std::process::Command::new("git").current_dir(&other))
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
+                .output()
+                .unwrap();
         assert!(!rebase.status.success(), "stopped on the conflict");
         let git = GitCli::in_dir(&root);
         assert_eq!(git.worktree_of("topic").unwrap(), None, "HEAD is detached there");
@@ -743,6 +837,177 @@ mod tests {
         assert!(git.checkout(&Checkout::Rev("docs".into())).is_err(), "no branch docs");
         assert!(git.checkout(&Checkout::Detach("docs".into())).is_err());
         assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "my edit\n");
+    }
+
+    /// Bug this prevents: a branch name the server supplied (a pull request's head called `-f`)
+    /// reaching git where it reads a revision, so `git checkout -f --` threw away the staged and
+    /// unstaged work in the checkout and exited 0. No write a [`GitCtx`] method makes hands git
+    /// such a name; `branch`, `merge`, `merge-base` and `worktree add` also put it after
+    /// `--end-of-options` (which `checkout` mishandles before git 2.44).
+    #[test]
+    fn a_name_that_reads_as_an_option_never_reaches_git_as_one() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f"), "committed\n").unwrap();
+        git_ok(root, &["add", "f"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        git_ok(root, &["update-ref", "refs/heads/-f", "HEAD"]);
+        std::fs::write(root.join("f"), "my edit\n").unwrap();
+        std::fs::write(root.join("g"), "staged\n").unwrap();
+        git_ok(root, &["add", "g"]);
+        let git = GitCli::in_dir(root);
+        let work = || {
+            (
+                std::fs::read_to_string(root.join("f")).unwrap(),
+                git.stdout_of(&["status", "--porcelain"]).unwrap_or_default(),
+            )
+        };
+        let before = work();
+        assert_eq!(before.1, "M f\nA  g", "an edit and a staged file");
+        let refused = [
+            git.checkout(&Checkout::Rev("-f".into())).err(),
+            git.try_checkout(&Checkout::Detach("-f".into())).err(),
+            git.checkout(&Checkout::new_branch("x").from_point("-f")).err(),
+            git.create_branch("--force", None, false).err(),
+            git.delete_branch("-f", true).err(),
+            git.merge_ff_only("-f").err(),
+            git.is_ancestor("-f", "main").err(),
+            git.rev_exists("--all").err(),
+            git.worktree_add(&root.join("wt"), "-f", true).err(),
+            git.fetch(&super::super::FetchSpec::new("origin").with_refspec("--upload-pack=x"))
+                .err(),
+            git.remote_add("x", "--upload-pack=touch pwned").err(),
+        ];
+        for (i, e) in refused.into_iter().enumerate() {
+            let e = e.unwrap_or_else(|| panic!("#{i} was handed to git"));
+            assert_eq!(e.exit_code(), 2, "#{i}: {e}");
+            assert!(e.to_string().contains("would read a word starting with '-'"), "#{i}: {e}");
+        }
+        assert_eq!(work(), before, "nothing was touched");
+    }
+
+    /// Bug this prevents: `log.showSignature` set in the user's configuration putting gpg's own
+    /// lines among a `git log` gea parses, so a "gpg: …" line was read as a commit. Every git gea
+    /// runs has it off.
+    #[test]
+    #[cfg(unix)]
+    fn a_shown_signature_never_reaches_a_parsed_log() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let gpg = root.join("fake-gpg");
+        std::fs::write(
+            &gpg,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --verify ] && { echo 'gpg: Signature made by nobody' >&2; echo '[GNUPG:] GOODSIG 0 t'; exit 0; }; done\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED D 1 8 00 0 X' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gpg, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let tree = root.join("r");
+        std::fs::create_dir(&tree).unwrap();
+        git_ok(&tree, &["init", "-q", "-b", "main"]);
+        git_ok(&tree, &["config", "gpg.program", gpg.to_str().unwrap()]);
+        git_ok(&tree, &["config", "log.showSignature", "true"]);
+        git_ok(&tree, &["commit", "-q", "-S", "--allow-empty", "-m", "signed"]);
+        let git = GitCli::in_dir(&tree);
+        let only = git.commits_only_in("HEAD", &["--remotes"]).unwrap();
+        let subjects: Vec<&str> = only.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(subjects, ["signed"], "{only:?}");
+    }
+
+    /// Every operation git can leave stopped half-way in a work tree is found, from the state it
+    /// keeps in that work tree's git directory, and a work tree with none has none.
+    #[test]
+    fn an_operation_stopped_half_way_is_found() {
+        use crate::context::git::InProgress;
+        let repo = || {
+            let repo = two_to_pick();
+            let root = repo.path();
+            std::fs::write(root.join("one"), "mine\n").unwrap();
+            git_ok(root, &["add", "one"]);
+            git_ok(root, &["commit", "-q", "-m", "mine"]);
+            repo
+        };
+        let stopped = |args: &[&str]| {
+            let repo = repo();
+            let out = find_repository_from_dir(
+                std::process::Command::new("git").current_dir(repo.path()),
+            )
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+            assert!(!out.status.success(), "{args:?} stopped on the conflict");
+            let found = GitCli::in_dir(repo.path()).operation_in_progress().unwrap();
+            (repo, found)
+        };
+        assert_eq!(GitCli::in_dir(repo().path()).operation_in_progress().unwrap(), None);
+        assert_eq!(stopped(&["merge", "src"]).1, Some(InProgress::Merge));
+        assert_eq!(stopped(&["cherry-pick", "src~1"]).1, Some(InProgress::CherryPick));
+        assert_eq!(stopped(&["rebase", "src"]).1, Some(InProgress::Rebase));
+        let reverted = two_to_pick();
+        for text in ["b\n", "c\n"] {
+            std::fs::write(reverted.path().join("a"), text).unwrap();
+            git_ok(reverted.path(), &["commit", "-q", "-am", text.trim()]);
+        }
+        let out = find_repository_from_dir(
+            std::process::Command::new("git").current_dir(reverted.path()),
+        )
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "revert", "HEAD~1"])
+        .output()
+        .unwrap();
+        assert!(!out.status.success(), "the revert stopped");
+        let git = GitCli::in_dir(reverted.path());
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Revert));
+        let bisect = repo();
+        git_ok(bisect.path(), &["bisect", "start"]);
+        let git = GitCli::in_dir(bisect.path());
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Bisect));
+    }
+
+    /// Bug this prevents: a revert of several commits stopped on a conflict (git keeps
+    /// `REVERT_HEAD` and the `sequencer` beside it) named as a cherry-pick, with the cherry-pick's
+    /// way out; and one stopped before a commit began, with only the `sequencer`, too.
+    #[test]
+    fn a_stopped_revert_sequence_is_a_revert() {
+        use crate::context::git::InProgress;
+        let repo = two_to_pick();
+        let root = repo.path();
+        for text in ["b\n", "c\n"] {
+            std::fs::write(root.join("a"), text).unwrap();
+            git_ok(root, &["commit", "-q", "-am", text.trim()]);
+        }
+        let out = find_repository_from_dir(std::process::Command::new("git").current_dir(root))
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(["revert", "--no-edit", "HEAD~1", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the revert stopped");
+        assert!(root.join(".git/sequencer").is_dir(), "a sequence");
+        let git = GitCli::in_dir(root);
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Revert));
+        // Only the sequence left, as a revert stopped before its commit began leaves it.
+        std::fs::remove_file(root.join(".git/REVERT_HEAD")).unwrap();
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Revert));
+    }
+
+    /// The commits only `rev` holds: what moving off a detached HEAD leaves behind, and nothing
+    /// a branch, a tag or a remote-tracking branch still has.
+    #[test]
+    fn the_commits_only_a_revision_holds_are_listed_newest_first() {
+        let repo = two_to_pick();
+        let root = repo.path();
+        git_ok(root, &["checkout", "-q", "--detach", "src"]);
+        git_ok(root, &["commit", "-q", "--allow-empty", "-m", "loose one"]);
+        git_ok(root, &["commit", "-q", "--allow-empty", "-m", "loose two"]);
+        let git = GitCli::in_dir(root);
+        let every = ["--branches", "--tags", "--remotes"];
+        let only = git.commits_only_in("HEAD", &every).unwrap();
+        let subjects: Vec<&str> = only.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(subjects, ["loose two", "loose one"]);
+        assert!(only.iter().all(|(id, _)| super::super::refname::is_object_id(id)));
+        git_ok(root, &["branch", "kept"]);
+        assert!(git.commits_only_in("HEAD", &every).unwrap().is_empty());
     }
 
     /// A ref moved only from where it was read: `update_ref` refuses one that has moved since
@@ -807,6 +1072,19 @@ mod tests {
             remotes[0].urls().collect::<Vec<_>>(),
             ["https://git.example.org/me/fork.git", "ssh://git@git.example.org/me/fork.git"]
         );
+    }
+
+    /// Bug this prevents: a remote with several push URLs (`remote.<name>.pushurl` set twice,
+    /// git pushes to each) read as having only the last, so a push matched by an earlier one
+    /// found no remote. Every one is kept, in git's order.
+    #[test]
+    fn every_push_url_of_a_remote_is_kept() {
+        let out = "origin\thttps://h/me/proj.git (fetch)\n\
+                   origin\thttps://h/me/proj.git (push)\n\
+                   origin\thttps://mirror/me/proj.git (push)\n";
+        let remotes = parse_remote_v(out);
+        assert_eq!(remotes[0].push_urls, ["https://h/me/proj.git", "https://mirror/me/proj.git"]);
+        assert_eq!(remotes[0].push.as_deref(), Some("https://h/me/proj.git"), "the first");
     }
 
     #[test]

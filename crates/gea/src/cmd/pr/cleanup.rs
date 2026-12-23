@@ -552,6 +552,9 @@ pub enum Use {
     Base,
     /// The branch is its head: only merging or closing it frees the branch.
     Head,
+    /// It is the pull request being cleaned up, reopened since it was read as closed or merged:
+    /// the branch is its head again.
+    Reopened,
 }
 
 impl std::fmt::Display for UsedBy {
@@ -563,6 +566,7 @@ impl std::fmt::Display for UsedBy {
         f.write_str(match self.how {
             Use::Base => " (based on it)",
             Use::Head => " (its head)",
+            Use::Reopened => " (reopened since: its head again)",
         })
     }
 }
@@ -659,16 +663,35 @@ async fn in_use_by(
     pr: &PullRequest,
     branch: &str,
 ) -> Result<Vec<UsedBy>> {
+    branch_used_by(api, slug, branch, Some(pr.number)).await
+}
+
+/// The open pull requests that use `branch` of `slug`: based on it, or with it as their head
+/// (in `slug`, or in its parent, for a fork's branch). Deleting it closes every one of them,
+/// which is what `pr clean` and `branch delete` keep it for.
+///
+/// `this` is the pull request whose head is being cleaned up, read as closed or merged: found
+/// open, it was reopened since, and its head is its again ([`Use::Reopened`]).
+pub async fn branch_used_by(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    this: Option<IssueIndex>,
+) -> Result<Vec<UsedBy>> {
     let ours = || async {
         let mut used = Vec::new();
-        for other in open_pull_requests(api, slug).await? {
-            if other.number == pr.number {
-                continue;
-            }
+        // Pull requests turned off in the repository: listing them is a 404, and none uses it.
+        let open = match open_pull_requests(api, slug).await {
+            Ok(open) => open,
+            Err(e) if e.answered_not_found() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for other in open {
             let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
             let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
                 && common::head_in_repo(slug, &other);
             let how = match (based, headed) {
+                _ if Some(other.number) == this => Use::Reopened,
                 (true, _) => Use::Base,
                 (false, true) => Use::Head,
                 (false, false) => continue,
@@ -766,7 +789,7 @@ pub fn in_use(branch: &str, host: &HostKey, slug: &RepoSlug, by: &[UsedBy], rule
         );
         steps.push(format!("retarget the ones based on it with `{retarget}`"));
     }
-    if by.iter().any(|u| u.how == Use::Head) {
+    if by.iter().any(|u| matches!(u.how, Use::Head | Use::Reopened)) {
         steps.push("merge or close the ones whose head it is".to_owned());
     }
     crate::output::table::defang_line(&format!(
@@ -852,6 +875,9 @@ pub enum FastForward {
     Failed,
     /// git refused to overwrite or remove these local files.
     InTheWay(Blocked),
+    /// Moved, but the uncommitted changes `merge.autoStash` put back clash with it: what
+    /// [`support::refuse_conflicts_left`] says, naming them.
+    Conflicts(String),
 }
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
@@ -862,7 +888,15 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
         return FastForward::Failed;
     };
     match git.merge_ff_only(&tip) {
-        Ok(true) => FastForward::Done,
+        Ok(true) => match support::refuse_conflicts_left(git, base) {
+            Ok(()) => FastForward::Done,
+            Err(e) => FastForward::Conflicts(match e.kind() {
+                gitea_core::ErrorKind::StateConflict { server_message, .. } => {
+                    server_message.clone()
+                }
+                _ => e.to_string(),
+            }),
+        },
         Ok(false) => FastForward::Failed,
         Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),
     }
@@ -1004,7 +1038,7 @@ mod tests {
                 why: KeptBecause::CheckedOutElsewhere("/fake/topic".to_owned())
             }
         );
-        assert!(elsewhere.action_starting_with(&["branch", "-D"]).is_none());
+        assert!(elsewhere.action_starting_with(&["branch", "-D", "--end-of-options"]).is_none());
 
         let refused = merged()
             .with_branch("topic")
@@ -1130,7 +1164,7 @@ mod tests {
             prune(&git, &found("them/proj"), Some("origin"), Match::Name).unwrap(),
             Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Unpushed }
         );
-        assert!(git.action_starting_with(&["branch", "-D"]).is_none());
+        assert!(git.action_starting_with(&["branch", "-D", "--end-of-options"]).is_none());
     }
 
     #[test]
@@ -1176,7 +1210,10 @@ mod tests {
             .with_local_branch("trunk", HEAD, None)
             .with_ancestor("refs/heads/main", HEAD);
         assert_eq!(prune(&git, &pr, Some("origin"), Match::HeadSha).unwrap(), Pruned::NothingLocal);
-        assert!(git.action_starting_with(&["branch", "-D"]).is_none(), "main is untouched");
+        assert!(
+            git.action_starting_with(&["branch", "-D", "--end-of-options"]).is_none(),
+            "main is untouched"
+        );
 
         // A copy of the head while the base is elsewhere (an ordinary merge's merge commit) is
         // the head's; at the base's own tip it is indistinguishable from a branch cut from it,

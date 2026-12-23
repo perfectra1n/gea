@@ -52,6 +52,7 @@ pub enum Cmd {
     /// Rename a branch on the server
     Rename(write::RenameArgs),
     /// Delete branches on the server
+    #[command(long_about = write::DELETE_LONG_ABOUT)]
     Delete(write::DeleteArgs),
     /// Protect branches, or change their protection
     Protect(protect::ProtectArgs),

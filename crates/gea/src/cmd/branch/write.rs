@@ -3,7 +3,8 @@
 use clap::Args as ClapArgs;
 use gitea_core::context::{GitCtx, RepoSource};
 use gitea_core::dry_run::shell_word;
-use gitea_core::error::{ErrorKind, Resource, Result};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
+use gitea_core::types::RepoSlug;
 use gitea_model::{Branch, CreateBranchRepoOption, RenameBranchRepoOption};
 
 use super::read::branch_rows;
@@ -51,13 +52,18 @@ pub struct RenameArgs {
     pub to: RefName,
 }
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+/// `gea branch delete --help`. On the variant in `cmd::branch`: a doc comment there overrides a
+/// `long_about` on this struct.
+pub const DELETE_LONG_ABOUT: &str = "\
 Delete branches on the server. Every branch is checked before any is deleted, and the default
-branch is refused.
+branch is refused, as is one an open pull request is based on or has as its head: Gitea
+closes those. --force deletes it even though open pull requests use it, and they will be
+closed.
 
   gea branch delete old-feature
-  gea branch delete old-a old-b --yes")]
+  gea branch delete old-a old-b --yes";
+
+#[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     /// The branches to delete
     #[arg(value_name = "BRANCH", required = true, num_args = 1..)]
@@ -177,10 +183,21 @@ pub async fn delete(
                     ctx.command("repo edit --default-branch OTHER")
                 )));
             }
-            api.repo()
+            let found = api
+                .repo()
                 .get_branch(&slug.owner, &slug.name, b.as_str())
                 .await
-                .map_err(|e| resolve::retarget_missing(e, Resource::Branch, b, &slug))
+                .map_err(|e| resolve::retarget_missing(e, Resource::Branch, b, &slug))?;
+            // Gitea closes every open pull request based on a branch it deletes, and the ones
+            // whose head it is: `--force` is the only way past them.
+            if !globals.force {
+                let used =
+                    crate::cmd::pr::cleanup::branch_used_by(&api, &slug, b.as_str(), None).await?;
+                if !used.is_empty() {
+                    return Err(in_use(b.as_str(), rt.host(), &slug, &used));
+                }
+            }
+            Ok(found)
         },
         |b: &Branch| b.name.clone(),
     )
@@ -197,6 +214,19 @@ pub async fn delete(
         Ok(())
     })
     .await
+}
+
+/// The refusal to delete `branch`, which the open pull requests `used` use: deleting it would
+/// close them. Names each, and what frees the branch.
+fn in_use(
+    branch: &str,
+    host: &gitea_core::config::HostKey,
+    slug: &RepoSlug,
+    used: &[crate::cmd::pr::cleanup::UsedBy],
+) -> Error {
+    // What frees it, as `pr clean` says it: the retarget command reaching this repository.
+    let said = crate::cmd::pr::cleanup::in_use(branch, host, slug, used, false);
+    usage(defang_line(&format!("{said}; or pass --force to delete it anyway")))
 }
 
 #[cfg(test)]

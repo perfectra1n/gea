@@ -242,7 +242,11 @@ fn branches_are_created_and_deleted() {
     assert!(git.delete_branch("topic", true).expect("git ran"));
     assert_eq!(
         lines(&git),
-        ["branch topic origin/main", "branch --force topic", "branch -D topic",]
+        [
+            "branch --end-of-options topic origin/main",
+            "branch --force --end-of-options topic",
+            "branch -D --end-of-options topic",
+        ]
     );
 }
 
@@ -398,7 +402,7 @@ fn an_empty_range_has_no_commits() {
 fn a_worktree_is_added_detached_so_the_branch_stays_put() {
     let git = FakeGit::repo();
     git.worktree_add(Path::new("../review-42"), "pr/42", true).expect("worktree");
-    assert_eq!(lines(&git), ["worktree add --detach ../review-42 pr/42"]);
+    assert_eq!(lines(&git), ["worktree add --detach --end-of-options ../review-42 pr/42"]);
 }
 
 #[test]
@@ -543,4 +547,36 @@ fn files_in_the_way_reads_gits_refusal() {
     assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
     let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
     assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
+}
+
+/// A path from git is joined to the absolute directory it is relative to lexically, `.` and `..`
+/// folded, and never canonicalized (which on Windows answers a `\\?\\` path git misreads).
+#[test]
+fn a_path_from_git_is_joined_lexically() {
+    use std::path::Path;
+    assert_eq!(super::lexical_join(Path::new("/r"), ".git"), Path::new("/r/.git"));
+    assert_eq!(super::lexical_join(Path::new("/r/sub"), "../.git"), Path::new("/r/.git"));
+    assert_eq!(super::lexical_join(Path::new("/r"), "./.git/"), Path::new("/r/.git"));
+    assert_eq!(super::lexical_join(Path::new("/r/wt"), "/main/.git"), Path::new("/main/.git"));
+}
+
+/// Bug this prevents: every branch, merge, merge-base and worktree command failing on git
+/// before 2.24, which rejects `--end-of-options` as an unknown option. It is passed only where
+/// git takes it; below that, the names are kept from git's options by refusing one that
+/// starts with `-` alone.
+#[test]
+fn end_of_options_is_passed_only_to_a_git_that_takes_it() {
+    let run = |git: &FakeGit| {
+        git.is_ancestor("a", "b").unwrap();
+        git.create_branch("x", Some("a"), false).unwrap();
+        git.delete_branch("x", true).unwrap();
+        git.merge_ff_only("a").unwrap();
+        git.worktree_add(std::path::Path::new("../wt"), "a", true).unwrap();
+        git.command_lines()
+    };
+    let current = run(&FakeGit::repo());
+    assert!(current.iter().all(|l| l.contains("--end-of-options")), "{current:?}");
+    let old = run(&FakeGit::repo().with_version("git version 2.20.1"));
+    assert!(old.iter().all(|l| !l.contains("--end-of-options")), "{old:?}");
+    assert!(FakeGit::repo().with_version("git version 2.20.1").is_ancestor("-x", "b").is_err());
 }

@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
+use gitea_core::context::git::refname::{branch_name_problem, is_object_id};
 use gitea_core::context::git::{GitCtx, PushSpec};
 use gitea_core::error::render::{self, Command};
 use gitea_core::error::{StepFailure, TargetsPhase};
@@ -63,9 +64,25 @@ const KEY_HOST: &str = "gea-backport-host";
 const KEY_STATE: &str = "gea-backport-state";
 /// The milestone `-m` named, by title, so a bare `--continue` keeps it.
 const KEY_MILESTONE: &str = "gea-backport-milestone";
+/// The commits to pick, space-separated: what `--continue` checks are all on the branch before it
+/// pushes. Absent on a branch kept before they were recorded.
+const KEY_PICKS: &str = "gea-backport-picks";
+/// The picks gea passed over as empty (`cherry-pick --skip`: the target already has their
+/// change), space-separated: present, though not picked.
+const KEY_SKIPPED: &str = "gea-backport-skipped";
 /// Every key above, which a finished backport forgets.
-const KEYS: [&str; 8] =
-    [KEY_NUMBER, KEY_TARGET, KEY_ONTO, KEY_WORKTREE, KEY_REPO, KEY_HOST, KEY_STATE, KEY_MILESTONE];
+const KEYS: [&str; 10] = [
+    KEY_NUMBER,
+    KEY_TARGET,
+    KEY_ONTO,
+    KEY_WORKTREE,
+    KEY_REPO,
+    KEY_HOST,
+    KEY_STATE,
+    KEY_MILESTONE,
+    KEY_PICKS,
+    KEY_SKIPPED,
+];
 
 /// Where a backport is in its life, recorded as `branch.<name>.gea-backport-state` until its pull
 /// request is open: what `--continue` may do with it when its worktree is gone.
@@ -112,12 +129,15 @@ Cherry-pick a merged pull request onto other branches, and open a pull request f
 The commits the merge left on the base branch are cherry-picked (with -x) onto a new
 branch started from each --to branch, pushed to the base repository's remote, and
 opened as \"<title> (backport of #N to <branch>)\" with the original's labels.
+A merge commit among the pull request's commits that changed something of its own
+(a resolved conflict) is refused: picking the commits around it would leave that out.
 
 Each backport is made in a worktree of its own, so this checkout's files and branch
 are never touched. A conflict undoes that backport and moves on to the next --to;
 the command then exits 1. With --keep it stops instead and names the worktree: resolve
-the conflicts there, git add them, git cherry-pick --continue, then run
-gea pr backport --continue.
+the conflicts there, git add them, git commit --cleanup=scissors (which keeps the
+message's own # lines), git cherry-pick --continue if commits are left to pick, then
+run gea pr backport --continue.
 
   gea pr backport 42 --to release/1.2
   gea pr backport 42 --to release/1.1 --to release/1.2 --yes
@@ -150,6 +170,11 @@ pub struct Args {
     /// with --branch
     #[arg(long = "continue", id = "resume", conflicts_with_all = ["pr", "to", "keep"])]
     pub resume: bool,
+
+    /// With --continue: push the backport though commits of the pull request are missing from
+    /// it, which you skipped on purpose; they are recorded as skipped, and named
+    #[arg(long, requires = "resume")]
+    pub skip_missing: bool,
 
     #[command(flatten)]
     pub yes: YesArg,
@@ -217,24 +242,31 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let pr = &found.pr;
     let n = pr.number.get();
-    if !pr.merged || pr.merge_commit_sha.is_empty() {
-        return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
-    }
+    merged_ids(pr)?;
     let base = base_branch(pr)?;
     let remote = remote_of(rt, &found)?;
     fetch_tip(git, &remote, &format!("refs/heads/{base}"))?;
     let head = fetch_tip(git, &remote, &format!("refs/pull/{n}/head"))?;
     let picks = landed_commits(git, &pr.merge_commit_sha, &pr.merge_base, &head)?;
     let targets: Vec<String> = args.to.iter().map(|t| t.as_str().to_owned()).collect();
+    let push_to = push_remote_of(rt, &found)?;
     support::confirm(
         args.yes,
         Action::Fragment(&format!(
-            "backport #{n} to {} and push the branches to {remote}",
+            "backport #{n} to {} and push the branches to {push_to}",
             targets.join(", ")
         )),
     )?;
     let milestone = milestone(&api, &found.slug, args.milestone.as_deref(), pr).await?;
-    let at = Opening { api: &api, slug: &found.slug, git, remote: &remote, pr, milestone };
+    let at = Opening {
+        api: &api,
+        slug: &found.slug,
+        git,
+        remote: &push_to,
+        fetch_from: &remote,
+        pr,
+        milestone,
+    };
 
     // What finishes a kept backport, reaching this pull request's repository from anywhere,
     // with the milestone asked for (recorded on the branch too).
@@ -254,6 +286,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         let job = Job {
             git,
             remote: &remote,
+            push_to: &push_to,
             number: n,
             picks: &picks,
             to,
@@ -404,6 +437,19 @@ struct Kept {
     state: BackportState,
 }
 
+/// The commit that finishes a resolved pick, which [`pick_argv`] prepares: its scissors line cut,
+/// with git's notes below it, and nothing else; the message's own `#` lines kept.
+const COMMIT_RESOLVED: &str = "git commit --cleanup=scissors";
+
+/// `git cherry-pick` of `picks`, with `-x`, keeping empty ones, and with git's notes on a
+/// conflict ("Conflicts: …") below a scissors line: so [`COMMIT_RESOLVED`] keeps the message's
+/// own lines that start with `#`, which `git cherry-pick --continue` would strip as comments.
+fn pick_argv(picks: &[String]) -> Vec<&str> {
+    let mut argv = vec!["-c", "commit.cleanup=scissors", "cherry-pick", "-x", "--allow-empty"];
+    argv.extend(picks.iter().map(String::as_str));
+    argv
+}
+
 /// What a target whose backport branch is already an unfinished backport says, by its state: one
 /// still `picking` has its cherry-pick (its conflicts) to finish in its worktree before `finish`
 /// (`--continue --branch`) can push it; one `picked` only needs `finish`.
@@ -411,8 +457,9 @@ fn already_unfinished(branch: &str, state: BackportState, finish: &Command) -> S
     defang_line(&match state {
         BackportState::Picking => format!(
             "{branch} is already a backport whose cherry-pick is unfinished, with conflicts still \
-             to resolve; resolve them in its worktree, `git cherry-pick --continue`, then finish \
-             it with `{finish}`"
+             to resolve; resolve them in its worktree, `git add` them, `{COMMIT_RESOLVED}` (and \
+             `git cherry-pick --continue` if commits are left to pick), then finish it with \
+             `{finish}`"
         ),
         BackportState::Picked => format!(
             "{branch} is already a picked backport whose pull request is not open yet; finish it \
@@ -536,7 +583,7 @@ fn rejected(
     keep: bool,
     resume: &Command,
 ) -> (StepFailure, Option<Kept>) {
-    let (branch, remote) = (job.branch, job.remote);
+    let (branch, remote) = (job.branch, job.push_to);
     if keep {
         let finish = continue_on(resume, branch);
         let drop = support::git_hint(&["branch", "-D", branch]);
@@ -562,11 +609,40 @@ fn conflicted(said: String) -> StepFailure {
     StepFailure { reason: said, request: None, hint: None, exit: 1 }
 }
 
+/// Refuse `pr` unless it is merged, with a merge commit and a merge base the server named as
+/// full object ids (the merge base may be missing: it is then found here). Both reach git as
+/// revisions, so anything else (`--all`, `HEAD~3`, a branch's name) is not the server's to name.
+fn merged_ids(pr: &PullRequest) -> Result<()> {
+    let n = pr.number;
+    if !pr.merged || pr.merge_commit_sha.is_empty() {
+        return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
+    }
+    for (what, id, may_be_missing) in
+        [("merge commit", &pr.merge_commit_sha, false), ("merge base", &pr.merge_base, true)]
+    {
+        if !(is_object_id(id) || may_be_missing && id.is_empty()) {
+            return Err(usage(defang_line(&format!(
+                "the server reported {id:?} as #{n}'s {what}, which is not a commit id; backport \
+                 it by hand with `git cherry-pick -x`"
+            ))));
+        }
+    }
+    Ok(())
+}
+
 /// The branch `pr` was merged into. The server leaves it out only for a damaged pull request,
 /// and fetching `refs/heads/` with no name would fail with git's words instead: refused first.
 fn base_branch(pr: &PullRequest) -> Result<&str> {
     match pr.base.as_ref().map(|b| b.r#ref.as_str()) {
-        Some(base) if !base.trim().is_empty() => Ok(base),
+        Some(base) if !base.trim().is_empty() => match branch_name_problem(base) {
+            None => Ok(base),
+            // Fetched as `refs/heads/<base>`: a name git refuses is not one to hand it.
+            Some(why) => Err(usage(defang_line(&format!(
+                "the server says #{} was merged into {base:?}, which is not a branch name git \
+                 accepts ({why}); backport it by hand with `git cherry-pick -x`",
+                pr.number
+            )))),
+        },
         _ => Err(usage(format!(
             "the server did not say which branch #{} was merged into, so its commits cannot be \
              found on it; backport it by hand with `git cherry-pick -x`",
@@ -575,15 +651,45 @@ fn base_branch(pr: &PullRequest) -> Result<&str> {
     }
 }
 
-/// The base repository's remote in this clone, which the backports are fetched from and pushed to.
+/// The base repository's remote in this clone, which the backports' targets are fetched from.
 fn remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
-    crate::cmd::repo::remote_for(rt, &found.slug)?.ok_or_else(|| {
-        usage(format!(
-            "no git remote in this checkout points at {}; add one with `{}`",
-            found.slug,
-            defang_line(&common::add_remote(&found.pr))
-        ))
-    })
+    crate::cmd::repo::remote_for(rt, &found.slug)?.ok_or_else(|| no_remote(found))
+}
+
+/// The remote that pushes to the base repository, which the backport branches are pushed to: by
+/// its push URL, which `remote.<name>.pushurl` can point elsewhere than where it fetches from.
+fn push_remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
+    push_remote_in(rt.git(), rt.remote_target(), found)
+}
+
+/// [`push_remote_of`] against an explicit git and host. With no remote pushing to the
+/// repository but one fetching from it, that one is named, where it pushes instead, and how to
+/// push here, rather than "no remote points at" it.
+fn push_remote_in(
+    git: &dyn GitCtx,
+    host: gitea_core::context::remote_url::RemoteTarget<'_>,
+    found: &common::Found,
+) -> Result<String> {
+    crate::cmd::repo::push_remote_or_explain(git, host, &found.slug, || no_remote(found))
+}
+
+/// The URLs a push through `remote` goes to (`git remote get-url --push --all`: every pushurl,
+/// else the URL, rewritten as git rewrites them); the remote's name when git cannot say.
+fn push_urls(git: &dyn GitCtx, remote: &str) -> Result<Vec<String>> {
+    gitea_core::context::git::refname::refuse_option("a remote", remote)?;
+    let out = git.try_run(&["remote", "get-url", "--push", "--all", remote])?;
+    let urls: Vec<String> =
+        out.stdout.lines().map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned).collect();
+    Ok(if out.ok && !urls.is_empty() { urls } else { vec![remote.to_owned()] })
+}
+
+/// No remote in this clone points at the pull request's repository.
+fn no_remote(found: &common::Found) -> Error {
+    usage(format!(
+        "no git remote in this checkout points at {}; add one with `{}`",
+        found.slug,
+        defang_line(&common::add_remote(&found.pr))
+    ))
 }
 
 /// `backport-<N>-<target>`, with the target's `/` as `-`.
@@ -631,7 +737,11 @@ fn abort_pick(git: &dyn GitCtx) {
 /// One `--to`.
 struct Job<'a> {
     git: &'a dyn GitCtx,
+    /// The remote the target is fetched from.
     remote: &'a str,
+    /// The remote the backport branch is pushed to, which may be another
+    /// (`remote.<name>.pushurl`): where the server's branch of the name is.
+    push_to: &'a str,
     number: i64,
     picks: &'a [String],
     to: &'a str,
@@ -695,17 +805,27 @@ impl Job<'_> {
         }
         // A branch of the name on the server is somebody else's (this clone has none to be the
         // backport's): found now, before the pick, not by the push after it.
-        if git.ls_remote_ref(self.remote, &format!("refs/heads/{branch}"))?.is_some() {
-            return Err(usage(defang_line(&format!(
-                "{} already has a branch {branch}; choose another name with --branch <name>, or \
-                 delete it there with `{}` if it is not needed",
-                self.remote,
-                support::git_hint(&["push", self.remote, "--delete", branch])
-            ))));
+        // Asked of each URL the push goes to: `ls-remote <name>` would ask the fetch URL.
+        let refname = format!("refs/heads/{branch}");
+        for url in push_urls(git, self.push_to)? {
+            if git.ls_remote_ref(&url, &refname)?.is_some() {
+                // The URL redacted (it may carry a credential); the hint by the remote's name,
+                // which pushes to it.
+                let shown = gitea_core::http::redact::url(&url);
+                return Err(usage(defang_line(&format!(
+                    "{shown} already has a branch {branch}; choose another name with --branch \
+                     <name>, or delete it there with `{}` if it is not needed",
+                    support::git_hint(&["push", self.push_to, "--delete", branch])
+                ))));
+            }
         }
         let worktree = worktree_path(git, branch)?;
         // At the target's commit, not its branch, which may be checked out elsewhere.
-        git.run(&["worktree", "add", "--quiet", "-b", branch, &worktree, &onto])?;
+        gitea_core::context::git::refname::refuse_option("a commit for a worktree", &onto)?;
+        let mut args = vec!["worktree", "add", "--quiet", "-b", branch];
+        args.extend(git.end_of_options());
+        args.extend([worktree.as_str(), onto.as_str()]);
+        git.run(&args)?;
         Ok(Started::At { onto, worktree })
     }
 
@@ -749,16 +869,16 @@ impl Job<'_> {
             (KEY_REPO, self.slug.to_string()),
             (KEY_HOST, self.host.to_string()),
             (KEY_STATE, BackportState::Picking.as_str().to_owned()),
+            (KEY_PICKS, self.picks.join(" ")),
         ] {
             self.git.config_set_local(&format!("branch.{branch}.{key}"), &value)?;
         }
         if let Some(title) = self.milestone {
             self.git.config_set_local(&format!("branch.{branch}.{KEY_MILESTONE}"), title)?;
         }
-        let mut argv = vec!["cherry-pick", "-x", "--allow-empty"];
-        argv.extend(self.picks.iter().map(String::as_str));
-        let mut out = tree.try_run(&argv)?;
+        let mut out = tree.try_run(&pick_argv(self.picks))?;
         let mut skipped = 0;
+        let mut passed_over: Vec<String> = Vec::new();
         while !out.ok {
             if !picking(tree) {
                 // Undone by [`Job::pick_in`], as every failure here is.
@@ -778,6 +898,7 @@ impl Job<'_> {
                 };
                 let at = stopped_at();
                 skipped += 1;
+                passed_over.push(at.clone());
                 let next = tree.try_run(&["cherry-pick", "--skip"])?;
                 if (!next.ok && stopped_at() == at) || skipped > self.picks.len() {
                     return Err(usage(format!(
@@ -805,6 +926,8 @@ impl Job<'_> {
             }
             if !keep {
                 self.undo(tree, worktree);
+            } else {
+                self.record_skipped_or_warn(&passed_over);
             }
             return Ok(Outcome::Conflict {
                 branch: branch.to_owned(),
@@ -826,15 +949,43 @@ impl Job<'_> {
         // The branch has the commits; its worktree has done its job. The backport stays recorded,
         // `picked`, until its pull request is open, so a failed push is finished with
         // `--continue`, which pushes it from the branch.
+        self.record_skipped_or_warn(&passed_over);
         BackportState::Picked.record(self.git, branch)?;
-        remove_worktree(self.git, worktree);
+        // gea's own worktree, which only its pick ran in, a moment ago: no one's work is there.
+        remove_scratch_worktree(self.git, worktree);
         Ok(Outcome::Picked)
+    }
+
+    /// [`Job::record_skipped`], a failure a warning: never an error that would undo a pick that went
+    /// through, or a conflict kept with `--keep` the user is about to resolve. (`--continue` then
+    /// finds the pick missing, and `--skip-missing` lets it go on.)
+    fn record_skipped_or_warn(&self, passed_over: &[String]) {
+        if let Err(e) = self.record_skipped(passed_over) {
+            support::warn(&defang_line(&format!(
+                "warning: could not record {} as passed over ({e}); `--continue` will ask about \
+                 {}",
+                passed_over.join(", "),
+                if passed_over.len() == 1 { "it" } else { "them" }
+            )));
+        }
+    }
+
+    /// Record the picks passed over as empty, for `--continue` to count present
+    /// ([`missing_picks`]).
+    fn record_skipped(&self, passed_over: &[String]) -> Result<()> {
+        if passed_over.is_empty() {
+            return Ok(());
+        }
+        let key = format!("branch.{}.{KEY_SKIPPED}", self.branch);
+        self.git.config_set_local(&key, &passed_over.join(" "))
     }
 
     /// Abort the cherry-pick, remove the worktree, and delete the backport branch.
     fn undo(&self, tree: &dyn GitCtx, worktree: &str) {
         abort_pick(tree);
-        remove_worktree(self.git, worktree);
+        // gea's own scratch worktree, made for this pick a moment ago and its pick aborted: no
+        // work of anyone's is in it, and whatever the failed pick left goes with it.
+        remove_scratch_worktree(self.git, worktree);
         if !self.forget() {
             support::warn(&undo_left(self.branch));
         }
@@ -880,10 +1031,12 @@ enum Started {
 
 /// Where the worktree for `branch` goes: `gea/backport/<branch>` in the repository's own git
 /// directory, shared by every worktree of the clone, so it is out of the work tree, found again
-/// by `--continue`, and removed with the backport.
+/// by `--continue`, and removed with the backport. One directory, the branch's name with `%` and
+/// `/` escaped (`fix%2Fx`): `fix/x`'s worktree is never inside `fix`'s, nor any two the same.
 fn worktree_path(git: &dyn GitCtx, branch: &str) -> Result<String> {
     let common = common_dir(git)?;
-    let path = common.join("gea").join("backport").join(branch);
+    let one_name = branch.replace('%', "%25").replace('/', "%2F");
+    let path = common.join("gea").join("backport").join(one_name);
     let shown = path.to_str().map(str::to_owned).ok_or_else(|| {
         usage(format!("the repository's git directory {} is not a UTF-8 path", common.display()))
     })?;
@@ -910,52 +1063,130 @@ fn worktree_path(git: &dyn GitCtx, branch: &str) -> Result<String> {
 }
 
 /// The repository's common git directory (the main checkout's `.git`, whichever worktree this
-/// is), absolute. `rev-parse --git-common-dir` answers relative to where it runs, so it runs at
-/// the top of the work tree, which `--show-toplevel` names absolutely; `--path-format=absolute`
-/// would do it in one, but only from git 2.31.
+/// is), absolute: [`GitCtx::common_git_dir`].
 fn common_dir(git: &dyn GitCtx) -> Result<PathBuf> {
-    let top = git.stdout_of(&["rev-parse", "--show-toplevel"])?;
-    let common = git.stdout_of(&["-C", &top, "rev-parse", "--git-common-dir"])?;
-    Ok(joined_dir(Path::new(&top), &common))
+    git.common_git_dir()
 }
 
-/// `dir` (from `rev-parse`, absolute or relative to `top`) joined to the absolute `top`, with
-/// `.` and `..` folded lexically. Not `canonicalize`, which on Windows answers a `\\?\` verbatim
-/// path that git and the user's tools misread.
-fn joined_dir(top: &Path, dir: &str) -> PathBuf {
-    let mut clean = PathBuf::new();
-    for part in top.join(dir).components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                clean.pop();
-            }
-            other => clean.push(other),
+/// Remove a backport's worktree, and the directories above it that only held it. Never with work
+/// in it: `tree`, git in it, is asked first, and one with an operation stopped, a change, or any
+/// untracked file (`--untracked-files=all`, which `status.showUntrackedFiles=no` would otherwise
+/// hide from git's own check) is kept, with a warning. A removal that fails is said too, with the
+/// command that does it, rather than dropped.
+fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) {
+    if let Some(tree) = tree {
+        let busy = match tree.operation_in_progress() {
+            Ok(Some(op)) => Some(format!("{} is stopped there", op.noun())),
+            Ok(None) => match tree.try_run(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                // A submodule's own changes and commits too, whatever the configuration hides.
+                "--ignore-submodules=none",
+            ]) {
+                Ok(out) if out.ok && out.stdout.trim().is_empty() => hidden_files(tree, worktree)
+                    .map(|files| format!("git was told to look away from {}", files.join(", "))),
+                Ok(out) if out.ok => Some("it holds changes or untracked files".to_owned()),
+                Ok(out) => Some(out.detail().to_owned()),
+                Err(e) if gitea_core::dry_run::withheld(&e) => return,
+                Err(e) => Some(e.to_string()),
+            },
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = busy {
+            return warn_kept(worktree, &why);
         }
     }
-    clean
+    match git.try_run(&["worktree", "remove", worktree]) {
+        Ok(out) if out.ok => remove_empty_parents(worktree),
+        // git refuses any worktree holding a submodule, work or none; the checks above found
+        // none here, so that refusal alone is no reason to keep it.
+        Ok(out) if out.stderr.contains("containing submodules") => match tree {
+            Some(tree) => match submodule_work(tree) {
+                None => remove_scratch_worktree(git, worktree),
+                Some(why) => warn_kept(worktree, &why),
+            },
+            None => warn_kept(worktree, out.stderr.trim()),
+        },
+        Ok(out) => warn_kept(worktree, out.stderr.trim()),
+        Err(e) if gitea_core::dry_run::withheld(&e) => {}
+        Err(e) => warn_kept(worktree, &e.to_string()),
+    }
 }
 
-/// Remove a backport's worktree, `--force` (the tree is gea's, and what it made is committed on
-/// the branch), and the directories above it that only held it. A removal that fails is said,
-/// with the command that does it, rather than dropped.
-fn remove_worktree(git: &dyn GitCtx, worktree: &str) {
-    match git.try_run(&["worktree", "remove", "--force", worktree]) {
-        Ok(out) if out.ok => {
-            // The empty directories it leaves under `gea/backport` (a branch named `fix/x` makes
-            // `fix/`), up to and including `gea/` itself; a worktree outside it (recorded by an
-            // older gea, or by hand) has no directory above it that is gea's to remove.
-            let Some(top) = Path::new(worktree).ancestors().find(|a| a.ends_with("gea/backport"))
-            else {
-                return;
-            };
-            let stop = top.parent().and_then(Path::parent);
-            for dir in Path::new(worktree).ancestors().skip(1) {
-                if Some(dir) == stop || std::fs::remove_dir(dir).is_err() {
-                    break;
-                }
-            }
+/// What a worktree's submodules hold that `--force` would throw away, or `None` when there is
+/// nothing: a submodule whose HEAD is off the commit the worktree records for it (`+`, a commit
+/// made there; `U`, a conflict), or one with changes or untracked files of its own, nested ones
+/// included. Asked before git is told to remove a worktree with submodules by force.
+fn submodule_work(tree: &dyn GitCtx) -> Option<String> {
+    let Ok(listed) = tree.run(&["submodule", "status", "--recursive"]) else {
+        return Some("its submodules could not be read".to_owned());
+    };
+    let moved: Vec<&str> = listed
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with(['+', 'U']))
+        .filter_map(|l| l[1..].split_whitespace().nth(1))
+        .collect();
+    if !moved.is_empty() {
+        return Some(format!("its submodule {} has commits of its own", moved.join(", ")));
+    }
+    let inside = [
+        "submodule",
+        "foreach",
+        "--quiet",
+        "--recursive",
+        "git status --porcelain --untracked-files=all --ignore-submodules=none",
+    ];
+    match tree.run(&inside) {
+        Ok(out) if out.stdout.trim().is_empty() => None,
+        Ok(_) => Some("its submodules hold changes or untracked files".to_owned()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// The files in the worktree at `dir` that git was told to look away from (`update-index
+/// --assume-unchanged`, a lowercase tag in `ls-files -v`, and `--skip-worktree`, `S`, when the file
+/// is there; a sparse checkout marks what it leaves out `S` too, and that is not there): no `git
+/// status` covers an edit to one. `None` when there are none, or git cannot say.
+fn hidden_files(tree: &dyn GitCtx, dir: &str) -> Option<Vec<String>> {
+    // `-z`: a name as it is, where git would otherwise quote one like `q"t`.
+    let listed = tree.stdout_of(&["ls-files", "-v", "-z"]).ok()?;
+    let hidden: Vec<String> = listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once(' '))
+        .filter(|(tag, name)| {
+            tag.chars().all(|c| c.is_ascii_lowercase())
+                || (*tag == "S" && Path::new(dir).join(name).symlink_metadata().is_ok())
+        })
+        .map(|(_, name)| name.to_owned())
+        .collect();
+    (!hidden.is_empty()).then_some(hidden)
+}
+
+/// The empty directories a removed worktree leaves under `gea/backport` (one an older gea made
+/// for a branch named `fix/x` leaves `fix/`), up to and including `gea/` itself; a worktree
+/// outside it (recorded by an older gea, or by hand) has no directory above it that is gea's.
+fn remove_empty_parents(worktree: &str) {
+    let Some(top) = Path::new(worktree).ancestors().find(|a| a.ends_with("gea/backport")) else {
+        return;
+    };
+    let stop = top.parent().and_then(Path::parent);
+    for dir in Path::new(worktree).ancestors().skip(1) {
+        if Some(dir) == stop || std::fs::remove_dir(dir).is_err() {
+            break;
         }
+    }
+}
+
+/// Remove a backport's scratch worktree, `--force`: one this run made for its pick a moment ago,
+/// which only that pick ran in, whether the pick went through or was aborted ([`Job::undo`]), so
+/// nothing in it is anyone's work, and a file a failed pick left would otherwise keep it. Never
+/// for a worktree a user may have worked in, as a kept one on `--continue` ([`remove_worktree`]
+/// is for those).
+fn remove_scratch_worktree(git: &dyn GitCtx, worktree: &str) {
+    match git.try_run(&["worktree", "remove", "--force", worktree]) {
+        Ok(out) if out.ok => remove_empty_parents(worktree),
         Ok(out) => warn_kept(worktree, out.stderr.trim()),
         Err(e) if gitea_core::dry_run::withheld(&e) => {}
         Err(e) => warn_kept(worktree, &e.to_string()),
@@ -965,8 +1196,8 @@ fn remove_worktree(git: &dyn GitCtx, worktree: &str) {
 /// The warning for a worktree [`remove_worktree`] could not remove.
 fn warn_kept(worktree: &str, why: &str) {
     support::warn(&defang_line(&format!(
-        "warning: could not remove the backport's worktree {worktree} ({why}); remove it with \
-         `{}`",
+        "warning: kept the backport's worktree {worktree} ({why}); once nothing in it is \
+         needed, remove it with `{}`",
         support::git_hint(&["worktree", "remove", "--force", worktree])
     )));
 }
@@ -986,8 +1217,9 @@ fn conflict(to: &str, branch: &str, files: &[String], kept: Option<(&str, &Comma
         let resume = continue_on(resume, branch);
         format!(
             "cherry-picking to {to} conflicts{files}; {branch} is kept in the worktree {worktree}: \
-             resolve the conflicts there, `git add` them, `git cherry-pick --continue`, then \
-             `{resume}`"
+             resolve the conflicts there, `git add` them, `{COMMIT_RESOLVED}` (it keeps the \
+             message's own lines that start with #), `git cherry-pick --continue` if commits are \
+             left to pick, then `{resume}`"
         )
     } else {
         format!(
@@ -1003,19 +1235,37 @@ struct Opening<'a> {
     api: &'a Api,
     slug: &'a RepoSlug,
     git: &'a dyn GitCtx,
+    /// The remote it is pushed to.
     remote: &'a str,
+    /// The remote the base repository is fetched from, which the branch tracks.
+    fetch_from: &'a str,
     pr: &'a PullRequest,
     milestone: Option<i64>,
 }
 
+/// Push `branch` to `push_to`. Through the remote it fetches from (`fetch_from`), with `-u`, so
+/// it tracks the branch pushed; through another (a push-only remote), without, the branch set to
+/// fetch from `fetch_from` and push to `push_to` (`branch.<name>.remote`, `.merge`, `.pushRemote`),
+/// so a `git pull` fetches from where the remote fetches, not from where it only pushes.
+fn push_backport(git: &dyn GitCtx, push_to: &str, fetch_from: &str, branch: &str) -> Result<()> {
+    let same = push_to == fetch_from;
+    git.push_or_fail(
+        &PushSpec::new(push_to)
+            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
+            .setting_upstream(same),
+    )?;
+    if !same {
+        git.config_set_local(&format!("branch.{branch}.remote"), fetch_from)?;
+        git.config_set_local(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}"))?;
+        git.config_set_local(&format!("branch.{branch}.pushRemote"), push_to)?;
+    }
+    Ok(())
+}
+
 /// Push the backport branch and open its pull request; then forget the backport's state.
 async fn finish(at: &Opening<'_>, to: &str, branch: &str) -> Result<PullRequest> {
-    let Opening { api, slug, git, remote, pr, milestone } = *at;
-    git.push_or_fail(
-        &PushSpec::new(remote)
-            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
-            .setting_upstream(true),
-    )?;
+    let Opening { api, slug, git, remote, fetch_from, pr, milestone } = *at;
+    push_backport(git, remote, fetch_from, branch)?;
     let n = pr.number.get();
     let body = CreatePullRequestOption {
         // raw on purpose: the new pull request's title, sent to the server
@@ -1079,6 +1329,27 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             support::git_hint(&["branch", "-D", &branch])
         ))));
     }
+    // Every commit to pick must be on the branch: one whose pick was given up (`git cherry-pick
+    // --skip`, a sequence aborted part-way) would leave the pull request half the change.
+    let skipped: Vec<String> = get(KEY_SKIPPED)
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let given_up = match get(KEY_PICKS) {
+        Some(picks) => {
+            let picks: Vec<String> = picks.split_whitespace().map(str::to_owned).collect();
+            settle_picks(git, &branch, &onto, &picks, &skipped, args.skip_missing)?
+        }
+        None => Vec::new(),
+    };
+    if !given_up.is_empty() {
+        support::note(
+            rt.term(),
+            &defang_line(&format!(
+                "pushing {branch} without {}, skipped on purpose (--skip-missing)",
+                given_up.join(", ")
+            )),
+        );
+    }
     let found = match get(KEY_REPO) {
         Some(repo) => recorded(rt, globals, api, &repo, get(KEY_HOST), number).await?,
         // Kept before the repository was recorded: the number, where this command resolves it.
@@ -1087,14 +1358,28 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             common::find(rt, globals, api, Some(&selector)).await?
         }
     };
-    let remote = remote_of(rt, &found)?;
+    let remote = push_remote_of(rt, &found)?;
     support::confirm(
         args.yes,
         Action::Fragment(&format!("push {branch} to {remote} and open its pull request")),
     )?;
     let title = requested_milestone(args.milestone.as_deref(), get(KEY_MILESTONE));
     let milestone = milestone(api, &found.slug, title.as_deref(), &found.pr).await?;
-    let at = Opening { api, slug: &found.slug, git, remote: &remote, pr: &found.pr, milestone };
+    let fetch_from = remote_of(rt, &found).unwrap_or_else(|_| remote.clone());
+    let at = Opening {
+        api,
+        slug: &found.slug,
+        git,
+        remote: &remote,
+        fetch_from: &fetch_from,
+        pr: &found.pr,
+        milestone,
+    };
+    // Asked, and the push under way: the picks `--skip-missing` lets it go without are recorded
+    // skipped now, and never in a dry run, which pushes nothing.
+    if !given_up.is_empty() && crate::session::dry_run().is_none() {
+        record_user_skipped(git, &branch, &skipped, &given_up)?;
+    }
     let opened = match finish(&at, &to, &branch).await {
         Ok(opened) => opened,
         // Kept, not undone: the branch may hold conflicts resolved by hand, which a fresh run
@@ -1136,10 +1421,95 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             );
         } else {
             // git removes the worktree even from inside it; the branch stays, pushed.
-            remove_worktree(git, &dir);
+            remove_worktree(git, Some(rt.git_in(&dir).as_ref()), &dir);
         }
     }
     Ok(opened)
+}
+
+/// Settle the commits of `picks` missing from `branch` ([`missing_picks`]) before `--continue`
+/// pushes it: refused, with the two ways out (keep each as an empty commit with its `-x` line, or
+/// `--skip-missing`); or, with `skip_missing`, answered, for the caller to name them, and to record
+/// them ([`record_user_skipped`]) once the push is under way.
+fn settle_picks(
+    git: &dyn GitCtx,
+    branch: &str,
+    onto: &str,
+    picks: &[String],
+    skipped: &[String],
+    skip_missing: bool,
+) -> Result<Vec<String>> {
+    let missing = missing_picks(git, branch, onto, picks, skipped)?;
+    if missing.is_empty() {
+        return Ok(missing);
+    }
+    if skip_missing {
+        return Ok(missing);
+    }
+    let mut keep = vec!["cherry-pick", "-x", "--allow-empty", "--keep-redundant-commits"];
+    keep.extend(missing.iter().map(String::as_str));
+    Err(usage(defang_line(&format!(
+        "{branch} lacks {} of the pull request's commits, whose pick was given up: {}; pick {} \
+         onto it in its worktree (`{}` keeps one whose change is there already, with its \
+         cherry-picked-from line), or, if you skipped {} on purpose, run this again with \
+         --skip-missing",
+        missing.len(),
+        missing.join(", "),
+        if missing.len() == 1 { "it" } else { "them" },
+        support::git_hint(&keep),
+        if missing.len() == 1 { "it" } else { "them" },
+    ))))
+}
+
+/// Record `given_up`, picks `--skip-missing` let the push go without, as skipped beside `skipped`
+/// (those already recorded): once the push is under way, never before the prompt or in a dry run.
+fn record_user_skipped(
+    git: &dyn GitCtx,
+    branch: &str,
+    skipped: &[String],
+    given_up: &[String],
+) -> Result<()> {
+    let all: Vec<&str> = skipped.iter().chain(given_up).map(String::as_str).collect();
+    git.config_set_local(&format!("branch.{branch}.{KEY_SKIPPED}"), &all.join(" "))
+}
+
+/// The commits of `picks` that `branch` (started at `onto`) does not have: neither picked onto it
+/// (its `(cherry picked from commit …)` line, which a pick whose conflicts were resolved keeps)
+/// nor there already by its change (`git cherry`, by patch id: a pick git found empty and
+/// skipped). In `picks`' order.
+fn missing_picks(
+    git: &dyn GitCtx,
+    branch: &str,
+    onto: &str,
+    picks: &[String],
+    skipped: &[String],
+) -> Result<Vec<String>> {
+    let full = format!("refs/heads/{branch}");
+    let messages = git.stdout_of(&["log", "--format=%B", &format!("{onto}..{full}"), "--"])?;
+    let mut missing = Vec::new();
+    for pick in picks {
+        gitea_core::context::git::refname::refuse_option("a commit", pick)?;
+        // Passed over as empty by gea (its change on the target already), on the target itself,
+        // or picked with its `-x` line: present.
+        if skipped.contains(pick)
+            || git.is_ancestor(pick, onto).unwrap_or(false)
+            || messages.contains(&format!("(cherry picked from commit {pick})"))
+        {
+            continue;
+        }
+        // Bounded by its parent, so only it is compared; a root commit has none to bound it by.
+        let parent = format!("{pick}^");
+        let mut args = vec!["cherry", full.as_str(), pick.as_str()];
+        if git.rev_exists(&format!("{parent}^{{commit}}"))? {
+            args.push(&parent);
+        }
+        let out = git.try_run(&args)?;
+        let equivalent = out.ok && out.stdout.lines().any(|l| l.starts_with('-'));
+        if !equivalent {
+            missing.push(pick.clone());
+        }
+    }
+    Ok(missing)
 }
 
 /// Whether `--continue` may push `branch`. With its worktree (`tree`, at its path) the pick there
@@ -1162,10 +1532,30 @@ fn ready_to_push(
     if let Some((dir, tree)) = tree {
         // The pick is the worktree's: one still stopped there is the user's to finish first.
         if tree.cherry_pick_in_progress()? {
-            return Err(usage(format!(
+            return Err(usage(defang_line(&format!(
                 "the cherry-pick in {dir} is not finished; resolve the conflicts there, `git add` \
-                 them and run `git cherry-pick --continue`, then run this again"
-            )));
+                 them, `{COMMIT_RESOLVED}` (and `git cherry-pick --continue` if commits are left \
+                 to pick), then run this again"
+            ))));
+        }
+        // Nor is anything else stopped there: a rebase or a merge leaves the branch half made.
+        if let Some(op) = tree.operation_in_progress()? {
+            return Err(usage(defang_line(&format!(
+                "{dir} is in the middle of {}, so {branch} may be half made; finish it or give \
+                 it up there first ({}), then run this again",
+                op.noun(),
+                op.way_out()
+            ))));
+        }
+        // The resolved pick is on the branch only while the worktree is on it.
+        let on = tree.current_branch()?;
+        if on.as_deref() != Some(branch) {
+            let at = on.map_or_else(|| "a detached HEAD".to_owned(), |b| format!("on {b}"));
+            return Err(usage(defang_line(&format!(
+                "the worktree {dir} is {at}, not {branch}, so what was resolved there may not be \
+                 on {branch}; check it out there (`{}`) and run this again",
+                support::git_hint(&["checkout", branch])
+            ))));
         }
         return has_commits();
     }
@@ -1315,6 +1705,8 @@ pub fn landed_commits(
                  but merges)"
             )));
         }
+        // The pull request's side only: `M` itself, in `M^1..M`, is Gitea's own merge.
+        refuse_merges_of_their_own(git, &format!("{merge}^1..{merge}^2"))?;
         return Ok(commits);
     }
     // The fallback is the commit that landed, picked whole: never a merge commit.
@@ -1365,6 +1757,7 @@ pub fn landed_commits(
     // A fast-forward lands the head itself: the pull request's own commits, merges left out, are
     // what landed, whatever the head is (a `git merge main` on top included).
     if merge == head && !pulled.is_empty() && pulled.iter().all(|(commit, _)| commit != merge) {
+        refuse_merges_of_their_own(git, &format!("{merge_base}..{head}"))?;
         return Ok(pulled.into_iter().map(|(commit, _)| commit).collect());
     }
     if pulled.len() < 2 {
@@ -1412,6 +1805,66 @@ pub fn landed_commits(
     }
     commits.reverse();
     Ok(commits)
+}
+
+/// Refuse a backport whose `range` holds a merge commit with a change of its own.
+///
+/// Only the commits around a merge are picked (it cannot be cherry-picked whole without `-m`,
+/// which would bring the other side's commits too), so what the merge itself changed — a conflict
+/// it resolved, an edit made in it — would be left out of the backport without a word. A merge
+/// that changed nothing of its own (its tree is what git merges its parents to) loses nothing and
+/// is passed over, so merging the base into the branch to update it is fine. One whose own
+/// changes cannot be told (an octopus, a git before 2.38 without `merge-tree --write-tree`) is
+/// refused too.
+fn refuse_merges_of_their_own(git: &dyn GitCtx, range: &str) -> Result<()> {
+    let merges = git.stdout_of(&["rev-list", "--merges", "--parents", range, "--"])?;
+    // `merge-tree --write-tree`, which tells a merge's own changes, is git 2.38's.
+    let can_tell =
+        git.git_version().is_none_or(|v| v >= gitea_core::context::git::GitVersion(2, 38));
+    let mut own: Vec<(String, String)> = Vec::new();
+    for line in merges.lines() {
+        let ids: Vec<&str> = line.split_whitespace().collect();
+        let Some((merge, parents)) = ids.split_first() else { continue };
+        if can_tell
+            && let [first, second] = parents
+            && clean_merge(git, merge, first, second)?
+        {
+            continue;
+        }
+        let subject = git.stdout_of(&["log", "--max-count=1", "--format=%s", merge, "--"])?;
+        own.push(((*merge).to_owned(), subject));
+    }
+    if own.is_empty() {
+        return Ok(());
+    }
+    if !can_tell {
+        return Err(usage(format!(
+            "the pull request's commits include {} merge commit(s): {}; whether one changed \
+             anything of its own (a resolved conflict) could not be checked, which takes git 2.38 \
+             or later (`merge-tree --write-tree`), and picking the commits around it would leave \
+             such a change out. Backport it by hand (`git cherry-pick -x -m 1 <merge>` takes a \
+             merge's changes along with its side's), or with a newer git",
+            own.len(),
+            support::name_commits(&own)
+        )));
+    }
+    Err(usage(format!(
+        "the pull request's commits include {} merge commit(s) with changes of their own (a \
+         resolved conflict, or an edit made in the merge): {}; picking the commits around them \
+         would leave those changes out of the backport. Backport it by hand instead: \
+         `git cherry-pick -x -m 1 <merge>` takes a merge's changes along with its side's",
+        own.len(),
+        support::name_commits(&own)
+    )))
+}
+
+/// Whether `merge`'s tree is exactly what git merges `first` and `second` to: a merge with no
+/// change of its own. `false` when git cannot say (a conflicted merge, an older git).
+fn clean_merge(git: &dyn GitCtx, merge: &str, first: &str, second: &str) -> Result<bool> {
+    let merged = git.try_run(&["merge-tree", "--write-tree", first, second])?;
+    let Some(merged) = merged.stdout.lines().next().filter(|_| merged.ok) else { return Ok(false) };
+    let tree = git.try_run(&["rev-parse", "--verify", "--quiet", &format!("{merge}^{{tree}}")])?;
+    Ok(tree.ok && !merged.trim().is_empty() && tree.stdout.trim() == merged.trim())
 }
 
 /// Commits oldest first, each with its author, author date and subject, which a rebase keeps and
@@ -1502,6 +1955,86 @@ mod tests {
         assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1"]);
     }
 
+    /// Bug this prevents: a backport handing git a merge commit or merge base the server named
+    /// as something other than a commit id (`--all`, `HEAD~3`, `main`), which git reads as a
+    /// revision, or as an option. Each must be a full object id; only the merge base may be
+    /// missing.
+    #[test]
+    fn the_merge_commit_and_base_must_be_object_ids() {
+        let id = "a".repeat(40);
+        let pr = |merge: &str, base: &str| PullRequest {
+            number: 7.into(),
+            merged: true,
+            merge_commit_sha: merge.to_owned(),
+            merge_base: base.to_owned(),
+            ..Default::default()
+        };
+        assert!(merged_ids(&pr(&id, &id)).is_ok());
+        assert!(merged_ids(&pr(&id, "")).is_ok(), "no merge base: found locally");
+        for (merge, base) in [("--all", ""), ("m1", ""), (id.as_str(), "main"), ("", "")] {
+            let e = merged_ids(&pr(merge, base)).expect_err(merge);
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(!e.to_string().contains("  "), "one sentence: {e}");
+        }
+    }
+
+    /// Bug this prevents: `GIT_DIR=~/.dotfiles GIT_WORK_TREE=~ gea pr backport`, a bare
+    /// repository whose work tree is elsewhere, failing to find where its worktrees go: the
+    /// common directory was asked with `-C <work tree>`, where gea then dropped the repository
+    /// the environment names, and the work tree alone is no repository. Asked of the repository
+    /// itself, it is the bare one.
+    #[test]
+    fn a_repository_named_in_the_environment_keeps_its_worktrees() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let bare = scratch.path().join("dotfiles.git");
+        let home = scratch.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(scratch.path()));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_DIR", &bare)
+                .env("GIT_WORK_TREE", &home)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap();
+        assert!(init.success());
+        std::fs::write(home.join(".rc"), "x\n").unwrap();
+        sh(&["add", ".rc"]);
+        sh(&["commit", "-q", "-m", "rc"]);
+        let git = gitea_core::context::git::GitCli::new()
+            .with_inherited_env("GIT_DIR", &bare)
+            .with_inherited_env("GIT_WORK_TREE", &home);
+        let canonical = |p: &Path| p.canonicalize().unwrap();
+        assert_eq!(canonical(&common_dir(&git).expect("found")), canonical(&bare));
+    }
+
+    /// Bug this prevents: a refusal of a base branch git would not take carrying a run of
+    /// spaces in the middle of its sentence, where a line continuation had been lost.
+    #[test]
+    fn a_refused_base_branch_reads_as_one_sentence() {
+        let pr = PullRequest {
+            number: 7.into(),
+            base: Some(gitea_model::PrBranchInfo { r#ref: "-f".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let e = base_branch(&pr).unwrap_err();
+        assert!(!e.to_string().contains("  "), "one sentence: {e}");
+        assert!(e.to_string().contains("branch name git accepts"), "{e}");
+    }
+
     /// Bug this prevents: a merged pull request with no base branch fetched as `refs/heads/`,
     /// failing with git's words. It is refused before anything runs.
     #[test]
@@ -1560,8 +2093,101 @@ mod tests {
         let plain = FakeGit::repo().with_response(out("M B1 H")).with_response(out("c1\nc2"));
         assert_eq!(landed_commits(&plain, "M", "B", "H").unwrap(), ["c1", "c2"]);
         let lines = plain.command_lines().join("\n");
-        assert!(lines.contains("rev-list --reverse --no-merges M^1..M"), "{lines}");
-        assert!(!lines.contains("M^1..M^2"), "{lines}");
+        assert!(lines.contains("rev-list --reverse --no-merges M^1..M --"), "{lines}");
+        assert!(!lines.contains("--no-merges M^1..M^2"), "{lines}");
+    }
+
+    /// Bug this prevents, with real git: a pull request that merged the base into itself and
+    /// resolved a conflict there, merged with a merge commit, backported as the commits around
+    /// that merge, so the resolution (the merge's own change) was silently missing from the
+    /// backport. Refused, naming the merge; a merge that changed nothing of its own (the base
+    /// merged in cleanly) loses nothing, and the backport goes ahead.
+    #[test]
+    fn a_merge_with_changes_of_its_own_in_the_pull_request_is_refused() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path();
+        let sh = |args: &[&str]| -> String {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+        let commit = |file: &str, text: &str, message: &str| {
+            write(file, text);
+            sh(&["add", file]);
+            sh(&["commit", "-q", "-m", message]);
+        };
+        // The base and the branch both change `a`; the branch merges the base in, resolving it.
+        sh(&["init", "-q", "-b", "main"]);
+        commit("a", "base\n", "base");
+        let base = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "feature"]);
+        commit("a", "feature\n", "c1");
+        sh(&["checkout", "-q", "main"]);
+        commit("a", "main\n", "m1");
+        commit("other", "x\n", "m2");
+        sh(&["checkout", "-q", "feature"]);
+        sh(&["merge", "-q", "main"]);
+        commit("a", "resolved\n", "merge main, resolving a");
+        let resolved = sh(&["rev-parse", "HEAD"]);
+        commit("b", "b\n", "c2");
+        let head = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "main"]);
+        sh(&["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]);
+        let merge = sh(&["rev-parse", "HEAD"]);
+        let git = gitea_core::context::git::GitCli::in_dir(root);
+        let e = landed_commits(&git, &merge, &base, &head).expect_err("a merge of its own");
+        let said = e.to_string();
+        assert!(said.contains("1 merge commit(s) with changes of their own"), "{said}");
+        assert!(said.contains(&resolved[..12]) && said.contains("resolving a"), "{said}");
+
+        // The same, with the base merged in cleanly: nothing of the merge's own to lose.
+        sh(&["checkout", "-q", "-b", "clean", &base]);
+        commit("c", "c\n", "d1");
+        let d1 = sh(&["rev-parse", "HEAD"]);
+        sh(&["merge", "-q", "-m", "update from main", &merge]);
+        commit("d", "d\n", "d2");
+        let d2 = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "main"]);
+        sh(&["merge", "-q", "--no-ff", "-m", "Merge clean", "clean"]);
+        let landed = sh(&["rev-parse", "HEAD"]);
+        assert_eq!(landed_commits(&git, &landed, &base, &d2).unwrap(), [d1, d2]);
+    }
+
+    /// Bug this prevents: Gitea's own merge commit `M`, in `M^1..M`, checked as if it were one of
+    /// the pull request's merges, so every merged pull request's backport was refused on a git
+    /// without `merge-tree --write-tree` (before 2.38). Only the pull request's side, `M^1..M^2`,
+    /// is checked.
+    #[test]
+    fn only_the_pull_requests_own_merges_are_checked() {
+        let git = FakeGit::repo().with_response(out("M B1 H")).with_response(out("c1\nc2"));
+        assert_eq!(landed_commits(&git, "M", "B", "H").unwrap(), ["c1", "c2"]);
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("rev-list --merges --parents M^1..M^2 --"), "{lines}");
+        assert!(!lines.contains("rev-list --merges --parents M^1..M --"), "{lines}");
+    }
+
+    /// Bug this prevents: a merge refused as one "with changes of its own" on a git before 2.38,
+    /// which has no `merge-tree --write-tree` to tell, so the refusal was wrong about why. It
+    /// says the merge could not be checked on this git, and names the version that can.
+    #[test]
+    fn a_merge_an_old_git_cannot_check_is_said_so() {
+        let git = FakeGit::repo()
+            .with_version("git version 2.34.1")
+            .with_response(out("M P1 P2")) // rev-list --merges --parents
+            .with_response(out("merge main")); // its subject
+        let e = refuse_merges_of_their_own(&git, "a..b").expect_err("cannot tell");
+        let said = e.to_string();
+        assert!(said.contains("git 2.38"), "{said}");
+        assert!(said.contains("could not be checked"), "{said}");
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("merge-tree")), "not asked");
     }
 
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
@@ -1589,7 +2215,7 @@ mod tests {
         let git = FakeGit::repo()
             .with_response(out("M c2 main")) // M = git merge main, the head itself
             .with_response(out(pulled))
-            .with_response(out(pulled));
+            .with_response(out("")); // rev-list --merges: M is the base's, merged cleanly
         assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1", "c2"]);
         let lines = git.command_lines().join("\n");
         assert!(!lines.contains("M^1..M"), "{lines}");
@@ -1655,6 +2281,7 @@ mod tests {
         Job {
             git,
             remote: "origin",
+            push_to: "origin",
             number: 42,
             picks,
             to: "release/1",
@@ -1663,6 +2290,301 @@ mod tests {
             slug: &SLUG,
             milestone: None,
         }
+    }
+
+    /// Bug this prevents: a backport fetched through one remote and pushed through another
+    /// (`remote.<name>.pushurl`) naming the fetch remote where it says the server already has
+    /// the branch, and advising `git push <fetch remote> --delete`, which deletes it elsewhere or
+    /// nowhere. Every push, refusal and hint about the server's branch names the push remote.
+    #[test]
+    fn the_server_branch_is_the_push_remotes() {
+        let picks = vec!["c1".to_owned()];
+        // `ls-remote <name>` asks the remote's fetch URL: the push URL is asked, by URL.
+        let pushes = "https://push.test/o/r.git";
+        let git = FakeGit::repo()
+            .with_split_remote("pushes", "https://fetch.test/o/r.git", pushes)
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let job = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let e = job.start().expect_err("the server has the branch");
+        let said = e.to_string();
+        assert!(said.contains(&format!("{pushes} already has a branch")), "{said}");
+        assert!(said.contains("git push pushes --delete backport-42-release-1"), "{said}");
+        let lines = git.command_lines().join("\n");
+        let asked = format!("ls-remote {pushes} refs/heads/backport-42-release-1");
+        assert!(lines.contains(&asked), "{lines}");
+        assert!(lines.contains("fetch upstream refs/heads/release/1"), "{lines}");
+    }
+
+    /// Bug this prevents: a remote URL's credentials (`https://ci:token@…`) printed in a refusal
+    /// and in a hint meant to be pasted into a bug report. Every URL said is redacted, and a hint
+    /// names the remote where git takes a name; where it needs the URL, it says it is redacted.
+    #[test]
+    fn a_remote_urls_credentials_are_never_said() {
+        let secret = "glpat-s3cr3t";
+        let picks = vec!["c1".to_owned()];
+        let git = FakeGit::repo()
+            .with_split_remote(
+                "pushes",
+                "https://fetch.test/o/r.git",
+                &format!("https://ci:{secret}@push.test/o/r.git"),
+            )
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let job = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let said = job.start().expect_err("there already").to_string();
+        assert!(!said.contains(secret), "{said}");
+        assert!(said.contains("git push pushes --delete backport-42-release-1"), "{said}");
+
+        let host = HostKey::parse("forge.test").unwrap();
+        let target = gitea_core::context::remote_url::RemoteTarget { key: &host, ssh_host: None };
+        let found = common::Found { slug: RepoSlug::new("o", "r"), pr: PullRequest::default() };
+        let git = FakeGit::repo().with_split_remote(
+            "origin",
+            &format!("https://ci:{secret}@forge.test/o/r.git"),
+            &format!("https://ci:{secret}@forge.test/me/fork.git"),
+        );
+        let said = push_remote_in(&git, target, &found).expect_err("none pushes here").to_string();
+        assert!(!said.contains(secret), "{said}");
+        assert!(said.contains("redacted"), "{said}");
+    }
+
+    /// Bug this prevents: a backport pushed through a push-only remote with `-u`, so the branch
+    /// tracked that remote and the next `git pull` fetched from where it only pushes. Through
+    /// another remote than the one it fetches from, the branch fetches from that one and pushes
+    /// to the other (`branch.<name>.remote` and `.pushRemote`); through one remote, `-u` as ever.
+    #[test]
+    fn a_backport_pushed_through_another_remote_tracks_the_fetch_remote() {
+        let git = FakeGit::repo();
+        push_backport(&git, "pushes", "upstream", "b").unwrap();
+        let lines = git.command_lines();
+        assert!(lines.iter().any(|l| l == "push pushes refs/heads/b:refs/heads/b"), "{lines:?}");
+        let config = git.config_snapshot();
+        assert_eq!(config.get("branch.b.remote").map(String::as_str), Some("upstream"));
+        assert_eq!(config.get("branch.b.merge").map(String::as_str), Some("refs/heads/b"));
+        assert_eq!(config.get("branch.b.pushRemote").map(String::as_str), Some("pushes"));
+        let one = FakeGit::repo();
+        push_backport(&one, "origin", "origin", "b").unwrap();
+        let lines = one.command_lines();
+        assert!(lines.iter().any(|l| l == "push -u origin refs/heads/b:refs/heads/b"), "{lines:?}");
+    }
+
+    /// Bug this prevents: backports to `fix` and to `fix/x` given worktrees one inside the other
+    /// (`gea/backport/fix` and `gea/backport/fix/x`), so removing the first, its pick done,
+    /// removed the second, unfinished, with it. Each branch's worktree is one directory of its
+    /// own, its name the branch's with `/` (and `%`) escaped, so no two names share one.
+    #[test]
+    fn every_backport_branch_has_a_worktree_of_its_own() {
+        let git = FakeGit::repo();
+        let at = |branch: &str| PathBuf::from(worktree_path(&git, branch).unwrap());
+        let names = ["fix", "fix/x", "fix%2Fx", "a/b/c"];
+        let paths: Vec<PathBuf> = names.iter().map(|b| at(b)).collect();
+        for (i, a) in paths.iter().enumerate() {
+            assert_eq!(a.parent(), Some(Path::new("/fake/repo/.git/gea/backport")), "{a:?}");
+            for b in &paths[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    /// Bug this prevents: `--continue` pushing the backport branch while its worktree was on
+    /// another branch or a detached HEAD (where the resolved pick may be), or in the middle of a
+    /// rebase or merge, publishing half of it. Each is refused, saying what to do there first.
+    #[test]
+    fn continue_refuses_a_worktree_not_on_the_backport_or_mid_operation() {
+        let git = FakeGit::repo().with_response(out("picked"));
+        for (tree, said) in
+            [(FakeGit::repo(), "detached HEAD"), (FakeGit::repo().with_branch("other"), "on other")]
+        {
+            let e = ready_to_push(&git, "backport-42-release-1", "onto", Some(("/wt", &tree)))
+                .expect_err(said);
+            assert!(e.to_string().contains(said), "{e}");
+            assert!(e.to_string().contains("backport-42-release-1"), "{e}");
+        }
+        let on_it = FakeGit::repo().with_branch("backport-42-release-1");
+        assert!(
+            ready_to_push(&git, "backport-42-release-1", "onto", Some(("/wt", &on_it))).unwrap()
+        );
+    }
+
+    /// Bug this prevents: a conflicted backport finished as advised (`git cherry-pick
+    /// --continue`) losing the lines of the original message that start with `#`, which git
+    /// strips as comments when it opens the editor. The pick puts git's own notes below a
+    /// scissors line, and the advised commit (`--cleanup=scissors`) cuts only those.
+    #[test]
+    fn a_resolved_pick_keeps_the_messages_hash_lines() {
+        let (scratch, git) = real_clone();
+        let root = scratch.path();
+        let sh = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(root));
+            let out = c
+                .env("GIT_EDITOR", "true")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        // In the repository: a CI runner has no committer identity of its own.
+        sh(&["config", "user.name", "t"]);
+        sh(&["config", "user.email", "t@example.org"]);
+        sh(&["checkout", "-q", "-b", "fix"]);
+        std::fs::write(root.join("a"), "fixed\n").unwrap();
+        sh(&["commit", "-q", "-a", "--cleanup=verbatim", "-m", "fix it\n\n# 42 is why\nbody"]);
+        let fix = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "release", "main"]);
+        std::fs::write(root.join("a"), "release\n").unwrap();
+        sh(&["commit", "-q", "-am", "release change"]);
+        let picked = git.try_run(&pick_argv(std::slice::from_ref(&fix))).unwrap();
+        assert!(!picked.ok, "a conflict");
+        let said = conflict("release", "release", &["a".to_owned()], Some(("/wt", &RESUME)));
+        assert!(said.contains("`git commit --cleanup=scissors`"), "{said}");
+        std::fs::write(root.join("a"), "both\n").unwrap();
+        sh(&["add", "a"]);
+        sh(&["commit", "-q", "--cleanup=scissors"]);
+        let message = sh(&["log", "-1", "--format=%B"]);
+        assert!(message.contains("# 42 is why"), "{message}");
+        assert!(!message.contains("Conflicts"), "{message}");
+    }
+
+    /// Bug this prevents: `--continue` pushing a backport branch that lacks a commit whose pick
+    /// was given up (`git cherry-pick --skip`, or the sequence aborted part-way), so the pull
+    /// request it opened carried half the change. Every recorded pick must be on the branch: by
+    /// its `cherry picked from` line, or a change already there (as a pick git found empty).
+    #[test]
+    fn a_pick_given_up_is_found_missing() {
+        let (scratch, git) = real_clone();
+        let root = scratch.path();
+        let sh = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(root));
+            let out = c
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["config", "user.name", "t"]);
+        sh(&["config", "user.email", "t@example.org"]);
+        let onto = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "fix"]);
+        let mut picks = Vec::new();
+        for name in ["one", "two", "three"] {
+            std::fs::write(root.join(name), format!("{name}\n")).unwrap();
+            sh(&["add", name]);
+            sh(&["commit", "-q", "-m", name]);
+            picks.push(sh(&["rev-parse", "HEAD"]));
+        }
+        sh(&["checkout", "-q", "-b", "back", &onto]);
+        // `one` picked, `two` given up, `three` already there by its change alone.
+        sh(&["cherry-pick", "-x", &picks[0]]);
+        std::fs::write(root.join("three"), "three\n").unwrap();
+        sh(&["add", "three"]);
+        sh(&["commit", "-q", "-m", "the same change, made here"]);
+        let missing = missing_picks(&git, "back", &onto, &picks, &[]).unwrap();
+        assert_eq!(missing, [picks[1].clone()]);
+        // Bug this prevents: a pick gea passed over as empty (`--skip`, its change already on the
+        // target) counted as given up, so `--continue` refused a complete backport. Recorded as
+        // skipped, it is present; so is a pick the target already holds.
+        let skipped = std::slice::from_ref(&picks[1]);
+        assert!(missing_picks(&git, "back", &onto, &picks, skipped).unwrap().is_empty());
+        assert!(
+            missing_picks(&git, "back", &onto, std::slice::from_ref(&onto), &[])
+                .unwrap()
+                .is_empty()
+        );
+        // A root commit (no parent to bound it by) whose change the branch has is present too.
+        sh(&["checkout", "-q", "--orphan", "root"]);
+        sh(&["rm", "-rfq", "."]);
+        std::fs::write(root.join("only"), "x\n").unwrap();
+        sh(&["add", "only"]);
+        sh(&["commit", "-q", "-m", "root"]);
+        let root_pick = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "back"]);
+        sh(&["cherry-pick", &root_pick]); // no `-x` line: found by its change alone
+        assert!(missing_picks(&git, "back", &onto, &[root_pick], &[]).unwrap().is_empty());
+    }
+
+    /// Bug this prevents: a clone whose remote fetches from the repository but pushes elsewhere
+    /// (`remote.<name>.pushurl` at a fork) told "no git remote points at" the repository, though
+    /// one plainly does. It names that remote, where it pushes, and how to push here.
+    #[test]
+    fn a_remote_that_only_fetches_from_the_repository_is_named() {
+        let host = HostKey::parse("forge.test").unwrap();
+        let target = gitea_core::context::remote_url::RemoteTarget { key: &host, ssh_host: None };
+        let found = common::Found { slug: RepoSlug::new("o", "r"), pr: PullRequest::default() };
+        let git = FakeGit::repo().with_split_remote(
+            "origin",
+            "https://forge.test/o/r.git",
+            "https://forge.test/me/fork.git",
+        );
+        let e = push_remote_in(&git, target, &found).expect_err("no push remote");
+        let said = e.to_string();
+        assert!(
+            said.contains("origin fetches from o/r but pushes to https://forge.test/me/fork.git"),
+            "{said}"
+        );
+        assert!(
+            said.contains("git remote set-url --push origin https://forge.test/o/r.git"),
+            "{said}"
+        );
+        testing::assert_pasteable(&said);
+        // Bug this prevents: with several push URLs, `set-url --push` changing only the first
+        // (or refusing), the others still pushing elsewhere. They are unset first.
+        let several = FakeGit::repo().with_push_urls(
+            "origin",
+            "https://forge.test/o/r.git",
+            &["https://forge.test/me/fork.git", "https://mirror.test/me/r.git"],
+        );
+        let said =
+            push_remote_in(&several, target, &found).expect_err("none pushes here").to_string();
+        let unset = "git config --unset-all remote.origin.pushurl";
+        let set = "git remote set-url --push origin https://forge.test/o/r.git";
+        assert!(said.contains(&format!("`{unset} && {set}`")), "{said}");
+    }
+
+    /// Bug this prevents: a pick the user skipped on purpose (the target has its change in a form
+    /// no patch id matches) blocking `--continue` for good. The refusal offers both ways out:
+    /// keep the pick as an empty commit with its `-x` line, or `--skip-missing`, which records
+    /// it as skipped by the user and goes on, naming it.
+    #[test]
+    fn a_missing_pick_can_be_kept_empty_or_skipped_on_purpose() {
+        let picks = vec!["aaaa".to_owned()];
+        let git = FakeGit::repo(); // `git cherry` answers nothing: not on the branch
+        let e = settle_picks(&git, "b", "onto", &picks, &[], false).expect_err("missing");
+        let said = e.to_string();
+        assert!(
+            said.contains("git cherry-pick -x --allow-empty --keep-redundant-commits aaaa"),
+            "{said}"
+        );
+        assert!(said.contains("--skip-missing"), "{said}");
+        let skipped = settle_picks(&git, "b", "onto", &picks, &[], true).expect("skipped");
+        assert_eq!(skipped, picks);
+        // Bug this prevents: the picks recorded skipped before the prompt (answered no) or in a
+        // dry run, which pushes nothing. Settling records nothing; the push records them.
+        let key = format!("branch.b.{KEY_SKIPPED}");
+        assert!(!git.config_snapshot().contains_key(&key), "nothing recorded yet");
+        record_user_skipped(&git, "b", &["zzzz".to_owned()], &skipped).unwrap();
+        assert_eq!(git.config_snapshot().get(&key).map(String::as_str), Some("zzzz aaaa"));
+    }
+
+    /// Bug this prevents: a conflict stopped with `--keep` undone (worktree removed, branch
+    /// deleted, the resolution the user was about to make lost) because recording the picks passed
+    /// over as empty failed. That record is a convenience for `--continue`: its failure is a
+    /// warning, and the conflict stays kept.
+    #[test]
+    fn a_failed_record_of_the_skipped_picks_never_undoes_a_kept_conflict() {
+        let picks = vec!["c1".to_owned(), "c2".to_owned()];
+        let git = conflicting().with_refused_config(KEY_SKIPPED).with_rev("CHERRY_PICK_HEAD");
+        let job = job(&git, &picks);
+        job.record_skipped_or_warn(&["c1".to_owned()]);
+        let key = format!("branch.backport-42-release-1.{KEY_SKIPPED}");
+        assert!(!git.config_snapshot().contains_key(&key), "not recorded");
+        assert!(!git.command_lines().iter().any(|l| l.contains("branch -D")), "nothing undone");
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
@@ -1690,6 +2612,30 @@ mod tests {
             .with_response(fail()) // cherry-pick
             .with_response(out("a.txt")) // unmerged files: not an empty pick
             .with_response(out("a.txt")) // the files, for the message
+    }
+
+    /// Bug this prevents: a pick that went through, one commit passed over as empty on the way,
+    /// undone (worktree removed, branch deleted) because recording that pass-over failed. The
+    /// record is a convenience for `--continue`: its failure is a warning, and the pick stands.
+    #[test]
+    fn a_failed_record_of_the_skipped_picks_never_undoes_a_finished_pick() {
+        let picks = vec!["c1".to_owned(), "c2".to_owned()];
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_rev("CHERRY_PICK_HEAD")
+            .with_refused_config(KEY_SKIPPED)
+            .with_response(GitOutput::success()) // fetch
+            .with_response(GitOutput::success()) // worktree add
+            .with_response(fail()) // cherry-pick: c1 stops, empty
+            .with_response(out("")) // unmerged files: none
+            .with_response(GitOutput::success()) // diff --cached --quiet: nothing to commit
+            .with_response(GitOutput::success()) // cherry-pick --skip: c2 goes through
+            .with_response(out("new")); // rev-list: a commit was added
+        let outcome = pick(&job(&git, &picks), &git, false).expect("picked");
+        assert_eq!(outcome, Outcome::Picked);
+        assert!(!git.command_lines().iter().any(|l| l.contains("branch -D")), "nothing undone");
     }
 
     /// Bug this prevents: an empty pick whose `cherry-pick --skip` failed and left the same
@@ -1766,13 +2712,14 @@ mod tests {
         let lines = git.command_lines().join("\n");
         assert!(
             lines.contains(&format!(
-                "worktree add --quiet -b backport-42-release-1 {WORKTREE} onto"
+                "worktree add --quiet -b backport-42-release-1 --end-of-options {WORKTREE} onto"
             )),
             "{lines}"
         );
         assert!(lines.contains("cherry-pick --abort"), "{lines}");
+        // Undone: gea's own scratch worktree, its pick aborted, removed whatever it holds.
         assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
-        assert!(lines.contains("branch -D backport-42-release-1"), "{lines}");
+        assert!(lines.contains("branch -D --end-of-options backport-42-release-1"), "{lines}");
         assert!(!git.command_lines().iter().any(|l| l.starts_with("checkout")), "{lines}");
 
         // The next target takes the pick cleanly, and its worktree goes once it has.
@@ -1790,7 +2737,7 @@ mod tests {
         assert!(lines.contains("cherry-pick -x --allow-empty c1"), "{lines}");
         assert!(
             lines.contains(
-                "-b backport-42-release-2 /fake/repo/.git/gea/backport/backport-42-release-2 onto2"
+                "-b backport-42-release-2 --end-of-options /fake/repo/.git/gea/backport/backport-42-release-2 onto2"
             ),
             "{lines}"
         );
@@ -1870,7 +2817,10 @@ mod tests {
         let (failure, kept) = rejected(&job(&git, &picks), &push, false, &RESUME);
         assert_eq!(kept, None);
         let lines = git.command_lines();
-        assert!(lines.iter().any(|l| l == "branch -D backport-42-release-1"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "branch -D --end-of-options backport-42-release-1"),
+            "{lines:?}"
+        );
         assert_eq!(kept_branch(&git, None).unwrap(), None, "a rerun meets no unfinished backport");
         let said = &failure.reason;
         assert!(said.contains("the local branch backport-42-release-1 was deleted"), "{said}");
@@ -1912,7 +2862,7 @@ mod tests {
         std::fs::create_dir_all(&parent).unwrap();
         let worktree = parent.join("wt");
         let git = FakeGit::repo(); // `worktree remove` succeeds
-        remove_worktree(&git, worktree.to_str().unwrap());
+        remove_worktree(&git, None, worktree.to_str().unwrap());
         assert!(parent.is_dir(), "an empty directory that is not gea's stays");
     }
 
@@ -1958,7 +2908,10 @@ mod tests {
             let lines = git.command_lines().join("\n");
             assert!(lines.contains("cherry-pick --abort"), "keep={keep}: {lines}");
             assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
-            assert!(lines.contains("branch -D backport-42-release-1"), "keep={keep}: {lines}");
+            assert!(
+                lines.contains("branch -D --end-of-options backport-42-release-1"),
+                "keep={keep}: {lines}"
+            );
             assert!(!lines.contains("cherry-pick --skip"), "not an empty pick: {lines}");
         }
     }
@@ -2057,6 +3010,7 @@ mod tests {
         let job = Job {
             git: &git,
             remote: "origin",
+            push_to: "origin",
             number: 42,
             picks: &picks,
             to: "release/1",
@@ -2134,7 +3088,7 @@ mod tests {
             kept_branch(&GitCli::in_dir(tree), None).unwrap().as_deref(),
             Some("backport-42-release-2")
         );
-        remove_worktree(&git, &worktree);
+        remove_worktree(&git, Some(&GitCli::in_dir(tree)), &worktree);
         assert!(!tree.exists());
     }
 
@@ -2167,8 +3121,8 @@ mod tests {
         );
         let picked = FakeGit::repo().with_config(&key, "picked").with_response(out("c1"));
         assert!(ready_to_push(&picked, "b", "onto", None).unwrap());
-        // The worktree is there, and the user finished its pick.
-        let tree = FakeGit::repo();
+        // The worktree is there, on the branch, and the user finished its pick.
+        let tree = FakeGit::repo().with_branch("b");
         let picking = picking.with_response(out("c1"));
         assert!(ready_to_push(&picking, "b", "onto", Some(("/w/b", &tree))).unwrap());
         // A check only: nothing is recorded until the push is under way, so a declined prompt,
@@ -2191,7 +3145,7 @@ mod tests {
     fn an_empty_pick_is_never_recorded_picked() {
         let key = format!("branch.b.{KEY_STATE}");
         let picking = FakeGit::repo().with_config(&key, "picking").with_response(out(""));
-        let tree = FakeGit::repo();
+        let tree = FakeGit::repo().with_branch("b");
         assert!(!ready_to_push(&picking, "b", "onto", Some(("/w/b", &tree))).unwrap());
         assert!(
             !picking.command_lines().iter().any(|l| l.starts_with("config --local")),
@@ -2385,10 +3339,6 @@ mod tests {
     /// top lexically, `.` and `..` folded, and never canonicalized.
     #[test]
     fn the_common_dir_is_joined_lexically() {
-        assert_eq!(joined_dir(Path::new("/r"), ".git"), Path::new("/r/.git"));
-        assert_eq!(joined_dir(Path::new("/r/sub"), "../.git"), Path::new("/r/.git"));
-        assert_eq!(joined_dir(Path::new("/r"), "./.git/"), Path::new("/r/.git"));
-        assert_eq!(joined_dir(Path::new("/r/wt"), "/main/.git"), Path::new("/main/.git"));
         let (_scratch, git) = real_clone();
         let common = common_dir(&git).unwrap();
         assert!(!common.to_string_lossy().starts_with(r"\\?\"), "{}", common.display());
@@ -2399,12 +3349,13 @@ mod tests {
     fn real_clone() -> (tempfile::TempDir, gitea_core::context::git::GitCli) {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let sh = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(scratch.path())
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
-                .args(args)
-                .output()
-                .expect("git runs");
+            let mut git = std::process::Command::new("git");
+            let out =
+                gitea_core::context::git::find_repository_from_dir(git.current_dir(scratch.path()))
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                    .args(args)
+                    .output()
+                    .expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         sh(&["init", "-q", "-b", "main"]);
@@ -2415,14 +3366,94 @@ mod tests {
         (scratch, git)
     }
 
-    /// A branch named with `/` makes a directory per part under `gea/backport`; removing its
-    /// worktree removes those it alone filled, up to and including `gea/`, and nothing above.
+    /// Bug this prevents: a backport's worktree removed with `--force` though it held work: a
+    /// file the user added there, untracked (and hidden from `git status` by
+    /// `status.showUntrackedFiles=no`), or an edit, or a pick still stopped. Each keeps the
+    /// worktree, with a warning naming it.
+    #[test]
+    fn a_worktree_with_work_in_it_is_never_removed() {
+        let (scratch, git) = real_clone();
+        let sh = |dir: &Path, args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(dir));
+            assert!(c.args(args).status().unwrap().success(), "git {args:?}");
+        };
+        sh(scratch.path(), &["config", "status.showUntrackedFiles", "no"]);
+        let path = worktree_path(&git, "fix/back").unwrap();
+        sh(scratch.path(), &["worktree", "add", "--quiet", "-b", "fix/back", &path, "HEAD"]);
+        let tree = gitea_core::context::git::GitCli::in_dir(&path);
+        std::fs::write(Path::new(&path).join("notes.txt"), "mine\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).join("notes.txt").is_file(), "an untracked file keeps it");
+        std::fs::remove_file(Path::new(&path).join("notes.txt")).unwrap();
+        std::fs::write(Path::new(&path).join("a"), "edited\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).join("a").is_file(), "an edit keeps it");
+        sh(Path::new(&path), &["checkout", "--", "a"]);
+        // An edit git was told to look away from (`update-index --assume-unchanged`, or
+        // `--skip-worktree`), which no `git status` shows, keeps it too.
+        sh(Path::new(&path), &["update-index", "--assume-unchanged", "a"]);
+        std::fs::write(Path::new(&path).join("a"), "hidden edit\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).join("a").is_file(), "a hidden edit keeps it");
+        sh(Path::new(&path), &["update-index", "--no-assume-unchanged", "a"]);
+        sh(Path::new(&path), &["checkout", "--", "a"]);
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(!Path::new(&path).exists(), "clean, it goes");
+    }
+
+    /// Bug this prevents: a backport worktree with a submodule kept for good, with a warning,
+    /// because `git worktree remove` refuses any worktree that holds a submodule, though gea's
+    /// own checks (no change, no untracked or hidden file, nothing stopped) found nothing to
+    /// keep. Refused for that alone, it is removed with `--force`.
+    #[test]
+    fn a_clean_worktree_with_a_submodule_is_removed() {
+        let (scratch, git) = real_clone();
+        let sh = |dir: &Path, args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(dir));
+            let out = c
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(["-c", "protocol.file.allow=always"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let lib = tempfile::tempdir().unwrap();
+        sh(lib.path(), &["init", "-q", "-b", "main"]);
+        sh(lib.path(), &["commit", "-q", "--allow-empty", "-m", "lib"]);
+        sh(scratch.path(), &["submodule", "add", "-q", lib.path().to_str().unwrap(), "lib"]);
+        sh(scratch.path(), &["commit", "-q", "-m", "add lib"]);
+        let path = worktree_path(&git, "fix/back").unwrap();
+        sh(scratch.path(), &["worktree", "add", "--quiet", "-b", "fix/back", &path, "HEAD"]);
+        sh(Path::new(&path), &["submodule", "update", "-q", "--init"]);
+        let tree = gitea_core::context::git::GitCli::in_dir(&path);
+        // Bug this prevents: the `--force` that git needs for a submodule throwing away work
+        // inside it: a commit made there (its HEAD off the recorded commit), or an untracked
+        // file. Either keeps the worktree, whatever the configuration hides from `git status`.
+        sh(scratch.path(), &["config", "diff.ignoreSubmodules", "all"]);
+        let sub = Path::new(&path).join("lib");
+        sh(&sub, &["commit", "-q", "--allow-empty", "-m", "work in the submodule"]);
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).exists(), "a commit in the submodule keeps it");
+        sh(&sub, &["checkout", "-q", "HEAD~1"]);
+        std::fs::write(sub.join("notes"), "mine\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(sub.join("notes").is_file(), "an untracked file in the submodule keeps it");
+        std::fs::remove_file(sub.join("notes")).unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(!Path::new(&path).exists(), "removed");
+    }
+
+    /// Removing a backport's worktree removes the directories it alone filled under
+    /// `gea/backport`, up to and including `gea/`, and nothing above.
     #[test]
     fn removing_a_worktree_tidies_the_directories_it_alone_filled() {
         let (scratch, git) = real_clone();
         let path = worktree_path(&git, "fix/back").unwrap();
         assert!(git.run(&["worktree", "add", "--quiet", "-b", "fix/back", &path, "HEAD"]).is_ok());
-        remove_worktree(&git, &path);
+        remove_worktree(&git, None, &path);
         let common = scratch.path().join(".git");
         assert!(!common.join("gea").exists(), "gea/backport/fix/back and its parents are gone");
         assert!(common.join("HEAD").exists(), "the git directory itself stays");
@@ -2519,7 +3550,7 @@ mod tests {
         );
     }
 
-    const MERGED: &str = r#"{"number":42,"title":"Fix it","body":"why","state":"closed","merged":true,"merge_commit_sha":"m1","merge_base":"b1","html_url":"https://forge.test/o/r/pulls/42","labels":[{"id":7,"name":"bug"}],"head":{"ref":"fix","sha":"h1"},"base":{"ref":"main","sha":"b"}}"#;
+    const MERGED: &str = r#"{"number":42,"title":"Fix it","body":"why","state":"closed","merged":true,"merge_commit_sha":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","merge_base":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1","html_url":"https://forge.test/o/r/pulls/42","labels":[{"id":7,"name":"bug"}],"head":{"ref":"fix","sha":"h1"},"base":{"ref":"main","sha":"b"}}"#;
 
     fn server() -> Arc<gitea_core::http::FakeTransport> {
         let fake = testing::on(

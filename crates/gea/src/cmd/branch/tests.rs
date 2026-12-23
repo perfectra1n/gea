@@ -58,6 +58,7 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         t::paged(c, &format!("[{},{}]", branch("main", true), branch("feature", false)))
     });
     let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/empty/branches", |c| t::paged(c, "[]"));
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", |c| t::paged(c, "[]"));
     let fake = t::on(
         fake,
         "GET",
@@ -204,6 +205,73 @@ fn delete_three_with_one_missing_deletes_nothing_and_exits_as_the_miss() {
     // The failures share one code (a missing branch, 5), so the command exits with it.
     assert_eq!(err.exit_code(), 5);
     assert!(matches!(err.kind(), gitea_core::ErrorKind::TargetsFailed { .. }), "{err:?}");
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
+/// Bug this prevents: `branch delete feature` deleting a branch open pull requests use, which
+/// makes Gitea close every one of them: one stacked on it, and the one whose head it is. Refused
+/// before anything is deleted, naming them; `--force` deletes it anyway.
+#[test]
+fn delete_refuses_a_branch_open_pull_requests_use_unless_forced() {
+    let open = r#"[{"number":4,"state":"open","head":{"ref":"stacked","repo":{"full_name":"o/r"}},"base":{"ref":"feature"}},{"number":5,"state":"open","head":{"ref":"feature","repo":{"full_name":"o/r"}},"base":{"ref":"main"}},{"number":6,"state":"open","head":{"ref":"other","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+    let using = || {
+        Arc::new(server_from(t::on_fn(t::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
+            t::paged(c, open)
+        })))
+    };
+    let fake = using();
+    let (result, _) =
+        t::run_captured(&["branch", "delete", "feature", "--yes"], fake.clone(), t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let said = err.to_string();
+    assert!(said.contains("#4 (based on it), #5 (its head)"), "{said}");
+    // The retarget names the one pull request and reaches this repository from anywhere.
+    assert!(said.contains("`gea pr edit 4 --base BASE --host forge.test -R o/r`"), "{said}");
+    t::assert_pasteable(&said);
+    assert!(!said.contains("#6"), "{said}");
+    assert!(said.contains("--force"), "{said}");
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+
+    let fake = using();
+    let (result, _) = t::run_captured(
+        &["branch", "delete", "feature", "--yes", "--force"],
+        fake.clone(),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branches/feature"]);
+}
+
+/// Bug this prevents: `branch delete` failing outright in a repository whose pull requests are
+/// turned off, where listing them is a 404. With no pull requests, none uses the branch.
+#[test]
+fn delete_works_where_pull_requests_are_turned_off() {
+    let fake = Arc::new(server_from(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/pulls",
+        Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
+    )));
+    let (result, _) =
+        t::run_captured(&["branch", "delete", "feature", "--yes"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branches/feature"]);
+}
+
+/// A list of pull requests that cannot be read (a server error) says nothing about who uses the
+/// branch: nothing is deleted, rather than closing pull requests unseen.
+#[test]
+fn delete_refuses_when_the_pull_requests_cannot_be_read() {
+    let fake = Arc::new(server_from(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/pulls",
+        Canned::json(500, r#"{"message":"boom"}"#),
+    )));
+    let (result, _) =
+        t::run_captured(&["branch", "delete", "feature", "--yes"], fake.clone(), t::checkout);
+    assert!(result.is_err(), "refused");
     assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
 }
 
@@ -687,4 +755,23 @@ fn a_branch_name_shows_its_joiner() {
         result.unwrap();
         assert!(out.contains("\u{627}\\u{200c}\u{644}"), "tty={tty}: {out:?}");
     }
+}
+
+/// `branch delete`'s help says what `--force` (the global flag: a command may not declare its own,
+/// clap panics on the duplicate) does here: deletes a branch open pull requests use, closing them.
+#[test]
+fn delete_help_says_force_closes_the_pull_requests_that_use_the_branch() {
+    let mut cli = crate::cli::command();
+    let delete = cli
+        .find_subcommand_mut("branch")
+        .and_then(|b| b.find_subcommand_mut("delete"))
+        .expect("branch delete");
+    let help = delete.render_long_help().to_string();
+    let joined = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains(
+            "--force deletes it even though open pull requests use it, and they will be closed"
+        ),
+        "{help}"
+    );
 }

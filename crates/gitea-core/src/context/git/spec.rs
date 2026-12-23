@@ -347,7 +347,10 @@ impl Checkout {
     ///
     /// They end with `--`, so every name before it is a revision: without it, `git checkout
     /// docs` with no branch `docs` reads `docs` as a path and silently replaces the edits under
-    /// it with the index's copy.
+    /// it with the index's copy. No `--end-of-options`: git before 2.44 counts it as a revision
+    /// ("only one reference expected"). A name that would read as an option (a branch called `-f`
+    /// makes `git checkout -f --`, which throws the work tree's changes away) is refused before
+    /// git runs, by [`super::refname::refuse_option`] on [`Checkout::operands`].
     pub fn argv(&self) -> Vec<OsString> {
         let mut argv: Vec<OsString> = vec!["checkout".into(), "--no-overwrite-ignore".into()];
         match self {
@@ -360,6 +363,7 @@ impl Checkout {
                 if !track {
                     argv.push("--no-track".into());
                 }
+                // `-b`'s value is the branch, whatever it starts with.
                 argv.push(if *force { "-B".into() } else { OsString::from("-b") });
                 argv.push(OsString::from(branch));
                 if let Some(start) = start_point {
@@ -369,6 +373,18 @@ impl Checkout {
         }
         argv.push("--".into());
         argv
+    }
+
+    /// The names this puts on git's command line: what [`super::refname::refuse_option`] checks.
+    pub fn operands(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Rev(rev) | Self::Detach(rev) => vec![("a revision to check out", rev)],
+            Self::NewBranch { branch, start_point, .. } => {
+                let mut names = vec![("a branch to create", branch.as_str())];
+                names.extend(start_point.as_deref().map(|s| ("a start point", s)));
+                names
+            }
+        }
     }
 }
 
@@ -476,6 +492,23 @@ mod tests {
             render(Checkout::new_branch("pr/7").forced(true)),
             ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--"]
         );
+    }
+
+    /// Bug this prevents: every checkout failing on git before 2.44 ("only one reference
+    /// expected, 2 given"), which counts `--end-of-options` as a revision. A checkout's names are
+    /// kept from git's options by [`super::refname::refuse_option`] and the trailing `--`.
+    #[test]
+    fn a_checkout_carries_no_end_of_options() {
+        for c in [
+            Checkout::Rev("main".into()),
+            Checkout::Detach("x".into()),
+            Checkout::new_branch("b").from_point("x").forced(true).no_track(),
+            Checkout::new_branch("b"),
+        ] {
+            let argv = c.argv();
+            assert!(!argv.iter().any(|a| a == "--end-of-options"), "{argv:?}");
+            assert_eq!(argv.last().map(OsString::as_os_str), Some("--".as_ref()), "{argv:?}");
+        }
     }
 
     /// Bug this prevents: an error that printed nothing because `git merge --ff-only` put its

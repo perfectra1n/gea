@@ -10,7 +10,7 @@ const ME: &str = r#"{"login":"me"}"#;
 const PENDING: &str = r#"[{"id":9,"state":"PENDING","comments_count":1,"user":{"login":"me"}}]"#;
 const REVIEW: &str = r#"{"id":9,"state":"PENDING","user":{"login":"me"}}"#;
 
-const MERGED_PR: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"merge_commit_sha":"m","merge_base":"b","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+const MERGED_PR: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"merge_commit_sha":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","merge_base":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def"}}"#;
 
 /// What `pr clean 5` reads: the merged pull request, no open one using its head, and where
 /// `refs/pull/5/head` was left.

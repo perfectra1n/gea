@@ -562,6 +562,7 @@ const READ_FORMS: &[ReadForm] = &[
             "--branch",
             "-z",
             "--untracked-files=",
+            "--ignore-submodules=",
         ],
         positionals: Positionals::Any,
     },
@@ -580,6 +581,12 @@ const READ_FORMS: &[ReadForm] = &[
             "--no-color",
             "--date=",
             "-z",
+            "--not",
+            "--exclude=",
+            "--glob=",
+            "--branches",
+            "--tags",
+            "--remotes",
         ],
         positionals: Positionals::Any,
     },
@@ -625,6 +632,7 @@ const READ_FORMS: &[ReadForm] = &[
             "--count",
             "--reverse",
             "--no-merges",
+            "--merges",
             "--first-parent",
             "--max-count=",
             "--left-right",
@@ -649,9 +657,24 @@ const READ_FORMS: &[ReadForm] = &[
         positionals: Positionals::Any,
     },
     ReadForm { sub: "cat-file", flags: &["-t", "-s", "-e", "-p"], positionals: Positionals::Any },
+    // Which commits have an equivalent upstream, by patch id: how `pr backport --continue` checks
+    // nothing was left out.
+    ReadForm { sub: "cherry", flags: &["-v"], positionals: Positionals::AtMost(3) },
+    // Merges two commits' trees into the object store, and moves no ref: how `pr backport` tells
+    // whether a merge commit changed anything of its own.
+    ReadForm { sub: "merge-tree", flags: &["--write-tree"], positionals: Positionals::AtMost(2) },
     ReadForm {
         sub: "ls-files",
-        flags: &["--cached", "-c", "--others", "-o", "--exclude-standard", "--error-unmatch", "-z"],
+        flags: &[
+            "--cached",
+            "-c",
+            "--others",
+            "-o",
+            "--exclude-standard",
+            "--error-unmatch",
+            "-z",
+            "-v",
+        ],
         positionals: Positionals::Any,
     },
     ReadForm {
@@ -742,8 +765,14 @@ fn form_allows(form: &ReadForm, args: &[String]) -> bool {
     if after.is_some() && !matches!(form.positionals, Positionals::Any) {
         return false;
     }
-    let (flags, positionals): (Vec<&String>, Vec<&String>) =
+    // `--end-of-options` ends them too: what follows is revisions, however they are spelled.
+    let (args, operands) = match args.iter().position(|a| a == "--end-of-options") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[][..]),
+    };
+    let (flags, mut positionals): (Vec<&String>, Vec<&String>) =
         args.iter().partition(|a| a.starts_with('-') && a.len() > 1);
+    positionals.extend(operands);
     let flag_ok = |a: &str| {
         form.flags.iter().any(|f| if f.ends_with('=') { a.starts_with(f) } else { a == *f })
     };
@@ -1156,8 +1185,13 @@ mod tests {
             &["-C", "/r", "rev-parse", "--git-common-dir"],
             &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
             &["merge-base", "--is-ancestor", "a", "b"],
+            // `--end-of-options` ends the options too: a revision named like one is a revision.
+            &["merge-base", "--is-ancestor", "--end-of-options", "-f", "b"],
             // What `pr backport` reads to find the commits a pull request landed.
             &["rev-list", "--parents", "--max-count=1", "m"],
+            &["rev-list", "--merges", "--parents", "b..h", "--"],
+            &["merge-tree", "--write-tree", "a", "b"],
+            &["cherry", "refs/heads/b", "p", "p^"],
             &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],
             &["rev-parse", "--verify", "--quiet", "abc^{commit}"],
             &["config", "--get-regexp", "remote\\..*\\.url"],
