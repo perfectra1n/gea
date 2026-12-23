@@ -316,7 +316,9 @@ async fn resolve_branch(
                 // The repository's own pull request, by what it says of its head and base.
                 let base = own && (resolve::head_is_base(slug, pr) || resolve::head_id_is_base(pr));
                 let found = fork_head(pr, owner, name) || base;
-                let unreported = pr.head.as_ref().is_some_and(|h| h.repo.is_none());
+                // Not the base repository's own head, whose owner is known.
+                let unreported = pr.head.as_ref().is_some_and(|h| h.repo.is_none())
+                    && !resolve::head_id_is_base(pr);
                 if !found && unreported && !resolve::is_agit(pr) {
                     ownerless.set(true);
                 }
@@ -912,6 +914,34 @@ mod tests {
         let api = testing::api(Arc::new(fake));
         let r = resolve_branch(&api, &slug(), "O:main", Some("O:main".into())).await.unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
+    }
+
+    /// Bug this prevents: the refusal of `alice:feature` claiming a pull request could not be
+    /// matched by owner when the only one with the branch is the base repository's own, named
+    /// by id alone: its owner is known (the base's), and it is not alice's.
+    #[tokio::test]
+    async fn the_base_repositorys_own_head_is_no_unmatched_owner() {
+        let own = format!(
+            r#"[{{"number":4,"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"feature","label":"feature","sha":"{OTHER}","repo_id":1}}}}]"#
+        );
+        let fake = on(
+            on_fn(
+                with_settings(testing::transport()),
+                "GET",
+                "/api/v1/repos/o/r/pulls",
+                move |c| paged(c, &own),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/branches/alice%3Afeature",
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
+        );
+        let api = testing::api(Arc::new(fake));
+        let e = resolve_branch(&api, &slug(), "alice:feature", None).await.unwrap_err();
+        let said = gitea_core::error::render::error_line(&e);
+        assert!(said.contains("fork's branch") && !said.contains("matched by owner"), "{said}");
     }
 
     /// Bug this prevents: `:feature` or `alice:` read as OWNER:BRANCH with one side empty, and
