@@ -384,6 +384,27 @@ fn tab(dir: &Path, cwd: &Path, words: &[&str]) -> std::process::Output {
     c.output().unwrap()
 }
 
+/// Bug this prevents: completion printing `GEA_USER`'s "no login on this host" note onto the
+/// user's prompt, where a TAB must say nothing. The runtime that only looks keeps it with its
+/// other warnings, for `doctor` to report.
+#[test]
+fn completion_says_nothing_of_an_environment_user_that_is_no_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let repo = checkout(dir.path(), &stub);
+    let mut c = cmd(dir.path());
+    c.current_dir(&repo)
+        .env("GEA_USER", "nobody-here")
+        .env("GEA_COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", "3")
+        .env("_CLAP_IFS", "\n")
+        .args(["--", "gea", "issue", "view", ""]);
+    let out = c.output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+}
+
 /// Values from the selected instance, nothing on stderr, and the configuration directory
 /// untouched.
 #[test]

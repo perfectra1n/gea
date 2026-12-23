@@ -463,7 +463,7 @@ impl Runtime {
         // far better message than anything we could say here.
         let choice = globals.login_for(env, &hosts, &host);
         if let Some(note) = &choice.note {
-            support::warn(note);
+            say_the_login_note(note, &mode, env, &mut warnings);
         }
         let login = match choice.login.as_deref() {
             Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
@@ -1201,6 +1201,21 @@ fn retry_policy(globals: &GlobalOpts) -> RetryPolicy {
     match globals.max_retries {
         Some(n) => RetryPolicy { max: n.saturating_add(1), ..RetryPolicy::default() },
         None => RetryPolicy::default(),
+    }
+}
+
+/// `note`, the environment user's being no login on the host: said by a command, and kept, as
+/// its other warnings are, by a runtime that only looks (doctor, a TAB), which prints nothing.
+fn say_the_login_note(note: &str, mode: &Mode, env: &dyn Env, warnings: &mut Vec<Error>) {
+    match mode {
+        Mode::Command => support::warn(note),
+        Mode::Inspect(_) => {
+            let var = gitea_core::config::env_user(env).map(|v| v.name);
+            warnings.push(Error::new(ErrorKind::Warning {
+                problem: note.trim_start_matches("note: ").to_owned(),
+                fix: gitea_core::error::WarningFix::Unset(var.into_iter().collect()),
+            }));
+        }
     }
 }
 
