@@ -609,7 +609,11 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
                     "{} was changed after gea wrote it; write it again with `{}` and add your \
                      lines back to bring it up to date",
                     path.display(),
-                    regenerate(program, shell, Some(t)).join(" ")
+                    regenerate(program, shell, Some(t))
+                        .iter()
+                        .map(|w| gitea_core::dry_run::shell_word(w))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 ));
                 continue;
             }
@@ -950,6 +954,11 @@ mod tests {
         let edited = Some("#compdef gea\n# gea 0.0.1 static completion\nmine\n".to_owned());
         let c = completion(&[("zsh".to_owned(), path, edited)], "gea");
         assert!(c.detail.contains("gea completion zsh --static"), "{}", c.detail);
+        // A program on a path with a space in it is quoted, as every command doctor names is.
+        let path = PathBuf::from("/c/_gea");
+        let edited = Some("#compdef gea\n# gea 0.0.1 static completion\nmine\n".to_owned());
+        let c = completion(&[("zsh".to_owned(), path, edited)], "/opt/my gea/gea");
+        assert!(c.detail.contains("`'/opt/my gea/gea' completion zsh --static`"), "{}", c.detail);
     }
 
     /// Bug this prevents: a script this version wrote, with the user's own line added after it,
