@@ -801,10 +801,13 @@ impl Job<'_> {
         let refname = format!("refs/heads/{branch}");
         for url in push_urls(git, self.push_to)? {
             if git.ls_remote_ref(&url, &refname)?.is_some() {
+                // The URL redacted (it may carry a credential); the hint by the remote's name,
+                // which pushes to it.
+                let shown = gitea_core::http::redact::url(&url);
                 return Err(usage(defang_line(&format!(
-                    "{url} already has a branch {branch}; choose another name with --branch \
+                    "{shown} already has a branch {branch}; choose another name with --branch \
                      <name>, or delete it there with `{}` if it is not needed",
-                    support::git_hint(&["push", &url, "--delete", branch])
+                    support::git_hint(&["push", self.push_to, "--delete", branch])
                 ))));
             }
         }
@@ -2241,14 +2244,45 @@ mod tests {
         let e = job.start().expect_err("the server has the branch");
         let said = e.to_string();
         assert!(said.contains(&format!("{pushes} already has a branch")), "{said}");
-        assert!(
-            said.contains(&format!("git push {pushes} --delete backport-42-release-1")),
-            "{said}"
-        );
+        assert!(said.contains("git push pushes --delete backport-42-release-1"), "{said}");
         let lines = git.command_lines().join("\n");
         let asked = format!("ls-remote {pushes} refs/heads/backport-42-release-1");
         assert!(lines.contains(&asked), "{lines}");
         assert!(lines.contains("fetch upstream refs/heads/release/1"), "{lines}");
+    }
+
+    /// Bug this prevents: a remote URL's credentials (`https://ci:token@…`) printed in a refusal
+    /// and in a hint meant to be pasted into a bug report. Every URL said is redacted, and a hint
+    /// names the remote where git takes a name; where it needs the URL, it says it is redacted.
+    #[test]
+    fn a_remote_urls_credentials_are_never_said() {
+        let secret = "glpat-s3cr3t";
+        let picks = vec!["c1".to_owned()];
+        let git = FakeGit::repo()
+            .with_split_remote(
+                "pushes",
+                "https://fetch.test/o/r.git",
+                &format!("https://ci:{secret}@push.test/o/r.git"),
+            )
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let job = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let said = job.start().expect_err("there already").to_string();
+        assert!(!said.contains(secret), "{said}");
+        assert!(said.contains("git push pushes --delete backport-42-release-1"), "{said}");
+
+        let host = HostKey::parse("forge.test").unwrap();
+        let target = gitea_core::context::remote_url::RemoteTarget { key: &host, ssh_host: None };
+        let found = common::Found { slug: RepoSlug::new("o", "r"), pr: PullRequest::default() };
+        let git = FakeGit::repo().with_split_remote(
+            "origin",
+            &format!("https://ci:{secret}@forge.test/o/r.git"),
+            &format!("https://ci:{secret}@forge.test/me/fork.git"),
+        );
+        let said = push_remote_in(&git, target, &found).expect_err("none pushes here").to_string();
+        assert!(!said.contains(secret), "{said}");
+        assert!(said.contains("redacted"), "{said}");
     }
 
     /// Bug this prevents: backports to `fix` and to `fix/x` given worktrees one inside the other

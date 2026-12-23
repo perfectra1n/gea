@@ -247,10 +247,22 @@ pub fn push_remote_or_explain(
     let Some(fetches) = remote_in(git, host, slug, RemoteUse::Fetch)? else {
         return Err(no_remote());
     };
+    use gitea_core::http::redact;
     let remote = git.remotes()?.into_iter().find(|r| r.name == fetches);
-    let pushes = remote.as_ref().map(|r| r.push_urls.clone()).unwrap_or_default();
+    // Every URL said redacted: a remote's can carry a credential (`https://ci:token@…`).
+    let pushes: Vec<String> = remote
+        .as_ref()
+        .map(|r| r.push_urls.iter().map(|u| redact::url(u).into_owned()).collect())
+        .unwrap_or_default();
     let url = remote.and_then(|r| r.fetch).unwrap_or_else(|| "URL".to_owned());
-    let set = support::git_hint(&["remote", "set-url", "--push", &fetches, &url]);
+    let shown = redact::url(&url);
+    // `set-url` needs the URL itself: one redacted is said so, to be put back by hand.
+    let redacted = if shown != url {
+        format!(" (its credential is shown as {}: put it back)", redact::MASK)
+    } else {
+        String::new()
+    };
+    let set = support::git_hint(&["remote", "set-url", "--push", &fetches, &shown]);
     // `set-url --push` changes one push URL: with several, they are all unset first.
     let fix = if pushes.len() > 1 {
         let key = format!("remote.{fetches}.pushurl");
@@ -260,7 +272,7 @@ pub fn push_remote_or_explain(
     };
     Err(support::usage(defang_line(&format!(
         "{fetches} fetches from {slug} but pushes to {}, so no remote here pushes there; push it \
-         there with `{fix}`, or add a remote that does",
+         there with `{fix}`{redacted}, or add a remote that does",
         pushes.join(", ")
     ))))
 }
