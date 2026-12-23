@@ -477,9 +477,9 @@ async fn send(
                 found.pr.number
             )));
         }
-        // The head too, once asked about: what was answered is the head as read before the
-        // question, and a push while it was open would have the review land on code the answer
-        // never saw.
+        // The head too, once asked about: what was answered (or, under --yes, accepted) is the
+        // head as read before the question, and a push since would have the review land on code
+        // the answer never saw.
         if !asks.is_empty() && !fresh.is_empty() {
             let moved = match head_now((api, found), ref_state).await? {
                 Some(again) if again == fresh => None,
@@ -489,11 +489,18 @@ async fn send(
                 None => Some("could not be read again".to_owned()),
             };
             if let Some(moved) = moved {
-                return Err(usage(format!(
-                    "#{}'s head {moved} while the question was open; nothing was sent, so run it \
-                     again",
-                    found.pr.number
-                )));
+                let during = match interact::answered_without_asking(args.yes) {
+                    true => "while this review was being sent",
+                    false => "while the question was open",
+                };
+                return Err(Error::new(ErrorKind::StateConflict {
+                    resource: Some(format!("pull request #{}", found.pr.number)),
+                    state: Some("moved".to_owned()),
+                    server_message: format!(
+                        "#{}'s head {moved} {during}; nothing was sent, so run it again",
+                        found.pr.number
+                    ),
+                }));
             }
         }
         // Without a login, nothing of a draft in view is reused, its commit neither: only a commit
@@ -3650,8 +3657,13 @@ mod tests {
         {
             let fake = ref_moving_fake(third, me(), "[]");
             let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
-            assert!(e.to_string().contains(said), "{e}");
-            assert!(e.to_string().contains("nothing was sent"), "{e}");
+            // A race, not a misuse: the state it found. Under --yes no question was shown.
+            let ErrorKind::StateConflict { server_message, .. } = e.kind() else { panic!("{e:?}") };
+            assert!(server_message.contains(said), "{server_message}");
+            assert!(
+                server_message.contains("while this review was being sent; nothing was sent"),
+                "{server_message}"
+            );
             assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
         }
         // Where it was when asked about: sent.
