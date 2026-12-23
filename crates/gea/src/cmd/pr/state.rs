@@ -441,7 +441,7 @@ pub(super) struct Elsewhere {
     /// A parent that could not be read, or whose open pull requests could not be (not a `404`):
     /// the likely place for a pull request from the branch, so it keeps the branch. What failed,
     /// and the error.
-    pub unread_parent: Option<(String, gitea_core::Error)>,
+    pub unread_parent: Option<(String, String)>,
     /// What was not looked into, to say once.
     pub notes: Notes,
     /// The parents read, up to the root: the places [`refresh_parents`] reads again.
@@ -495,13 +495,19 @@ async fn from_branch(
     branch: &str,
     place: &RepoSlug,
 ) -> Result<Vec<PullElsewhere>> {
+    Ok(heads_from(&open_in(api, place).await?, this, branch, place))
+}
+
+/// The open pull requests of `place`. A `404` (pull requests switched off, the repository out
+/// of sight) is none.
+async fn open_in(api: &Api, place: &RepoSlug) -> Result<Vec<PullRequest>> {
     use futures::TryStreamExt;
 
     let query = gitea_client::query::RepoListPullRequestsQuery::default()
         .with_state(crate::args::StateFilter::Open.as_query());
     let listed = api.repo().list_pull_requests(&place.owner, &place.name, &query);
-    let open: Vec<PullRequest> = match listed.try_collect().await {
-        Ok(open) => open,
+    match listed.try_collect().await {
+        Ok(open) => Ok(open),
         // Gitea's own 404 (pull requests switched off, the repository out of sight) is none; a
         // route's (a proxy's page) says nothing, and is the error.
         Err(e)
@@ -514,12 +520,20 @@ async fn from_branch(
                 )
             ) =>
         {
-            Vec::new()
+            Ok(Vec::new())
         }
-        Err(e) => return Err(e),
-    };
-    Ok(open
-        .iter()
+        Err(e) => Err(e),
+    }
+}
+
+/// Those of `open`, the open pull requests of `place`, whose head is `branch` of `this`.
+fn heads_from(
+    open: &[PullRequest],
+    this: &gitea_model::Repository,
+    branch: &str,
+    place: &RepoSlug,
+) -> Vec<PullElsewhere> {
+    open.iter()
         .filter(|pr| {
             // A head that says too little to tell whose it is counts: deleting the branch under
             // it would close it.
@@ -527,7 +541,7 @@ async fn from_branch(
                 && super::common::head_from(pr, this).unwrap_or(true)
         })
         .map(|pr| PullElsewhere { repo: place.clone(), number: pr.number, id: pr.id })
-        .collect())
+        .collect()
 }
 
 /// `known`, what [`pulls_from`] found a while ago, with the parents' open pull requests read
@@ -565,7 +579,7 @@ pub(super) async fn refresh_parents(
             Ok(found) => known.from.extend(found),
             Err(e) if parents.iter().any(|p| p.same_repo(place)) => {
                 let what = format!("the open pull requests of {place} could not be read");
-                known.unread_parent.get_or_insert((what, e));
+                known.unread_parent.get_or_insert((what, e.to_string()));
             }
             // A sibling unread: what was found there still keeps the branch.
             Err(_) => known.from.extend(was.iter().filter(|f| f.repo.same_repo(place)).cloned()),
@@ -595,6 +609,28 @@ fn unread_here(unread: &mut Vec<String>, quiet: &mut Vec<String>, is_fork: bool,
 /// deeper than [`NETWORK_DEPTH`]. A `404` (a parent the token cannot see, a fork with pull
 /// requests switched off) is no pull request, and no note.
 pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Elsewhere {
+    walk(api, slug).await.for_branch(branch)
+}
+
+/// `slug`'s fork network as [`pulls_from`] reads it, for any branch: its lineage, and the open
+/// pull requests of each place a pull request from one of its branches can be.
+#[derive(Debug)]
+pub(super) struct Walk {
+    this: gitea_model::Repository,
+    parents: Vec<RepoSlug>,
+    /// Each place, in the order asked, with its open pull requests or why they could not be read.
+    read: Vec<(RepoSlug, std::result::Result<Vec<PullRequest>, String>)>,
+    /// `slug` or a parent unread, or a parent that could not be named: what, and why.
+    unread_parent: Option<(String, String)>,
+    /// What else was not looked into ([`unread_here`]), but each place's open pull requests.
+    unread: Vec<String>,
+    quiet: Vec<String>,
+    is_fork: bool,
+}
+
+/// Walk `slug`'s fork network once, for [`Walk::for_branch`] to answer for each of its
+/// branches: what [`pulls_from`] does for one.
+pub(super) async fn walk(api: &Api, slug: &RepoSlug) -> Walk {
     use futures::{StreamExt, TryStreamExt};
 
     // Any 404: of a repository (the parent out of sight), or of a route (pull requests off).
@@ -639,7 +675,7 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
                                 "its parent {} is not owner/name",
                                 crate::output::table::defang_quoted(&parent.full_name)
                             ));
-                            out.unread_parent.get_or_insert((what, e));
+                            out.unread_parent.get_or_insert((what, e.to_string()));
                             None
                         }
                     },
@@ -650,7 +686,8 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
             // A parent this token cannot see: nothing of it, or above it, can be read.
             Err(e) if gone(&e) => {}
             Err(e) => {
-                out.unread_parent.get_or_insert((format!("{repo} could not be read"), e));
+                let what = format!("{repo} could not be read");
+                out.unread_parent.get_or_insert((what, e.to_string()));
             }
         }
     }
@@ -690,48 +727,109 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
         }
     }
     // Read a few at a time, each answer kept beside its place, and taken in the order asked.
-    let this = &out.this.clone();
     let mut read: Vec<(usize, RepoSlug, Result<_>)> =
         futures::stream::iter(places.into_iter().enumerate())
             .map(|(i, place)| async move {
-                let found = from_branch(api, this, branch, &place).await;
+                let found = open_in(api, &place).await;
                 (i, place, found)
             })
             .buffer_unordered(PARALLEL_READS)
             .collect()
             .await;
     read.sort_by_key(|(i, ..)| *i);
-    for (_, place, found) in read {
-        let parent = parents.iter().any(|p| p.same_repo(&place));
-        match found {
-            Ok(found) => out.from.extend(found),
-            Err(e) if parent => {
-                let what = format!("the open pull requests of {place} could not be read");
-                out.unread_parent.get_or_insert((what, e));
-            }
-            Err(e) => unread_here(
-                &mut unread,
-                &mut quiet,
-                is_fork,
-                format!("the open pull requests of {place} ({e})"),
-            ),
-        }
+    Walk {
+        this: out.this,
+        parents,
+        read: read
+            .into_iter()
+            .map(|(_, place, found)| (place, found.map_err(|e| e.to_string())))
+            .collect(),
+        unread_parent: out.unread_parent,
+        unread,
+        quiet,
+        is_fork,
     }
-    out.parents = parents;
-    out.notes.debug_note = (!quiet.is_empty()).then(|| {
-        format!(
-            "not looked into for an open pull request from branch {branch}: {}",
-            quiet.join("; ")
-        )
-    });
-    out.notes.note = (!unread.is_empty()).then(|| {
-        format!(
-            "not looked into for an open pull request from branch {branch}, which deleting it \
-             would close: {}",
-            unread.join("; ")
-        )
-    });
-    out
+}
+
+impl Walk {
+    /// Whether `slug` or a parent, or a parent's open pull requests, could not be read: what
+    /// keeps every branch, and is worth reading again.
+    pub(super) fn left_a_parent_unread(&self) -> bool {
+        self.unread_parent.is_some()
+            || self.read.iter().any(|(place, found)| {
+                found.is_err() && self.parents.iter().any(|p| p.same_repo(place))
+            })
+    }
+
+    /// What [`pulls_from`] finds for `branch`: the open pull requests from it, and the notes
+    /// about what was not looked into, naming it.
+    pub(super) fn for_branch(&self, branch: &str) -> Elsewhere {
+        let mut out = self.for_branch_quietly(branch);
+        out.notes = self.notes(&format!("branch {branch}"), "which deleting it would close");
+        out
+    }
+
+    /// [`Walk::for_branch`], without the notes: for a branch after the first of one command,
+    /// whose notes are said already ([`Walk::notes`]).
+    pub(super) fn for_branch_quietly(&self, branch: &str) -> Elsewhere {
+        let mut out = Elsewhere {
+            this: self.this.clone(),
+            parents: self.parents.clone(),
+            unread_parent: self.unread_parent.clone(),
+            ..Elsewhere::default()
+        };
+        for (place, found) in &self.read {
+            match found {
+                Ok(open) => out.from.extend(heads_from(open, &self.this, branch, place)),
+                Err(e) if self.parents.iter().any(|p| p.same_repo(place)) => {
+                    let what = format!("the open pull requests of {place} could not be read");
+                    out.unread_parent.get_or_insert((what, e.clone()));
+                }
+                // A sibling unread: a note ([`Walk::notes`]).
+                Err(_) => {}
+            }
+        }
+        out
+    }
+
+    /// The notes about what was not looked into for an open pull request from `what` (`branch
+    /// x`, or the branches one command looked for), and `closes`, what that pull request is to
+    /// the branch: "which deleting it would close".
+    pub(super) fn notes(&self, what: &str, closes: &str) -> Notes {
+        let (unread, quiet) = self.not_looked_into();
+        notes_of(what, closes, &unread, &quiet)
+    }
+
+    /// What was not looked into: for the note, and for the `--debug` one.
+    pub(super) fn not_looked_into(&self) -> (Vec<String>, Vec<String>) {
+        let mut unread = self.unread.clone();
+        let mut quiet = self.quiet.clone();
+        for (place, found) in &self.read {
+            if let Err(e) = found
+                && !self.parents.iter().any(|p| p.same_repo(place))
+            {
+                let said = format!("the open pull requests of {place} ({e})");
+                unread_here(&mut unread, &mut quiet, self.is_fork, said);
+            }
+        }
+        (unread, quiet)
+    }
+}
+
+/// The notes about `unread` and `quiet` ([`Walk::not_looked_into`]) for an open pull request
+/// from `what`, `closes` saying what that pull request is to the branch.
+pub(super) fn notes_of(what: &str, closes: &str, unread: &[String], quiet: &[String]) -> Notes {
+    Notes {
+        debug_note: (!quiet.is_empty()).then(|| {
+            format!("not looked into for an open pull request from {what}: {}", quiet.join("; "))
+        }),
+        note: (!unread.is_empty()).then(|| {
+            format!(
+                "not looked into for an open pull request from {what}, {closes}: {}",
+                unread.join("; ")
+            )
+        }),
+    }
 }
 
 // ------------------------------------------------------------------------------------------ ready

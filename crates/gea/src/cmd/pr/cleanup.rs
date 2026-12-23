@@ -568,11 +568,30 @@ pub struct Network {
     /// `--debug`: say what was not looked into even for a repository that is no fork.
     pub debug: bool,
     found: Option<super::state::Elsewhere>,
+    /// One command's branches of one repository ([`Network::for_branches`]).
+    shared: Option<Shared>,
+}
+
+/// The walk [`Network::for_branches`] makes once for all of its branches.
+#[derive(Debug, Default)]
+struct Shared {
+    /// Each walk made, the last the one in use, with the branches looked for in it (each once,
+    /// in the order asked): what its notes name.
+    walks: Vec<(super::state::Walk, Vec<String>)>,
 }
 
 impl Network {
     pub fn new(debug: bool) -> Self {
         Self { debug, ..Self::default() }
+    }
+
+    /// For the branches of one repository one command looks at (`branch delete a b c`): the
+    /// fork network is walked once for them all (again only after a walk that left a parent
+    /// unread, which would keep every one of them), each is found in what it read, and what was
+    /// not looked into is said once, by [`Network::tell`] after the last, naming each branch
+    /// looked for.
+    pub fn for_branches(debug: bool) -> Self {
+        Self { debug, found: None, shared: Some(Shared::default()) }
     }
 
     /// What the last walk did not look into, the first time it is asked after that walk; `None`
@@ -583,9 +602,44 @@ impl Network {
         (notes != super::state::Notes::default()).then_some(notes)
     }
 
-    /// Say [`Network::untold`] with `say`, its `--debug` note too under `--debug`.
+    /// Say [`Network::untold`] with `say`, its `--debug` note too under `--debug`. For
+    /// [`Network::for_branches`], what its walk did not look into, once, naming the branches.
     pub fn tell(&mut self, say: impl Fn(&str)) {
         let debug = self.debug;
+        if let Some(shared) = &mut self.shared {
+            // Each walk's notes with the branches it was read for, a note two walks share said
+            // once with the branches of both. Not "which deleting it would close": a branch
+            // looked for need not be one that is deleted.
+            type Unread = (Vec<String>, Vec<String>);
+            let mut said: Vec<(Unread, Vec<String>)> = Vec::new();
+            for (walk, names) in std::mem::take(&mut shared.walks) {
+                if names.is_empty() {
+                    continue;
+                }
+                let unread = walk.not_looked_into();
+                let at = match said.iter().position(|(u, _)| *u == unread) {
+                    Some(at) => at,
+                    None => {
+                        said.push((unread, Vec::new()));
+                        said.len() - 1
+                    }
+                };
+                for name in names {
+                    if !said[at].1.contains(&name) {
+                        said[at].1.push(name);
+                    }
+                }
+            }
+            for ((unread, quiet), names) in said {
+                let what = match names.as_slice() {
+                    [one] => format!("branch {one}"),
+                    many => format!("branches {}", many.join(", ")),
+                };
+                let closes = "which Gitea closes when the branch it comes from is deleted";
+                super::state::notes_of(&what, closes, &unread, &quiet).tell(debug, &say);
+            }
+            return;
+        }
         if let Some(notes) = self.untold() {
             notes.tell(debug, say);
         }
@@ -744,7 +798,21 @@ pub async fn used_by(
         }
     };
     let known = network.found.take();
+    let shared = network.shared.as_mut();
     let walk = || async move {
+        if let Some(shared) = shared {
+            // One walk for every branch of the command, made again only when it left a parent
+            // unread; its notes are said once, after the last ([`Network::tell`]).
+            if shared.walks.last().is_none_or(|(walk, _)| walk.left_a_parent_unread()) {
+                shared.walks.push((super::state::walk(api, slug).await, Vec::new()));
+            }
+            if let Some((walk, names)) = shared.walks.last_mut() {
+                if !names.iter().any(|n| n == branch) {
+                    names.push(branch.to_owned());
+                }
+                return walk.for_branch_quietly(branch);
+            }
+        }
         match known {
             // The parents again: a pull request may have been opened there meanwhile.
             Some(found) => super::state::refresh_parents(api, slug, branch, found).await,
