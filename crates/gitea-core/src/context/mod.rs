@@ -480,6 +480,11 @@ pub fn resolve_repo(
                         let Some(Resolution::Matched { host, slug }) =
                             settled_by(hosts, named_host.as_ref(), &on, url)
                         else {
+                            // On none of `--host`'s: no answer for it; the remotes on it are
+                            // scored below. With nothing named, it is on either.
+                            if named_host.is_some() {
+                                continue 'pinned;
+                            }
                             return Err(ambiguous_remote(&remote.name, &seen, &on));
                         };
                         hosts.over_https_only(url, host)?;
@@ -528,11 +533,21 @@ pub fn resolve_repo(
             None => {
                 if let (Some(named), Some((_, label))) = (&named_host, &host_pref) {
                     let keys = hosts.remote_targets();
-                    let on_named = ordered.iter().flat_map(|r| r.urls()).any(|url| {
-                        matches!(remote_url::resolve(url, &keys),
-                            Resolution::Matched { host, .. }
-                                if host == named || named.same_host(host.as_str(), HostPart::Site))
-                    });
+                    let is_named = |host: &HostKey| {
+                        host == named || named.same_host(host.as_str(), HostPart::Site)
+                    };
+                    // A remote on a hostname several saved instances share is on `named` when it
+                    // is one of them: `--host` says which.
+                    let on_named =
+                        ordered.iter().flat_map(|r| r.urls()).any(|url| match remote_url::resolve(
+                            url, &keys,
+                        ) {
+                            Resolution::Matched { host, .. } => is_named(host),
+                            Resolution::Ambiguous { hosts: on, .. } => {
+                                on.iter().any(|h| is_named(h))
+                            }
+                            _ => false,
+                        });
                     if !on_named {
                         return Err(usage(format!(
                             "git config {key} pins {value}, but no remote of this checkout is on \
@@ -917,6 +932,28 @@ mod tests {
         let opts = ResolveOptions { repo: Some(&r), ..Default::default() };
         let ctx = resolve(&FakeGit::not_a_repo(), &hosts, &MapEnv::new(), opts).unwrap();
         assert_eq!(ctx.host.as_str(), "h.example:3000");
+    }
+
+    /// Bug this prevents: `--host` failing to settle a checkout whose SSH remote two saved
+    /// instances share once a pin without a host was set, the way out the refusal names: the
+    /// remote on either was taken for one on neither. And a `base` pin on such a remote, with
+    /// `--host` naming a third instance, refused as ambiguous rather than passed over.
+    #[test]
+    fn host_settles_a_tied_checkout_with_a_pin() {
+        let hosts =
+            hosts_with(&["https://h.example:3000", "https://h.example:4000", "https://x.example"]);
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@h.example:me/r.git")
+            .with_config(&resolved_key("origin"), "o/r");
+        let opts = ResolveOptions { host: Some("h.example:4000"), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string().as_str()), ("h.example:4000", "o/r"));
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@h.example:me/r.git")
+            .with_config(&resolved_key("origin"), RESOLVED_BASE);
+        let opts = ResolveOptions { host: Some("x.example"), ..Default::default() };
+        let e = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap_err();
+        assert!(!matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
     }
 
     #[test]
