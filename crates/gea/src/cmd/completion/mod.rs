@@ -64,7 +64,12 @@ or instance. Individual raw operations are not included in it. Find them with
   gea completion bash > ~/.local/share/bash-completion/completions/gea
   gea completion zsh  > \"${fpath[1]}/_gea\"
   gea completion fish > ~/.config/fish/completions/gea.fish
-  gea completion bash --static > /etc/bash_completion.d/gea";
+  gea completion bash --static > /etc/bash_completion.d/gea
+
+The scripts call `gea -- <words>` with GEA_COMPLETE set; only that call is a
+completion request. A bare `gea` with GEA_COMPLETE set prints the script, as
+`source <(GEA_COMPLETE=bash gea)` expects, so a GEA_COMPLETE left set in a shell
+changes only what a bare `gea` does; any other command runs as usual.";
 
 /// The shells gea writes scripts for.
 ///

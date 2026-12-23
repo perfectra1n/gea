@@ -534,6 +534,10 @@ fn a_bare_gea_with_the_variable_set_prints_the_script() {
     }
     let out = cmd(dir.path()).env("GEA_COMPLETE", "bash").arg("--version").output().unwrap();
     assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
+    // Said where a user looks: a variable left set turns a bare `gea` into the script.
+    let help = cmd(dir.path()).args(["completion", "--help"]).output().unwrap();
+    let help = text(&help.stdout);
+    assert!(help.contains("GEA_COMPLETE") && help.contains("bare `gea`"), "{help}");
 }
 
 /// Bug this prevents: fish (and bash) completing nothing for a path the user started with `~/`,
