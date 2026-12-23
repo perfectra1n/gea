@@ -309,9 +309,10 @@ async fn resolve_branch(
         return from_pr(slug.clone(), &pr, selector);
     }
     let sha = match resolve::branch_tip(api, slug, branch).await {
-        // Any answer the server gives for a name git cannot have (a 404, a 400, a 500) means
-        // only that no such branch is there.
-        Err(e) if fork.is_some() && (e.answered_not_found() || e.ctx.status.is_some()) => {
+        // An answer that says there is no such branch: Gitea's is a 404 (`GetBranch` looks the
+        // name up and finds none); a 400 or 422, or a 500 saying the name is invalid, says as
+        // much. Any other failure (a 403, a 503, a 500 from a broken database) is itself.
+        Err(e) if fork.is_some() && no_such_branch(&e) => {
             return Err(no_fork_pull_request(slug, branch, scan.capped));
         }
         tip => tip?,
@@ -327,6 +328,20 @@ async fn resolve_branch(
     });
     let selector = selector.map(|s| if hidden(&s) { sha.to_string() } else { s });
     Ok(Found { slug: slug.clone(), label, sha, selector, note })
+}
+
+/// Whether `e`, the branch lookup's failure, says only that there is no such branch.
+fn no_such_branch(e: &gitea_core::Error) -> bool {
+    let invalid = |m: &str| {
+        let m = m.to_ascii_lowercase();
+        m.contains("invalid") && m.contains("branch")
+    };
+    e.answered_not_found()
+        || matches!(e.ctx.status, Some(400 | 422))
+        || matches!(
+            e.kind(),
+            gitea_core::ErrorKind::ServerError { status: 500, server_message } if invalid(server_message)
+        )
 }
 
 /// Whether `pr`'s head is what `OWNER:BRANCH` names, in either form a server may give it: a
@@ -840,6 +855,52 @@ mod tests {
             assert_eq!(e.exit_code(), 5, "{typed}: {e}");
             let said = gitea_core::error::render::error_line(&e);
             assert!(said.contains("fork") && said.contains(typed), "{said}");
+        }
+    }
+
+    /// Bug this prevents: every failure of the branch lookup for `OWNER:BRANCH` (a 403, a 503,
+    /// a 500 from a broken database) reported as "no open pull request" from the fork, hiding
+    /// the real failure. Only an answer that says there is no such branch (404, 400, 422, or a
+    /// 500 saying the name is invalid) is the fork refusal; anything else is itself.
+    #[tokio::test]
+    async fn only_a_no_such_branch_answer_is_the_fork_refusal() {
+        let mut fake =
+            on_fn(with_settings(testing::transport()), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                paged(c, "[]")
+            });
+        let cases = [
+            (
+                "a",
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                true,
+            ),
+            ("b", 400, r#"{"message":"bad branch"}"#, true),
+            ("c", 422, r#"{"message":"bad branch"}"#, true),
+            ("d", 500, r#"{"message":"invalid branch name"}"#, true),
+            ("e", 500, r#"{"message":"database is locked"}"#, false),
+            (
+                "f",
+                403,
+                r#"{"message":"token does not have at least one of required scope(s)"}"#,
+                false,
+            ),
+            ("g", 503, r#"{"message":"maintenance"}"#, false),
+        ];
+        for (owner, status, body, _) in cases {
+            fake = on(
+                fake,
+                "GET",
+                &format!("/api/v1/repos/o/r/branches/{owner}%3Ax"),
+                Canned::json(status, body),
+            );
+        }
+        let api = testing::api(Arc::new(fake));
+        for (owner, status, _, refused) in cases {
+            let typed = format!("{owner}:x");
+            let e = resolve_branch(&api, &slug(), &typed, Some(typed.clone())).await.unwrap_err();
+            let said = gitea_core::error::render::error_line(&e);
+            assert_eq!(said.contains("fork's branch"), refused, "{status}: {said}");
         }
     }
 
