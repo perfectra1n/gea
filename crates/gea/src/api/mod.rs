@@ -487,18 +487,18 @@ fn as_sent(path: &str) -> Result<String> {
 /// `/api/v1`, its host and any credentials in it quoted back in the failure. It is refused
 /// before anything is sent, and quoted with its credentials masked.
 fn refuse_a_url(endpoint: &str) -> Result<()> {
+    // The whole endpoint first, its query included: a password may hold a `?`.
+    if gitea_core::types::holds_unreadable_url(endpoint) {
+        return Err(usage(
+            "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
+             takes a path on the instance, such as `gea api user`; pick the instance with --host",
+        ));
+    }
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
     // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
     // anywhere after a `://`, as every argument parser reads an address.
     if !gitea_core::types::written_as_address(path) {
         return Ok(());
-    }
-    // An address with an `@` after its `://` is refused unquoted: what it hides cannot be told.
-    if gitea_core::types::holds_unreadable_url(path) {
-        return Err(usage(
-            "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
-             takes a path on the instance, such as `gea api user`; pick the instance with --host",
-        ));
     }
     Err(usage(format!(
         "{:?} is a URL, and `gea api` takes a path on the instance, such as `gea api user` or \
@@ -765,11 +765,14 @@ mod tests {
             "(https://user:pass@h/user)",
             "\"//user:pass@h/user\"",
             "https://user:my p/ss@forge.test/api/v1/user",
+            // A password with a `?` in it, which a path read up to the `?` cuts short.
+            "https://user:p?ss@forge.test/api/v1/user",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");
+            let said = e.to_string();
             assert!(
-                !e.to_string().contains("pass@") && !e.to_string().contains("user:"),
+                !said.contains("pass@") && !said.contains("user:") && !said.contains("ss@"),
                 "{url}: {e}"
             );
             assert!(e.to_string().contains("--host"), "{url}: {e}");
