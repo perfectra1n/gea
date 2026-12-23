@@ -20,7 +20,10 @@ IMAGE="mcr.microsoft.com/powershell:7.5-ubuntu-24.04@sha256:042240d57ec9e47e5110
 
 if [ -z "${GEA_BIN:-}" ]; then
     (cd "$ROOT" && cargo build --locked -p gea)
-    GEA_BIN="$ROOT/target/debug/gea"
+    # Where cargo put it: CARGO_TARGET_DIR when set (relative to the workspace, where cargo ran).
+    target="${CARGO_TARGET_DIR:-target}"
+    case "$target" in /*) ;; *) target="$ROOT/$target" ;; esac
+    GEA_BIN="$target/debug/gea"
 fi
 [ -x "$GEA_BIN" ] || { echo "error: $GEA_BIN is not an executable gea" >&2; exit 1; }
 # docker takes a relative mount source for a volume's name, so the path is made absolute.
