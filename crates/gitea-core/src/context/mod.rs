@@ -163,14 +163,24 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     // it is one of them, and guessing which (the active one) would act on another's repository:
     // refused, as resolution refuses it.
     // A remote with one URL that names an instance plainly (a push URL beside an SSH fetch URL)
-    // is on that one, whatever its other URL says.
+    // is on that one, whatever its other URL says. An ambiguous remote ranked as high as the
+    // first plain one ties with it, and is refused, as resolution refuses it.
+    // Remotes come best ranked first, so the first plain one's rank is the top, and an ambiguous
+    // one met before it or ranked alike settles the question as resolution does: refused.
+    let mut plain: Option<(u8, HostKey)> = None;
     for remote in &remotes {
+        let score = remote_score(&remote.name);
+        if plain.as_ref().is_some_and(|(top, _)| score < *top) {
+            break;
+        }
+        let mut matched = None;
         let mut on_several = None;
         for url in remote.urls() {
             match remote_url::resolve(url, &keys) {
                 Resolution::Matched { host, .. } => {
                     hosts.over_https_only(url, host)?;
-                    return hosts.lookup_seen(host.as_str()).map(Some);
+                    matched = Some(hosts.lookup_seen(host.as_str())?);
+                    break;
                 }
                 Resolution::Ambiguous { url, hosts: on } => {
                     on_several.get_or_insert_with(|| ambiguous_remote(&remote.name, &url, &on));
@@ -178,11 +188,15 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
                 _ => {}
             }
         }
-        if let Some(e) = on_several {
-            return Err(e);
+        match (matched, on_several) {
+            (Some(host), _) => {
+                plain.get_or_insert((score, host));
+            }
+            (None, Some(e)) => return Err(e),
+            (None, None) => {}
         }
     }
-    Ok(None)
+    Ok(plain.map(|(_, host)| host))
 }
 
 /// Which rule produced a [`RepoContext`]. Surfaced by `--debug` and by
@@ -1079,6 +1093,28 @@ mod tests {
             }
             other => panic!("wrong kind: {other:?}"),
         }
+    }
+
+    /// Bug this prevents: the host taken from a plain remote that an equally ranked remote on
+    /// a hostname two instances share ties with, which resolution refuses: the client went to
+    /// one instance while every command was refused for the repository. The host is refused by
+    /// the same rule.
+    #[test]
+    fn the_host_is_refused_where_the_repository_is_for_a_tie() {
+        let hosts = hosts_with(&["https://h.example:3000", "https://h.example:4000"]);
+        let git = FakeGit::repo()
+            .with_remote("alpha", "https://h.example:3000/o/r.git")
+            .with_remote("beta", "git@h.example:o/r.git");
+        let e = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
+        let e = host_from_remotes(&hosts, &git).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
+        // Outranked by the plain one, the ambiguous remote is passed over by both.
+        let git = FakeGit::repo()
+            .with_remote("upstream", "https://h.example:3000/o/r.git")
+            .with_remote("beta", "git@h.example:o/r.git");
+        assert!(resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).is_ok());
+        assert!(host_from_remotes(&hosts, &git).unwrap().is_some());
     }
 
     #[test]
