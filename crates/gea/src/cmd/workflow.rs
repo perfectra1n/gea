@@ -999,14 +999,16 @@ pub(crate) async fn resolve_file(
             server_message: None,
         })
     };
+    // A file is decided by its name alone, before any file is read: not found here, and sent
+    // as typed where a file may be, whatever it holds.
+    if looks_like_file(given) {
+        return Err(not_found());
+    }
     // A display name with an `@` and a `//` in it is refused, bluntly, unless a workflow has
     // that name exactly: an address with an `@` may hide a password in more shapes than any
     // reading tells apart (a space in it, a port-like start, an ssh token for a user). Nothing
     // was sent with it: the names are compared here. It is not quoted.
     let blunt = given.contains('@') && given.contains("//");
-    if looks_like_file(given) && !blunt {
-        return Err(not_found());
-    }
     let parsed = read_all(api, slug, &files, git_ref).await?;
     let named: Vec<(String, &ContentsResponse)> =
         files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
@@ -1909,6 +1911,34 @@ mod tests {
         let e = e.to_string();
         assert!(e.contains("a.yml") && e.contains("b.yml") && e.contains("file name"), "{e}");
         assert!(!e.contains("acme"), "{e}");
+    }
+
+    /// A workflow file with an `@` and a `//` in its path is a file, as any `.yml` is: not
+    /// found when no file is it, sent as typed where a file may be, and never compared with
+    /// every workflow's name, which would read every file.
+    #[tokio::test]
+    async fn a_file_with_an_at_and_a_double_slash_is_a_file() {
+        let get = || "GET".parse().unwrap();
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"}]"#,
+                    ),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        );
+        let given = ".gitea/workflows//deploy@v2.yml";
+        assert_eq!(workflow_arg(given).unwrap(), given);
+        let e = resolve_file(&api_for(fake.clone()), &RepoSlug::new("o", "r"), given, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let raw = fake.calls().into_iter().filter(|c| c.path.contains("/raw/")).count();
+        assert_eq!(raw, 0, "no file was read");
     }
 
     #[tokio::test]
