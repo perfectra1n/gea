@@ -768,6 +768,8 @@ pub async fn used_by(
     let (ours, mut theirs) = futures::join!(ours(), walk());
     let unread = theirs.unread_parent.take();
     let mut used = Vec::new();
+    // The ids of the pull requests found, to find each once.
+    let mut seen: Vec<gitea_core::types::ids::PullRequestId> = Vec::new();
     let open = match ours {
         Ok(open) => open,
         Err(e) => {
@@ -780,12 +782,13 @@ pub async fn used_by(
         let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
             && from_here(other, &theirs.this);
         let how = match (based, headed) {
-            _ if this.is_some_and(|t| t.number == other.number) => Use::Reopened,
+            _ if this.is_some_and(|t| same_pull(t, other)) => Use::Reopened,
             (true, _) => Use::Base,
             (false, true) => Use::Head,
             (false, false) => continue,
         };
         used.push(UsedBy { repo: None, number: other.number, how });
+        seen.push(other.id);
     }
     if theirs.from.is_empty()
         && let Some((what, error)) = unread
@@ -793,13 +796,39 @@ pub async fn used_by(
         network.found = Some(theirs);
         return Err(Unchecked::Network { what, error });
     }
-    used.extend(theirs.from.iter().map(|(repo, number)| UsedBy {
-        repo: Some(repo.clone()),
-        number: *number,
-        how: Use::Head,
-    }));
+    // A pull request found again elsewhere (this repository, or one of the network, reached
+    // under another name) is the one already found, the one being cleaned up among them: by its
+    // id, which is the server's whatever the name.
+    seen.extend(this.map(|t| t.id));
+    for found in &theirs.from {
+        let again = if found.id.get() > 0 {
+            seen.contains(&found.id)
+        } else {
+            used.iter().any(|u| {
+                u.number == found.number
+                    && u.repo.as_ref().is_some_and(|r| r.same_repo(&found.repo))
+            })
+        };
+        if !again {
+            seen.push(found.id);
+            used.push(UsedBy {
+                repo: Some(found.repo.clone()),
+                number: found.number,
+                how: Use::Head,
+            });
+        }
+    }
     network.found = Some(theirs);
     Ok(used)
+}
+
+/// Whether `a` and `b`, listed in one repository, are one pull request: by their ids where both
+/// say them, else by number.
+fn same_pull(a: &PullRequest, b: &PullRequest) -> bool {
+    match (a.id.get(), b.id.get()) {
+        (x, y) if x > 0 && y > 0 => x == y,
+        _ => a.number == b.number,
+    }
 }
 
 /// Whether `other`, an open pull request of `repo`, comes from `repo`'s own branch: by what it
@@ -1145,6 +1174,57 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [7]);
+    }
+
+    /// Bug this prevents: `me/old`, a fork renamed `me/new`, whose parent lists it under its
+    /// new name without its id, read twice: under the name typed and under the parent's. Its
+    /// open pull requests from the branch came back twice, the one being cleaned up among them
+    /// as "another" whose head it is, which kept the branch for itself. A pull request is one by
+    /// its id, whatever the name its repository was reached by.
+    #[tokio::test]
+    async fn a_pull_request_found_under_two_names_is_one() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let open = r#"[{"id":90,"number":9,"state":"open","head":{"ref":"topic","sha":"abc","repo_id":7,"repo":{"id":7,"full_name":"me/new"}},"base":{"ref":"main","sha":"def","repo_id":7,"repo":{"id":7,"full_name":"me/new"}}},{"id":60,"number":6,"state":"open","head":{"ref":"topic","sha":"abc","repo_id":7,"repo":{"id":7,"full_name":"me/new"}},"base":{"ref":"main","sha":"def","repo_id":7,"repo":{"id":7,"full_name":"me/new"}}}]"#;
+        let fork = r#"{"id":7,"full_name":"me/new","fork":true,"forks_count":0,"parent":{"id":1,"full_name":"up/proj"}}"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/old",
+            Canned::json(200, fork),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/up/proj",
+            Canned::json(200, r#"{"id":1,"full_name":"up/proj","forks_count":1}"#),
+        );
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/forks", |c| {
+            testing::paged(c, r#"[{"full_name":"me/new","forks_count":0}]"#)
+        });
+        let f =
+            testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", |c| testing::paged(c, "[]"));
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/old/pulls", move |c| {
+            testing::paged(c, open)
+        });
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/new/pulls", move |c| {
+            testing::paged(c, open)
+        });
+        let api = testing::api(std::sync::Arc::new(f));
+        // Found open: reopened since it was read as closed.
+        let pr: PullRequest =
+            serde_json::from_str(r#"{"id":90,"number":9,"state":"closed"}"#).unwrap();
+        let used = used_by(
+            &api,
+            &RepoSlug::new("me", "old"),
+            "topic",
+            Some(&pr),
+            &mut Network::new(false),
+        )
+        .await
+        .unwrap();
+        let said: Vec<String> = used.iter().map(UsedBy::to_string).collect();
+        assert_eq!(said, ["#9 (reopened since: its head again)", "#6 (its head)"]);
     }
 
     /// Bug this prevents, the other way: the parent's own branch of the same name, the head of a

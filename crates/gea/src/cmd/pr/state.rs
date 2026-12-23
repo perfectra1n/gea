@@ -436,8 +436,8 @@ const PARALLEL_READS: usize = 4;
 /// the branch without one being found, and the notes about what was not looked into.
 #[derive(Debug, Default)]
 pub(super) struct Elsewhere {
-    /// Each by repository (`owner/name`) and number.
-    pub from: Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>,
+    /// Each with the repository (`owner/name`) it was listed in.
+    pub from: Vec<PullElsewhere>,
     /// A parent that could not be read, or whose open pull requests could not be (not a `404`):
     /// the likely place for a pull request from the branch, so it keeps the branch. What failed,
     /// and the error.
@@ -449,6 +449,17 @@ pub(super) struct Elsewhere {
     /// The repository whose branch it is, as its own read named it (by id, so a pull request
     /// from it is found under a name it was renamed to); named by `slug` alone when unread.
     pub this: gitea_model::Repository,
+}
+
+/// An open pull request in another repository whose head is the branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PullElsewhere {
+    /// The repository it was listed in, as named there.
+    pub repo: RepoSlug,
+    pub number: gitea_core::types::ids::IssueIndex,
+    /// Its id across the server, which says it is one pull request whichever name its
+    /// repository was reached by.
+    pub id: gitea_core::types::ids::PullRequestId,
 }
 
 /// What [`pulls_from`] did not look into, said as notes: they keep nothing.
@@ -483,7 +494,7 @@ async fn from_branch(
     this: &gitea_model::Repository,
     branch: &str,
     place: &RepoSlug,
-) -> Result<Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>> {
+) -> Result<Vec<PullElsewhere>> {
     use futures::TryStreamExt;
 
     let query = gitea_client::query::RepoListPullRequestsQuery::default()
@@ -513,7 +524,7 @@ async fn from_branch(
             pr.head.as_ref().is_some_and(|h| h.r#ref == branch)
                 && super::common::head_repo_is(pr, this)
         })
-        .map(|pr| (place.clone(), pr.number))
+        .map(|pr| PullElsewhere { repo: place.clone(), number: pr.number, id: pr.id })
         .collect())
 }
 
@@ -522,7 +533,7 @@ async fn from_branch(
 /// siblings are taken as they were.
 pub(super) async fn refresh_parents(api: &Api, branch: &str, mut known: Elsewhere) -> Elsewhere {
     let parents = known.parents.clone();
-    known.from.retain(|(repo, _)| parents.iter().all(|p| !p.same_repo(repo)));
+    known.from.retain(|found| parents.iter().all(|p| !p.same_repo(&found.repo)));
     use futures::StreamExt;
     let this = &known.this;
     let read: Vec<(&RepoSlug, Result<_>)> = futures::stream::iter(&parents)
