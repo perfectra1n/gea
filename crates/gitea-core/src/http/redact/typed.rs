@@ -22,18 +22,43 @@ use crate::http::encode;
 #[derive(Debug, Default, Clone)]
 pub struct Typed {
     /// Every spelling of each whole credential, longest first.
-    whole: Vec<String>,
+    whole: Vec<Needle>,
     /// Pieces of a password, as a reader that split it at one of its characters prints one
-    /// alone: masked on standard error only ([`Typed::masked`]).
-    pieces: Vec<String>,
+    /// alone, and a password too short to look for in every spelling: masked on standard error
+    /// only ([`Typed::masked`]).
+    pieces: Vec<Needle>,
+}
+
+/// One spelling looked for, with its searcher built once.
+#[derive(Clone)]
+struct Needle(memchr::memmem::Finder<'static>);
+
+impl Needle {
+    fn of(text: &str) -> Self {
+        Self(memchr::memmem::Finder::new(text.as_bytes()).into_owned())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.0.needle()
+    }
+}
+
+impl std::fmt::Debug for Needle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", String::from_utf8_lossy(self.bytes()))
+    }
 }
 
 /// The shortest piece of a password looked for on its own. A shorter one is too likely to be
 /// some other word of a message, and says too little of the password to matter.
 const SHORTEST_PIECE: usize = 6;
 
-/// The shortest credential looked for in every spelling; a shorter one is looked for as typed.
+/// The shortest credential looked for in every spelling, and on standard output; a shorter one
+/// is looked for as typed, as a word, and on standard error alone.
 const SHORTEST_NEEDLE: usize = 4;
+
+/// The longest host name read after an `@`: a DNS name is at most 253 characters.
+const LONGEST_HOST: usize = 256;
 
 /// The longest stretch before an `@` read as a login and a password: a longer one is prose.
 const LONGEST_SPAN: usize = 1024;
@@ -66,7 +91,7 @@ impl Typed {
             // A password of a character or three is looked for as typed, as a word: in every
             // spelling it would be in half of every message.
             if secret.chars().count() < SHORTEST_NEEDLE {
-                whole.push(secret.clone());
+                pieces.push(secret.clone());
                 continue;
             }
             for variant in variants(secret) {
@@ -77,12 +102,13 @@ impl Typed {
                 whole.extend(spellings(&variant));
             }
         }
-        for list in [&mut whole, &mut pieces] {
+        let needles = |mut list: Vec<String>| {
             list.retain(|s| !s.is_empty() && s != MASK);
             list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
             list.dedup();
-        }
-        Self { whole, pieces }
+            list.iter().map(|s| Needle::of(s)).collect()
+        };
+        Self { whole: needles(whole), pieces: needles(pieces) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,11 +145,11 @@ impl Typed {
     }
 
     fn masked_in<'a>(&self, text: &'a [u8], pieces: bool) -> Cow<'a, [u8]> {
-        let lists: &[&Vec<String>] =
+        let lists: &[&Vec<Needle>] =
             if pieces { &[&self.whole, &self.pieces] } else { &[&self.whole] };
         let mut out = Cow::Borrowed(text);
         for needle in lists.iter().copied().flatten() {
-            if let Some(masked) = masked_as_a_word(&out, needle.as_bytes()) {
+            if let Some(masked) = masked_as_a_word(&out, needle) {
                 out = Cow::Owned(masked);
             }
         }
@@ -168,9 +194,9 @@ fn starts_after_a_word(after: &[u8]) -> bool {
 
 /// `text` with `needle` masked where it does not stand inside a longer word, or `None` when it
 /// is nowhere so. Each side is judged by the text itself, a mask already made included.
-fn masked_as_a_word(text: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
-    let finder = memchr::memmem::Finder::new(needle);
-    let mut found = finder.find_iter(text).peekable();
+fn masked_as_a_word(text: &[u8], needle: &Needle) -> Option<Vec<u8>> {
+    let mut found = needle.0.find_iter(text).peekable();
+    let needle = needle.bytes();
     found.peek()?;
     let starts_word = needle.first().is_some_and(|&b| in_a_word(b));
     let ends_word = needle.last().is_some_and(|&b| in_a_word(b));
@@ -260,13 +286,17 @@ fn at_sign(
     wholes: &[usize],
     out: &mut Found,
 ) {
-    let floor = at.saturating_sub(LONGEST_SPAN);
-    let in_word = slashes.iter().rev().take_while(|&&s| s >= word).take(MOST_STARTS);
-    let before_word = slashes.iter().rev().find(|&&s| s < word).filter(|&&s| s >= floor);
-    let mut starts: Vec<(usize, bool)> = vec![(word, slashes.contains(&word))];
+    // Every start is within the longest span: a word longer than that (a list of addresses with
+    // no space in it) is read from there.
+    let floor = ceil_char_boundary(value, at.saturating_sub(LONGEST_SPAN));
+    let word = word.max(floor);
+    let first_in_word = slashes.partition_point(|&s| s < word);
+    let in_word = slashes[first_in_word..].iter().rev().take(MOST_STARTS);
+    let before_word = slashes[..first_in_word].last().filter(|&&s| s >= floor);
+    let mut starts: Vec<(usize, bool)> = vec![(word, slashes.get(first_in_word) == Some(&word))];
     starts.extend(in_word.map(|&s| (s, true)));
     starts.extend(before_word.map(|&s| (s, true)));
-    starts.extend(wholes.iter().filter(|&&s| s < word && s >= floor).map(|&s| (s, false)));
+    starts.extend(wholes.iter().filter(|&&s| s != word && s >= floor).map(|&s| (s, false)));
     for (start, after_slashes) in starts {
         if start < at {
             span(value, start, at, after_slashes, wholes.contains(&start), out);
@@ -274,8 +304,33 @@ fn at_sign(
     }
 }
 
+/// The first character boundary of `s` at or after `at`.
+fn ceil_char_boundary(s: &str, mut at: usize) -> usize {
+    while at < s.len() && !s.is_char_boundary(at) {
+        at += 1;
+    }
+    at.min(s.len())
+}
+
+/// `s` cut to at most `most` bytes, at a character boundary.
+fn at_most(s: &str, most: usize) -> &str {
+    let mut end = most.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// The credentials in `value[start..at]`, read as what stands between the start of an address
 /// and its `@`.
+///
+/// Two shapes hold a password, and nothing else does:
+///
+/// - after a `//` (or the `/` of an `https:/` missing one): `scheme://user:pass@host`, and a
+///   token where the user goes, `https://TOKEN@host`;
+/// - with no `//`: `user:pass@host/path`, a login that is a plain name, a host, and a path after
+///   it, as `gea pr view u:pass@h/o/r` reads. `mailto:alice@corp.example`, `cc: bob@x.example`
+///   and `Label:name@host` are none: no path follows, or the name is a scheme, or a space.
 fn span(value: &str, start: usize, at: usize, after_slashes: bool, whole: bool, out: &mut Found) {
     let rest = &value[start..];
     // `https://h.example/src/a@b`: what follows the `//` is a host, and the `@` is in a path.
@@ -289,7 +344,12 @@ fn span(value: &str, start: usize, at: usize, after_slashes: bool, whole: bool, 
         return;
     }
     // A login is followed by a host: `ping @bob`, `Note: see @bob` are no address.
-    if (spaced || !after_slashes) && !host_follows(&value[at + 1..], whole) {
+    let after = &value[at + 1..];
+    let addressed = match after_slashes {
+        true => !spaced || host_follows(after, whole),
+        false => host_and_path_follow(after),
+    };
+    if !addressed {
         return;
     }
     let mut colons = 0;
@@ -319,7 +379,12 @@ fn span(value: &str, start: usize, at: usize, after_slashes: bool, whole: bool, 
         let trimmed = !password.is_empty()
             && !password.starts_with(char::is_whitespace)
             && !password.ends_with(char::is_whitespace);
-        if trimmed && !spaced_login && !is_no_password(&span[..i], password) {
+        // Without a `//`, the login is a plain name and no scheme: `mailto:alice@…` is none.
+        // The login is what follows the last character a path, a key or a list puts before it:
+        // `repos/o/r/u:pass@h/…`, `--owner=u:pass@h/…`.
+        let login = span[..i].rsplit(['/', '=', ',', ';', '&', '?', '#', '(', '[']).next();
+        let plain = after_slashes || login.is_some_and(is_plain_login);
+        if trimmed && plain && !spaced_login && !is_no_password(&span[..i], password) {
             out.passwords.push(password.to_owned());
         }
     }
@@ -339,22 +404,55 @@ fn looks_like_a_token(s: &str) -> bool {
         && s.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+/// Whether `login`, what stands before the `:` of a `user:pass@host/path` with no `//`, is a
+/// plain name: letters, digits, `.`, `_` and `-`, and not a scheme such as `mailto`.
+fn is_plain_login(login: &str) -> bool {
+    const SCHEMES: &[&str] =
+        &["mailto", "tel", "sip", "sips", "xmpp", "news", "urn", "data", "file", "http", "https"];
+    !login.is_empty()
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !SCHEMES.iter().any(|s| login.eq_ignore_ascii_case(s))
+}
+
+/// The host name `after` starts with, read no further than a host can be long, and what follows
+/// it: `None` when it holds what no host name does.
+fn host_name(after: &str) -> Option<(&str, Option<char>)> {
+    let head = at_most(after, LONGEST_HOST + 1);
+    let end = head
+        .find(|c: char| matches!(c, '/' | ':' | '?' | '#' | ',') || c.is_whitespace())
+        .unwrap_or(head.len());
+    if end > LONGEST_HOST {
+        return None;
+    }
+    let name = &head[..end];
+    let named = !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'));
+    named.then(|| (name, head[end..].chars().next()))
+}
+
+/// Whether `after`, what follows an `@`, is a host and a path: `h.example/o/r`, `h:3000/o/r`.
+fn host_and_path_follow(after: &str) -> bool {
+    let Some((name, next)) = host_name(after) else { return false };
+    match next {
+        Some('/') => true,
+        Some(':') => {
+            let port = &after[name.len() + 1..];
+            let digits = port.bytes().take(6).take_while(u8::is_ascii_digit).count();
+            digits > 0 && port.as_bytes().get(digits) == Some(&b'/')
+        }
+        _ => false,
+    }
+}
+
 /// Whether `after`, what follows an `@`, starts with a host: a name with a dot in it, or one a
 /// path or a port follows, or one that ends a value that is an address whole (`u:pw@h`).
 fn host_follows(after: &str, whole: bool) -> bool {
-    let end = after
-        .find(|c: char| matches!(c, '/' | ':' | '?' | '#') || c.is_whitespace())
-        .unwrap_or(after.len());
-    let name = &after[..end];
-    let named = !name.is_empty()
-        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'));
-    let next = after[end..].chars().next();
-    named
-        && (name.contains('.')
-            || name.starts_with('[')
-            || name.eq_ignore_ascii_case("localhost")
-            || matches!(next, Some('/' | ':'))
-            || (whole && next.is_none()))
+    let Some((name, next)) = host_name(after) else { return false };
+    name.contains('.')
+        || name.starts_with('[')
+        || name.eq_ignore_ascii_case("localhost")
+        || matches!(next, Some('/' | ':'))
+        || (whole && next.is_none())
 }
 
 /// Whether the `:` between `before` and `after` is a scheme's, a port's or an IPv6 address's
@@ -365,7 +463,7 @@ fn is_no_password(before: &str, after: &str) -> bool {
         return true;
     }
     // Only the start of `after` can be a scheme.
-    let lead = &after[..after.len().min(16)];
+    let lead = at_most(after, 16);
     if let Some(scheme_end) = lead.find("://") {
         let scheme = &after[..scheme_end];
         if !scheme.is_empty()
@@ -410,11 +508,12 @@ fn is_ssh(lead: &str) -> bool {
 /// Whether `rest` starts with what can only be a host: one with a dot, brackets or a port, or
 /// this machine, with no `@` before the path that follows it.
 fn opens_with_a_host(rest: &str) -> bool {
-    let Some(end) = rest.find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace()) else {
+    let head = at_most(rest, LONGEST_HOST + 8);
+    let Some(end) = head.find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace()) else {
         // Nothing but an authority: `h.example@x` is a login, not a host.
         return false;
     };
-    let authority = &rest[..end];
+    let authority = &head[..end];
     let name = match authority.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
         _ => authority,
@@ -455,6 +554,11 @@ fn spellings(s: &str) -> Vec<String> {
         let shell = encoded.replace('\'', r"'\''");
         out.push(quoted(&quoted_once));
         out.push(quoted(&shell));
+        // serde_json escapes otherwise than Rust does: a control character as `\u0001`, and
+        // nothing beyond ASCII.
+        let json_once = json(&encoded);
+        out.push(json(&json_once));
+        out.push(json_once);
         out.push(quoted_once);
         out.push(shell);
         out.push(encoded);
@@ -467,7 +571,13 @@ fn every_byte(s: &str) -> String {
     encode::query(s).into_owned()
 }
 
-/// `s` inside a Rust or JSON string literal, without its quotes.
+/// `s` as serde_json writes it in a string, without its quotes.
+fn json(s: &str) -> String {
+    let s = serde_json::to_string(s).unwrap_or_default();
+    s.get(1..s.len().saturating_sub(1)).unwrap_or_default().to_owned()
+}
+
+/// `s` inside a Rust string literal, without its quotes.
 fn quoted(s: &str) -> String {
     let s = format!("{s:?}");
     s[1..s.len() - 1].to_owned()
@@ -502,6 +612,8 @@ mod tests {
         "https:///u:PW@h.test/o/r",
         "ssh://u:PW@h.test/o/r",
         "o/r@https://u:PW@h.test",
+        "--owner=u:PW@h.test/o/r",
+        "repos/o/r/u:PW@h.test/o/r",
         "'https://u:PW@h.test/o/r'",
     ];
 
@@ -650,5 +762,59 @@ mod tests {
         let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
         let said = typed.masked_bytes(b"\xff\xfe s3cr3t z9tail \xff");
         assert_eq!(said, b"\xff\xfe <redacted> \xff".to_vec());
+    }
+
+    /// Bug this prevents: an address in prose read as a login and a password, so a word of it
+    /// was masked in everything gea said. Without a `//`, only `user:pass@host/path` is one.
+    #[test]
+    fn a_colon_before_an_address_is_no_login() {
+        for text in [
+            "mailto:alice@corp.example",
+            "write to mailto:alice@corp.example/x",
+            "Label:name@host.example",
+            "cc: bob@x.example, dd: carol@y.example",
+            "Reviewed-by:alice@corp.example",
+            "ref:main@h.example",
+        ] {
+            let typed = Typed::of([text]);
+            assert!(typed.is_empty(), "{text}: {typed:?}");
+        }
+        let typed = Typed::of(["u:s3cr3t@h.example/o/r"]);
+        assert_eq!(typed.masked("u:s3cr3t@h"), "u:<redacted>@h");
+    }
+
+    /// Bug this prevents: a short password, a word or a number, masked out of a document on
+    /// standard output wherever it stood as a word of its own.
+    #[test]
+    fn a_short_password_is_masked_on_stderr_only() {
+        let typed = Typed::of(["https://u:pw1@h.example/o/r"]);
+        assert_eq!(typed.masked_whole("pw1 is a word"), "pw1 is a word");
+        assert_eq!(typed.masked("pw1 is a word"), "<redacted> is a word");
+    }
+
+    /// Bug this prevents: gea stalling before it starts on a long list of addresses with no space
+    /// in it, each `@` read back to the start of the list and each host read to its end.
+    #[test]
+    fn a_long_list_of_addresses_is_read_in_linear_time() {
+        let list: Vec<String> = (0..9000).map(|i| format!("user{i}@mail{i}.example")).collect();
+        let list = list.join(",");
+        assert!(list.len() > 128 * 1024);
+        let started = std::time::Instant::now();
+        let typed = Typed::of([format!("--to={list}")]);
+        let took = started.elapsed();
+        assert!(typed.is_empty(), "{typed:?}");
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+    }
+
+    /// Bug this prevents: a password with a character JSON escapes otherwise than Rust does
+    /// printed in a JSON error report.
+    #[test]
+    fn a_password_is_masked_as_json_spells_it() {
+        let typed = Typed::of(["https://u:s3cr3t\u{1}z9tail@h.example/o/r"]);
+        let inner = serde_json::to_string("s3cr3t\u{1}z9tail").unwrap();
+        let twice = serde_json::to_string(&inner).unwrap();
+        assert_eq!(typed.masked_whole(&inner), "\"<redacted>\"");
+        let said = typed.masked_whole(&twice);
+        assert!(!said.contains("s3cr3t"), "{said}");
     }
 }

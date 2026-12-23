@@ -662,8 +662,11 @@ fn stdout_note(size: &str, name: &str) -> String {
 }
 
 /// The progress bar's label.
+///
+/// The bar draws to the terminal itself, past [`crate::output::stderr`], so what was typed is
+/// masked in it here ([`crate::output::as_stderr_says`]).
 fn bar_label(name: &str) -> String {
-    defang_line(name)
+    crate::output::as_stderr_says(&defang_line(name))
 }
 
 #[cfg(test)]
@@ -671,6 +674,18 @@ mod tests {
     use super::*;
     use gitea_core::http::{Auth, Client, FakeTransport};
     use std::sync::Arc;
+
+    /// **Security.** Bug this prevents: a progress bar, which draws to the terminal past gea's
+    /// stderr, labelled with a file name holding a password typed on the command line.
+    #[test]
+    fn a_bar_label_masks_what_was_typed() {
+        let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t z9tail@h.example/o/r"]);
+        crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
+        let bar = ProgressBar::for_transfer(&Term::tty(80), "u:s3cr3t z9tail@h.example/o/r", None);
+        crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = None);
+        let label = bar.0.as_ref().map(indicatif::ProgressBar::message).unwrap_or_default();
+        assert!(label.contains("<redacted>") && !label.contains("s3cr3t"), "{label}");
+    }
 
     /// A name the server chose, with an escape sequence and a bell in it.
     const HOSTILE: &str = "evil\x1b]0;pwned\x07.zip";

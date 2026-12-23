@@ -461,39 +461,69 @@ fn leaked(home: &Path, port: u16, run: &Run, said: Said) -> Option<String> {
         }
     }
     c.envs(run.env.iter().map(|(k, v)| (k, v)));
-    c.args(&run.argv).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().expect("gea starts");
-    let (mut out, mut err) = (child.stdout.take().expect("out"), child.stderr.take().expect("err"));
-    let reading = std::thread::spawn(move || {
-        let mut said = Vec::new();
-        let _ = out.read_to_end(&mut said);
-        said
-    });
-    let mut said_err = Vec::new();
-    let started = Instant::now();
-    let erring = std::thread::spawn(move || {
-        let _ = err.read_to_end(&mut said_err);
-        said_err
-    });
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("gea runs") {
-            break Some(status);
-        }
-        if started.elapsed() > Duration::from_secs(20) {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let out = String::from_utf8_lossy(&reading.join().unwrap_or_default()).into_owned();
-    let err = String::from_utf8_lossy(&erring.join().unwrap_or_default()).into_owned();
+    c.args(&run.argv);
+    let (out, err, status) = bounded(c, Duration::from_secs(20));
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let err = String::from_utf8_lossy(&err).into_owned();
     let has = |said: &str| said.contains(HEAD) || said.contains(TAIL);
     (has(&out) || has(&err) || status.is_none()).then(|| {
         let env: Vec<String> = run.env.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
         let (env, argv) = (env.join(" "), &run.argv);
         format!("{env} gea {argv:?} ({status:?}, {said:?}):\n-- stdout\n{out}-- stderr\n{err}")
     })
+}
+
+/// What `c` printed on each stream, and how it ended: `None` when it did not end within `limit`,
+/// and was killed, with whatever it started. It runs in a process group of its own, so a child
+/// that holds its streams open (a pager, a helper) is killed with it, and the reading ends.
+fn bounded(
+    mut c: Command,
+    limit: Duration,
+) -> (Vec<u8>, Vec<u8>, Option<std::process::ExitStatus>) {
+    use std::os::unix::process::CommandExt;
+    c.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().expect("the program starts");
+    let (mut out, mut err) = (child.stdout.take().expect("out"), child.stderr.take().expect("err"));
+    let reading = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let _ = out.read_to_end(&mut said);
+        said
+    });
+    let erring = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let _ = err.read_to_end(&mut said);
+        said
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the program runs") {
+            break Some(status);
+        }
+        if started.elapsed() > limit {
+            let group = rustix::process::Pid::from_child(&child);
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // What the program left behind in its group, should it outlive it, is the group's too.
+    let group = rustix::process::Pid::from_child(&child);
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    (reading.join().unwrap_or_default(), erring.join().unwrap_or_default(), status)
+}
+
+/// Bug this prevents: the probe hanging on a run that timed out, because a child of it still
+/// held its streams open and the reading never ended.
+#[test]
+fn a_run_that_times_out_ends_with_whatever_it_started() {
+    let mut sh = gea_testenv::command("sh");
+    sh.args(["-c", "sleep 30 & echo started; sleep 30"]);
+    let started = Instant::now();
+    let (out, _, status) = bounded(sh, Duration::from_millis(500));
+    assert!(status.is_none());
+    assert_eq!(out, b"started\n");
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
 /// How many tests the runs are dealt out to, so that each ends well within a test's time limit

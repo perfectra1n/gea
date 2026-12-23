@@ -8,6 +8,8 @@
 //! or not), `eprint!`/`eprintln!`, `anstream::stderr`, and handing a child process gea's own
 //! stderr with `Stdio::inherit`. Asking about it is not: `.is_terminal()`, `.as_fd()`, its width
 //! and anstream's choice of colours, each judged where it is written, never for a whole line.
+//! A `use` is read whole, across lines and `pub` or not, with the names it gives `std::io`. An
+//! indicatif progress bar draws on the terminal itself, so its draw targets and labels count too.
 //!
 //! The places allowed are listed with why: the raw handle inside `output::stderr`, and git's
 //! progress for `clone` and `fetch`, which is git's own text (see `context/git/cli.rs`).
@@ -16,6 +18,11 @@ use std::path::{Path, PathBuf};
 
 /// `(file, function)`: the body of the function may name the raw handle.
 const ALLOWED_FUNCTIONS: &[(&str, &str, &str)] = &[
+    (
+        "gea/src/cmd/support/transfer.rs",
+        "pub fn for_transfer(",
+        "the one progress bar, labelled through `bar_label`, which masks what was typed",
+    ),
     ("gea/src/output/mod.rs", "fn raw_stderr()", "the one raw handle, which `stderr` wraps"),
     (
         "gitea-core/src/context/git/cli.rs",
@@ -131,8 +138,9 @@ fn char_literal(rest: &[u8]) -> Option<usize> {
     (text[c.len_utf8()..].starts_with('\'')).then_some(c.len_utf8() + 2)
 }
 
-/// Each way a line of code reaches standard error, with where it starts.
-fn reaches(code: &str) -> Vec<(usize, &'static str)> {
+/// Each way a line of code reaches standard error, with where it starts. `aliases` are the
+/// names `std::io` goes by in the file (`use std::io as sio`).
+fn reaches(code: &str, aliases: &[String]) -> Vec<(usize, String)> {
     let mut found = Vec::new();
     for (at, _) in code.match_indices("io::stderr") {
         let after = &code[at + "io::stderr".len()..];
@@ -141,20 +149,82 @@ fn reaches(code: &str) -> Vec<(usize, &'static str)> {
         let before = code[..at].trim_end_matches("std::");
         let asks_before = call && ASKS_BEFORE.iter().any(|b| before.ends_with(b));
         if !(asks_after || asks_before) {
-            found.push((at, "io::stderr"));
+            found.push((at, "io::stderr".to_owned()));
         }
     }
-    for pattern in ["io::Stderr", "eprint", "anstream::stderr", "Stdio::inherit"] {
-        found.extend(code.match_indices(pattern).map(|(at, _)| (at, pattern)));
+    let fixed = ["io::Stderr", "eprint", "anstream::stderr", "Stdio::inherit"];
+    for pattern in fixed.iter().chain(INDICATIF) {
+        found.extend(code.match_indices(pattern).map(|(at, _)| (at, (*pattern).to_owned())));
     }
-    let trimmed = code.trim_start();
-    let imports_io = trimmed.starts_with("use ") && trimmed.contains("io::");
-    if imports_io && (trimmed.contains("stderr") || trimmed.contains("Stderr")) {
-        found.push((0, "use of std::io's stderr"));
+    for alias in aliases {
+        for pattern in [format!("{alias}::stderr"), format!("{alias}::Stderr")] {
+            // `sio::stderr` is no alias's when it is `xsio::stderr`.
+            let whole =
+                |at: &usize| !code[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let at = code.match_indices(&pattern).map(|(at, _)| at).filter(whole);
+            found.extend(at.map(|at| (at, pattern.clone())));
+        }
     }
     found.sort_unstable();
     found.dedup_by_key(|(at, _)| *at);
     found
+}
+
+/// indicatif's ways to draw on the terminal, and to label what it draws.
+const INDICATIF: &[&str] = &[
+    "indicatif::ProgressBar::",
+    "ProgressDrawTarget",
+    "MultiProgress",
+    ".set_message(",
+    ".set_prefix(",
+    ".with_message(",
+    ".with_prefix(",
+    ".println(",
+];
+
+/// Each `use` item in `code` (a file read by [`code_of`]), whitespace made single spaces, with
+/// the line it starts on: across lines, `pub` or not.
+fn use_items(code: &str) -> Vec<(usize, String)> {
+    let mut items = Vec::new();
+    for (at, _) in code.match_indices("use ") {
+        let lead = &code[..at];
+        let token_start =
+            lead.is_empty() || lead.ends_with(|c: char| c.is_whitespace() || c == ')');
+        let statement = lead.trim_end().rsplit(['\n', ';', '{', '}']).next().unwrap_or_default();
+        let visibility = statement.trim();
+        let starts = visibility.is_empty()
+            || visibility == "pub"
+            || (visibility.starts_with("pub(") && visibility.ends_with(')'));
+        if !token_start || !starts {
+            continue;
+        }
+        let Some(end) = code[at..].find(';') else { continue };
+        let item = code[at..at + end].split_whitespace().collect::<Vec<_>>().join(" ");
+        items.push((lead.matches('\n').count(), item));
+    }
+    items
+}
+
+/// What a `use` item does with `std::io`: whether it imports its stderr (by name, in a group,
+/// or with `*`), and the names it gives `std::io` itself.
+fn reads_use(item: &str) -> (bool, Vec<String>) {
+    let squeezed: String = item.chars().filter(|c| !c.is_whitespace()).collect();
+    let of_io = squeezed.contains("io::") || squeezed.contains("ioas") || squeezed.ends_with("io");
+    let imports = of_io
+        && (squeezed.contains("stderr")
+            || squeezed.contains("Stderr")
+            || squeezed.contains("io::*"));
+    let mut aliases = Vec::new();
+    let words: Vec<&str> =
+        item.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).collect();
+    for window in words.windows(3) {
+        let named_io =
+            window[0] == "io" || window[0].ends_with("::io") || (window[0] == "self" && of_io);
+        if named_io && window[1] == "as" && !window[2].is_empty() {
+            aliases.push(window[2].to_owned());
+        }
+    }
+    (imports, aliases)
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -177,6 +247,15 @@ fn offenders_in(rel: &str, source: &str) -> Vec<String> {
     let code = code_of(source);
     let lines: Vec<&str> = code.lines().collect();
     let mut offenders = Vec::new();
+    let mut aliases = Vec::new();
+    let mut importing = Vec::new();
+    for (line, item) in use_items(&code) {
+        let (imports, named) = reads_use(&item);
+        if imports {
+            importing.push(line);
+        }
+        aliases.extend(named);
+    }
     let mut allowed_until: Option<usize> = None;
     for (n, line) in lines.iter().enumerate() {
         // A test module may print what it likes, and it comes last.
@@ -200,7 +279,10 @@ fn offenders_in(rel: &str, source: &str) -> Vec<String> {
             continue;
         }
         allowed_until = None;
-        for (_, how) in reaches(line) {
+        if importing.contains(&n) {
+            offenders.push(format!("{rel}:{}: a use of std::io's stderr: {}", n + 1, line.trim()));
+        }
+        for (_, how) in reaches(line, &aliases) {
             offenders.push(format!("{rel}:{}: {how}: {}", n + 1, line.trim()));
         }
     }
@@ -263,4 +345,30 @@ fn the_scan_reads_code_as_code() {
     assert!(!caught("// std::io::stderr() in a comment\nlet s = \"io::stderr()\";\n"));
     assert!(!caught("fn f<'a>(x: &'a str) -> &'a str { x }\n"));
     assert!(!caught("#[cfg(test)]\nmod tests {\n    fn t() { eprintln!(\"x\"); }\n}\n"));
+}
+
+/// Bug this prevents: the handle imported in a way a line at a time does not see: a `use` over
+/// several lines, a `pub use`, a group, or `std::io` under another name.
+#[test]
+fn the_scan_reads_every_use_of_std_io() {
+    let caught = |source: &str| !offenders_in("gea/src/x.rs", source).is_empty();
+    assert!(caught("use std::io::{\n    self,\n    stderr,\n};\n"));
+    assert!(caught("pub use std::io::stderr;\n"));
+    assert!(caught("pub(crate) use std::{fs, io::{Stderr, Write}};\n"));
+    assert!(caught("use std::io as sio;\nfn f() { let _ = sio::stderr(); }\n"));
+    assert!(caught("use std::io::{self as sio, Write};\nfn f(e: sio::Stderr) {}\n"));
+    assert!(caught("use std::io::*;\n"));
+    assert!(!caught("use std::io::{self, Write};\nfn f() { let _ = crate::output::stderr(); }\n"));
+    assert!(!caught("use crate::output::stderr;\n"));
+}
+
+/// Bug this prevents: a progress bar, which draws to the terminal itself, labelled past the
+/// masking: indicatif's draw targets and labels are only for the one bar that masks its label.
+#[test]
+fn the_scan_knows_indicatif_draws_on_the_terminal() {
+    let caught = |source: &str| !offenders_in("gea/src/x.rs", source).is_empty();
+    assert!(caught("let b = indicatif::ProgressBar::new(1);\n"));
+    assert!(caught("b.set_message(name);\n"));
+    assert!(caught("let t = ProgressDrawTarget::stderr();\n"));
+    assert!(caught("let m = indicatif::MultiProgress::new();\n"));
 }

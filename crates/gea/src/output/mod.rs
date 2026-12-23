@@ -490,18 +490,33 @@ pub fn hide_typed<S: AsRef<str>>(values: impl IntoIterator<Item = S>) {
 /// one: for standard output, where `doctor` quotes a refusal and a template or a jq filter its own
 /// text, and where a word is the output a program asked for, not a password.
 pub fn without_typed(text: String) -> String {
-    match TYPED.get() {
+    with_typed(|typed| match typed {
         Some(typed) => typed.masked_whole(&text).into_owned(),
         None => text,
+    })
+}
+
+/// What [`hide_typed`] was given, or on a test's thread what it set (`TYPED_IN_TEST`).
+fn with_typed<R>(f: impl FnOnce(Option<&Typed>) -> R) -> R {
+    #[cfg(test)]
+    {
+        TYPED_IN_TEST.with(|t| match t.borrow().as_ref() {
+            Some(typed) => f(Some(typed)),
+            None => f(TYPED.get()),
+        })
     }
+    #[cfg(not(test))]
+    f(TYPED.get())
 }
 
 /// [`without_typed`] for a JSON document: each string in it, key or value, so the document stays
 /// one.
 pub fn without_typed_value(value: &mut Value) {
-    if let Some(typed) = TYPED.get() {
-        typed_value(typed, value);
-    }
+    with_typed(|typed| {
+        if let Some(typed) = typed {
+            typed_value(typed, value);
+        }
+    });
 }
 
 fn typed_value(typed: &Typed, value: &mut Value) {
@@ -513,38 +528,60 @@ fn typed_value(typed: &Typed, value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(|item| typed_value(typed, item)),
         Value::Object(map) => {
-            // Rebuilt in its order: the keys of a document are printed as they came.
-            *map = std::mem::take(map)
-                .into_iter()
-                .map(|(key, mut item)| {
-                    typed_value(typed, &mut item);
-                    (typed.masked_whole(&key).into_owned(), item)
-                })
-                .collect();
+            map.values_mut().for_each(|item| typed_value(typed, item));
+            typed_keys(typed, map);
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
+/// The keys of `map` masked, in their order. A key whose mask another key already is, or would
+/// be, is left as it is: two entries are never made one. Nothing is rebuilt when no key changes.
+fn typed_keys(typed: &Typed, map: &mut serde_json::Map<String, Value>) {
+    let renamed: Vec<(String, String)> = map
+        .keys()
+        .filter_map(|key| match typed.masked_whole(key) {
+            std::borrow::Cow::Owned(masked) => Some((key.clone(), masked)),
+            std::borrow::Cow::Borrowed(_) => None,
+        })
+        .collect();
+    if renamed.is_empty() {
+        return;
+    }
+    let mut named = std::collections::BTreeMap::<&str, usize>::new();
+    for key in map.keys().filter(|key| !renamed.iter().any(|(from, _)| from == *key)) {
+        *named.entry(key.as_str()).or_default() += 1;
+    }
+    for (_, to) in &renamed {
+        *named.entry(to.as_str()).or_default() += 1;
+    }
+    let safe: Vec<(String, String)> =
+        renamed.iter().filter(|(_, to)| named.get(to.as_str()) == Some(&1)).cloned().collect();
+    if safe.is_empty() {
+        return;
+    }
+    *map = std::mem::take(map)
+        .into_iter()
+        .map(|(key, item)| match safe.iter().find(|(from, _)| *from == key) {
+            Some((_, to)) => (to.clone(), item),
+            None => (key, item),
+        })
+        .collect();
+}
+
 /// `text` as [`stderr`] would say it, pieces of a password included: for what is drawn on the
 /// terminal past it, a prompt's question and help.
 pub fn as_stderr_says(text: &str) -> String {
-    #[cfg(test)]
-    if let Some(said) =
-        TYPED_IN_TEST.with(|t| t.borrow().as_ref().map(|t| t.masked(text).into_owned()))
-    {
-        return said;
-    }
-    match TYPED.get() {
+    with_typed(|typed| match typed {
         Some(typed) => typed.masked(text).into_owned(),
         None => text.to_owned(),
-    }
+    })
 }
 
 #[cfg(test)]
 thread_local! {
-    /// What [`as_stderr_says`] masks on this test's thread, in place of [`hide_typed`]'s, which a
-    /// test cannot set for itself alone.
+    /// What the masking of stdout and of prompts masks on this test's thread, in place of
+    /// [`hide_typed`]'s, which a test cannot set for itself alone.
     pub static TYPED_IN_TEST: std::cell::RefCell<Option<Typed>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1471,6 +1508,24 @@ mod tests {
         assert_eq!(back["<redacted>"][0], "see https://u:<redacted>@h");
         // A piece is a word of the document, not a password.
         assert_eq!(back["<redacted>"][3]["k"], "z9tail alone");
+    }
+
+    /// Bug this prevents: two keys of a document made one by masking them, so an entry was lost.
+    #[test]
+    fn masking_keys_never_makes_two_entries_one() {
+        let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
+        let mut value = serde_json::json!({
+            "s3cr3t z9tail": 1,
+            "s3cr3t%20z9tail": 2,
+            "a": {"s3cr3t z9tail": 3, "<redacted>": 4},
+            "b": {"s3cr3t z9tail": 5, "c": 6},
+        });
+        typed_value(&typed, &mut value);
+        assert_eq!(value.as_object().unwrap().len(), 4, "{value}");
+        assert_eq!(value["a"].as_object().unwrap().len(), 2, "{value}");
+        assert_eq!(value["b"]["<redacted>"], 5, "{value}");
+        let keys: Vec<&String> = value["b"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["<redacted>", "c"], "{value}");
     }
 
     /// Bug this prevents: a panic printed past [`stderr`], by the standard hook, with a password

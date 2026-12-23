@@ -143,7 +143,9 @@ fn anonymous_instance(globals: &GlobalOpts) -> Check {
 pub fn absorb(checks: &mut [Check], warnings: &[Warned]) {
     for warning in warnings.iter().filter(|w| w.about != About::Local) {
         let headline = &warning.headline;
-        if checks.iter().any(|c| c.detail.contains(headline.as_str())) {
+        // Compared as the report shows both, masked alike.
+        let said = crate::output::without_typed(headline.clone());
+        if checks.iter().any(|c| crate::output::without_typed(c.detail.clone()).contains(&said)) {
             continue;
         }
         let target = match checks.iter().position(|c| c.name == CheckName::Account) {
