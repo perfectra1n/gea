@@ -64,6 +64,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 # (no free-port-then-close race); already in the tree through tokio and hyper-util.
 socket2 = "0.6"
 
+[target.'cfg(unix)'.dependencies]
+# Whether this process may write a directory, asked of the kernel (`faccessat`) rather than
+# tried with a file made there; already in the tree through tempfile.
+rustix = { version = "1.1", features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The CPU time of one thread, which the redactor's linear-time checks compare rather than the wall
 # clock; already in the tree through tempfile.

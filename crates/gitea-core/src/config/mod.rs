@@ -429,21 +429,23 @@ pub(crate) fn may_change(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether a new file can be made in `dir`, as a save's temporary file is: one is made, and
-/// removed. A directory not there yet is made by the save, and is no refusal.
+/// Whether a new file can be made in `dir`, as a save's temporary file is: asked of the system
+/// for this process (its effective ids, ACLs and a read-only mount included), never tried with
+/// a file made there, which would change a directory (a dotfiles repository) gea may only be
+/// passing through, and could be left behind. A directory not there yet is made by the save, and
+/// is no refusal.
 fn dir_takes_a_new_file(dir: &Path) -> bool {
     if !dir.exists() {
         return true;
     }
-    let trial = dir.join(format!(".gea-may-write.{}.tmp", std::process::id()));
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&trial) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&trial);
-            true
-        }
-        // One left by a run that died: the directory took it.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
-        Err(_) => false,
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, AtFlags, CWD};
+        rustix::fs::accessat(CWD, dir, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly())
     }
 }
 
@@ -1275,6 +1277,26 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
         may_change(&link).unwrap();
+    }
+
+    /// Bug this prevents: asking whether a linked file's directory (a dotfiles repository) may
+    /// be written by making a trial file there, which a run that died left behind, and which
+    /// changes the directory every time it is asked. The directory is asked, not written.
+    #[cfg(unix)]
+    #[test]
+    fn whether_a_directory_may_be_written_is_asked_without_writing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        let target = dotfiles.join("hosts.toml");
+        std::fs::write(&target, "").unwrap();
+        let link = dir.path().join("hosts.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        std::fs::File::open(&dotfiles).unwrap().set_modified(long_ago).unwrap();
+        may_change(&link).unwrap();
+        let since = std::fs::metadata(&dotfiles).unwrap().modified().unwrap();
+        assert_eq!(since, long_ago, "the directory was written");
     }
 
     /// Bug this prevents: a `hosts.toml` left readable by others staying so when the save that
