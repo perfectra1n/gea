@@ -749,8 +749,20 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
             .unwrap_or_default();
         let mut written = Vec::new();
         for (k, v) in &set {
-            if git.try_run(&["config", flag, k, v]).is_ok_and(|out| out.ok) {
-                written.push(k.clone());
+            match git.try_run(&["config", flag, k, v]) {
+                Ok(out) if out.ok => written.push(k.clone()),
+                done => {
+                    let why = match done {
+                        Ok(out) => {
+                            gitea_core::http::redact::urls_in_text(out.stderr.trim()).into_owned()
+                        }
+                        Err(e) => e.to_string(),
+                    };
+                    support::warn(&format!(
+                        "warning: git could not set {k} for {shown_to} in the {scope} git \
+                         configuration: {why}; run `{setup_git}`"
+                    ));
+                }
             }
         }
         let tls_said = match written.is_empty() {
@@ -1509,6 +1521,36 @@ mod tests {
         let told = said
             .iter()
             .any(|w| w.contains("/home/u/.gitconfig") && w.contains("could not lock config file"));
+        assert!(told, "{said:?}");
+    }
+
+    /// Bug this prevents: a TLS setting git refused to write for a moved host's new address
+    /// left unsaid, so git could not reach it and nothing said why.
+    #[test]
+    fn a_refused_tls_setting_is_said_with_gits_words() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let global = "file:/home/u/.gitconfig";
+        let git = FakeGit::repo()
+            .with_response(
+                GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
+            )
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            .with_response(GitOutput::success())
+            .with_response(GitOutput::failure(255, "error: could not lock config file"))
+            .with_response(GitOutput::failure(1, ""));
+        let mut to = entry("https://git.example");
+        let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../gitea-core/tests/fixtures/tls/ca.pem");
+        to.settings.ca_file =
+            Some(gitea_core::config::PemPath::resolve(&ca, std::path::Path::new("/")).unwrap());
+        let said = crate::cmd::support::testing::warnings(|| {
+            move_helpers(&git, &to, "http://git.example");
+        });
+        let told = said.iter().any(|w| {
+            w.contains("sslCAInfo")
+                && w.contains("could not lock config file")
+                && w.contains("gea auth setup-git --host")
+        });
         assert!(told, "{said:?}");
     }
 }
