@@ -312,10 +312,14 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     $hadCode = Test-Path Variable:global:LASTEXITCODE
     $code = if ($hadCode) { (Get-Variable -Scope Global -Name LASTEXITCODE).Value }
     $before = $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS
+    $encoding = [Console]::OutputEncoding
     try {
         $env:GEA_COMPLETE = 'powershell'
         $env:_GEA_COMP_WORDS = $words -join [char]31
-        $results = @(& $program -- gea 2>$null)
+        # gea writes UTF-8, and PowerShell reads a native command's output in this encoding.
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        # The marker quoted: a bare -- is PowerShell's own when gea is a script (a .ps1 shim).
+        $results = @(& $program '--' gea 2>$null)
         foreach ($line in $results) {
             $value, $help = "$line" -split "`t", 2
             if (-not $value) { continue }
@@ -324,6 +328,7 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
         }
     } catch {
     } finally {
+        [Console]::OutputEncoding = $encoding
         $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before
         if ($hadCode) {
             Set-Variable -Scope Global -Name LASTEXITCODE -Value $code
@@ -680,7 +685,7 @@ mod tests {
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"abc"), "YWJj");
         assert_eq!(base64(b"abcd"), "YWJjZA==");
-        assert!(ps.contains("& $program -- gea"), "{ps}");
+        assert!(ps.contains("& $program '--' gea"), "{ps}");
         assert!(ps.contains("-CommandName gea "), "{ps}");
         // Written by a `gea` found on PATH (the release archives' scripts), it names no path.
         assert!(powershell_script("gea").contains("$program = 'gea'"));

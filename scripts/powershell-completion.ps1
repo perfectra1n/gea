@@ -126,6 +126,29 @@ Copy-Item (Join-Path $elsewhere 'gea') (Join-Path $curly 'gea')
 $out = @(pwsh -NoProfile -NonInteractive -File $script (Join-Path $curly 'gea') 2>&1 | ForEach-Object { "$_" })
 Check 'a gea registered from a path with a curly quote completes through itself' (@($out | Where-Object { $_ -match '^found=.*\bissue\b' }).Count -eq 1) "$out"
 
+# gea behind a PowerShell script of the same name (a .ps1 shim, as package managers install):
+# PowerShell takes a bare -- for itself when it calls a script, so the marker gea answers on is
+# passed as a quoted string, which reaches gea through the shim, and under Legacy passing too.
+$shims = Join-Path $config 'shims'
+New-Item -ItemType Directory -Path $shims | Out-Null
+Set-Content -Path (Join-Path $shims 'gea.ps1') -Value "& '$((Get-Command gea -CommandType Application).Source)' @args"
+$shimmed = @'
+param($shims)
+gea completion powershell | Out-String | Set-Variable registration
+$registration -replace "(?m)^(\s*)\`$program = .*$", "`$1`$program = 'gea'" | Invoke-Expression
+$env:PATH = "$shims" + [System.IO.Path]::PathSeparator + $env:PATH
+foreach ($mode in 'Standard', 'Legacy') {
+    $global:PSNativeCommandArgumentPassing = $mode
+    $r = TabExpansion2 -inputScript 'gea iss' -cursorColumn 7
+    "$mode=" + (@($r.CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' ')
+}
+'@
+$script = Join-Path $config 'shimmed.ps1'
+Set-Content -Path $script -Value $shimmed
+$out = @(pwsh -NoProfile -NonInteractive -File $script $shims 2>&1 | ForEach-Object { "$_" })
+Check 'gea behind a .ps1 shim completes' (@($out | Where-Object { $_ -match '^Standard=.*\bissue\b' }).Count -eq 1) "$out"
+Check 'gea behind a .ps1 shim completes with Legacy passing' (@($out | Where-Object { $_ -match '^Legacy=.*\bissue\b' }).Count -eq 1) "$out"
+
 # (b) Nothing on the line runs. clap's script rebuilt the line and ran it through
 # Invoke-Expression, so a redirect truncated the file and a subexpression ran.
 Set-Content -Path keep.txt -Value 'precious'
@@ -211,7 +234,8 @@ $server = Start-ThreadJob -ScriptBlock {
             }
             '*/labels' {
                 '[{"id":1,"name":"a go","description":""},{"id":2,"name":"bug","description":""},' +
-                '{"id":3,"name":"x\u2019;Remove-Item -r ~;\u2019","description":""}]'
+                '{"id":3,"name":"x\u2019;Remove-Item -r ~;\u2019","description":""},' +
+                '{"id":4,"name":"gr\u00f6\u00dfe","description":""}]'
             }
             default { '[]' }
         }
@@ -262,6 +286,16 @@ if ($got.Count -eq 1) {
         ($elements[1].Value -eq $evil)
 }
 Check 'a label with curly quotes is inserted as one literal word' $literal "$got"
+
+# gea writes UTF-8, which PowerShell reads in [Console]::OutputEncoding: under another (an OEM
+# code page, Latin-1) a name such as größe came back mangled. The script reads it as UTF-8.
+$saved = [Console]::OutputEncoding
+[Console]::OutputEncoding = [System.Text.Encoding]::Latin1
+$umlaut = Complete "gea issue edit 1 $on -R o/r --add-label gr"
+$after = [Console]::OutputEncoding
+[Console]::OutputEncoding = $saved
+Check 'a non-ASCII name completes under a non-UTF-8 output encoding' (@($umlaut | ForEach-Object { $_.Trim("'") }) -contains "gr$([char]0xF6)$([char]0xDF)e") "$umlaut"
+Check 'the output encoding is put back' ($after.WebName -eq [System.Text.Encoding]::Latin1.WebName) "$($after.WebName)"
 
 # The listener waits in GetContext, which Stop-Job cannot interrupt: a last request ends it.
 try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:18080/stop' -TimeoutSec 5 } catch { }
