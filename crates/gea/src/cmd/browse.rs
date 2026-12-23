@@ -295,7 +295,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let dotted =
             matches!(&args.target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
         let asks = needs_ref(args) && ref_flag(args).is_none() || dotted;
-        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await;
+        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await?;
         let cwd = working_dir(rt, here, args.target.as_ref())?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
         let url = build_url(root, args, &resolve_ref(rt, args, &ctx, here).await?, &cwd)?;

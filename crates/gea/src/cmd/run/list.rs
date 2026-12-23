@@ -56,7 +56,7 @@ impl Filter {
             Some(w) => Some(workflow::resolve_file(api, slug, w, None).await?.name),
             None => None,
         };
-        let git = resolve::checkout_is_of(rt, ctx).await.then(|| rt.git());
+        let git = resolve::checkout_is_of(rt, ctx).await?.then(|| rt.git());
         let head_sha = match &args.commit {
             Some(rev) => Some(target::revision(git, api, slug, rev).await?),
             None => None,
@@ -547,6 +547,39 @@ mod tests {
         assert_eq!(out.trim(), r#"[{"id":9}]"#);
         let runs = testing::calls(&fake, "GET", RUNS);
         assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
+    }
+
+    /// Bug this prevents: a token the server refuses (401) taken for "the server cannot say
+    /// whether this pinned fork is a checkout of its upstream", so the command went on as if all
+    /// were well. A refused token is said; only a 404 or an outage leaves the pin counting.
+    #[test]
+    fn a_refused_token_is_said_rather_than_taken_for_no_answer() {
+        let refused = on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/r",
+            Canned::json(401, r#"{"message":"token is required"}"#),
+        );
+        let fake = Arc::new(on(
+            refused,
+            "GET",
+            RUNS,
+            Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9}]}"#),
+        ));
+        let (result, _) = testing::run_captured(
+            &["run", "list", "--commit", "HEAD", "--json", "id"],
+            Arc::clone(&fake),
+            || {
+                gitea_core::context::git::FakeGit::repo()
+                    .with_branch("feature")
+                    .with_remote("origin", "https://forge.test/me/r.git")
+                    .with_config("remote.origin.gea-resolved", "o/r")
+                    .with_response(gitea_core::context::git::GitOutput::success().with_stdout(SHA))
+            },
+        );
+        let e = result.expect_err("the refused token is said");
+        assert_eq!(e.ctx.status, Some(401), "{e}");
+        assert!(testing::calls(&fake, "GET", RUNS).is_empty());
     }
 
     /// Bug this prevents: `run list --branch feature` printing nothing for a branch whose only

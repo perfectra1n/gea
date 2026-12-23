@@ -29,7 +29,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     let ctx = rt.repo(globals)?;
     let slug = ctx.slug.clone();
     // The checkout's objects only say anything about the checkout's repository.
-    let local = resolve::checkout_is_of(rt, ctx).await.then(|| rt.git());
+    let local = resolve::checkout_is_of(rt, ctx).await?.then(|| rt.git());
     let sha = resolve::expand_sha(local, &api, &slug, &a.sha).await?;
     let pr =
         api.repo().get_commit_pull_request(&slug.owner, &slug.name, sha.as_str()).await.map_err(

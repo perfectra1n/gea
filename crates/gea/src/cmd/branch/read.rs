@@ -136,12 +136,11 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
     let ctx = rt.repo(globals)?;
     let slug = ctx.slug.clone();
     let api = support::api(rt);
+    let here = a.branch.is_none() && resolve::checkout_is_of(rt, ctx).await?;
     let name = match &a.branch {
         Some(b) => b.to_string(),
         // The checkout's branch says something only about the checkout's repository.
-        None if resolve::checkout_is_of(rt, ctx).await => {
-            resolve::current_or_default_branch(rt.git(), &api, &slug).await?
-        }
+        None if here => resolve::current_or_default_branch(rt.git(), &api, &slug).await?,
         None => resolve::default_branch(&api, &slug).await?,
     };
     if a.web {

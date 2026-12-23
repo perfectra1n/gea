@@ -113,7 +113,7 @@ pub async fn list_from(
 /// the checkout matters is decided first, so git that cannot find a repository here fails only
 /// a command that would read it.
 async fn here(rt: &Runtime, ctx: &gitea_core::context::RepoContext) -> Result<Option<Here>> {
-    if !resolve::checkout_is_of(rt, ctx).await || rt.git().git_dir()?.is_none() {
+    if !resolve::checkout_is_of(rt, ctx).await? || rt.git().git_dir()?.is_none() {
         return Ok(None);
     }
     resolve::here(rt.git(), INSTEAD).map(Some)
