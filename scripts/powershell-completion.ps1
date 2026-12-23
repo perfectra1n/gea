@@ -270,7 +270,7 @@ Remove-Job $server -Force -ErrorAction Ignore
 
 # An empty line in gea's answer is no candidate, and the rest are still offered.
 # Registered as a gea on PATH writes it, so the stand-in function below is the gea it calls.
-(gea completion powershell | Out-String) -replace "\`$program = '[^']*'", "`$program = 'gea'" | Invoke-Expression
+(gea completion powershell | Out-String) -replace "(?m)^(\s*)\`$program = .*$", "`$1`$program = 'gea'" | Invoke-Expression
 function global:gea { ''; "fake`thelp" }
 $fake = Complete 'gea x'
 Remove-Item Function:\gea

@@ -204,12 +204,37 @@ fn completer_program() -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// [`POWERSHELL`] calling `program`, quoted as PowerShell reads a single-quoted string. A path
-/// that is gone by the time of a TAB (gea moved, or upgraded elsewhere) falls back to the `gea`
-/// on `PATH`.
+/// [`POWERSHELL`] calling `program`. A path that is gone by the time of a TAB (gea moved, or
+/// upgraded elsewhere) falls back to the `gea` on `PATH`.
+///
+/// The path goes in base64, decoded when the script runs, so nothing in it (a quote of any of
+/// the kinds PowerShell ends a string at, a `$`) can be read as code.
 pub fn powershell_script(program: &str) -> String {
-    let quoted = format!("'{}'", program.replace('\'', "''"));
-    POWERSHELL.replace("$program = 'gea'", &format!("$program = {quoted}"))
+    if program == "gea" {
+        return POWERSHELL.to_owned();
+    }
+    let decoded = format!(
+        "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))",
+        base64(program.as_bytes())
+    );
+    POWERSHELL.replace("$program = 'gea'", &format!("$program = {decoded}"))
+}
+
+/// `bytes` in standard base64, with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// gea's PowerShell registration, in place of clap's, which ran `Invoke-Expression` over the
@@ -594,8 +619,14 @@ mod tests {
     /// on `PATH` completed nothing, or through another version.
     #[test]
     fn the_powershell_script_calls_the_gea_that_wrote_it() {
-        let ps = powershell_script("/opt/my gea's/gea");
-        assert!(ps.contains("$program = '/opt/my gea''s/gea'"), "{ps}");
+        let ps = powershell_script("/opt/my gea’s/gea");
+        // In base64, so no quote in the path (here a curly one) ends a string.
+        let encoded = base64("/opt/my gea’s/gea".as_bytes());
+        assert!(ps.contains(&format!("FromBase64String('{encoded}')")), "{ps}");
+        assert!(!ps.contains("gea’s"), "{ps}");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(base64(b"abcd"), "YWJjZA==");
         assert!(ps.contains("& $program -- gea"), "{ps}");
         assert!(ps.contains("-CommandName gea "), "{ps}");
         // Written by a `gea` found on PATH (the release archives' scripts), it names no path.
