@@ -488,13 +488,15 @@ fn as_sent(path: &str) -> Result<String> {
 /// before anything is sent, and quoted with its credentials masked.
 fn refuse_a_url(endpoint: &str) -> Result<()> {
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
-    // An endpoint written as a URL is read whole, its query included, for an `@` after its
-    // `//`: a password may hold a `?`. An ordinary route's query is sent as typed and never
-    // quoted, so it is not read, even after a `//` in the path (`docs//guide.md?ref=v@2`); a
-    // path holding such an address itself is refused as one.
-    let url = gitea_core::types::written_as_url(gitea_core::types::unwrapped(path));
+    // An endpoint holding an address (a `://` anywhere before the `?`, or written as a URL) is
+    // read whole, its query included, for an `@` after its `//`: a password may hold a `?`
+    // (`repos/https://ada:pa?ss@host/o`). An ordinary route's query is sent as typed and never
+    // quoted, so it is not read, even after a bare `//` in the path (`docs//guide.md?ref=v@2`);
+    // a path holding such an address itself is refused as one.
+    let address = path.contains("://")
+        || gitea_core::types::written_as_url(gitea_core::types::unwrapped(path));
     if gitea_core::types::holds_unreadable_url(path)
-        || url && gitea_core::types::holds_unreadable_url(endpoint)
+        || address && gitea_core::types::holds_unreadable_url(endpoint)
     {
         return Err(usage(
             "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
@@ -773,6 +775,8 @@ mod tests {
             "https://user:my p/ss@forge.test/api/v1/user",
             // A password with a `?` in it, which a path read up to the `?` cuts short.
             "https://user:p?ss@forge.test/api/v1/user",
+            // Such an address after a route, where the path does not start as a URL.
+            "repos/https://ada:pa?ss@forge.test/o",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");
