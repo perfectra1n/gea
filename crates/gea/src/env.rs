@@ -61,7 +61,13 @@ impl<E: Env> Env for CompatEnv<E> {
     }
 
     fn lookup(&self, key: &str) -> Option<EnvValue> {
-        lookup(key, |k| self.0.get(k))
+        lookup(key, |k| {
+            #[cfg(test)]
+            if let Some(v) = testing::value(k) {
+                return Some(v);
+            }
+            self.0.get(k)
+        })
     }
 
     /// The same fall-through as [`CompatEnv::get`]: an empty (or unset) name gives way to its
@@ -227,5 +233,32 @@ mod tests {
         // Outside Actions the name is too generic to trust.
         let laptop = MapEnv::new().with("GITEA_SERVER_URL", "https://ci.example");
         assert_eq!(fallback_host(&laptop), None);
+    }
+}
+
+/// Variables a test sets for its own thread, read before the process's, so one test's
+/// `GEA_REPO` is no other's.
+#[cfg(test)]
+pub mod testing {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SET: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Has `vars` read as set on this thread, until [`clear`].
+    pub fn set(vars: &[(&str, &str)]) {
+        SET.with(|s| {
+            *s.borrow_mut() =
+                vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        });
+    }
+
+    pub fn clear() {
+        SET.with(|s| s.borrow_mut().clear());
+    }
+
+    pub(super) fn value(key: &str) -> Option<String> {
+        SET.with(|s| s.borrow().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
     }
 }

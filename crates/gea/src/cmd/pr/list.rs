@@ -371,6 +371,26 @@ pub(crate) fn table(prs: &[PullRequest], term: &Term) -> String {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: `GEA_REPO=other/repo gea pr list --local` matching this clone's
+    /// branches against another repository's pull requests. A repository the variable names that
+    /// this is no checkout of is refused, exit 2, naming the variable under whichever of its
+    /// names was set.
+    #[test]
+    fn local_refuses_another_repository_the_environment_names() {
+        for var in ["GEA_REPO", "GITEA_CLI_REPO"] {
+            crate::env::testing::set(&[(var, "other/repo")]);
+            let result = crate::cmd::support::testing::run_argv(
+                &["pr", "list", "--local"],
+                std::sync::Arc::new(crate::cmd::support::testing::transport()),
+                crate::cmd::support::testing::checkout,
+            );
+            crate::env::testing::clear();
+            let e = result.expect_err("another repository's");
+            assert_eq!(e.exit_code(), 2, "{var}: {e}");
+            assert!(e.to_string().contains(var), "{var}: {e}");
+        }
+    }
+
     /// Bug this prevents: `pr list --web --sort oldest --no-assignee` opening the default page
     /// as if it were the answer. Gitea's pull request page reads `sort` and `assignee=(none)`,
     /// so both are carried; it has no draft filter, so `--draft` with `--web` is refused.
