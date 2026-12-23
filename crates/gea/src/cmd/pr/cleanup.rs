@@ -768,6 +768,11 @@ pub async fn used_by(
     };
     let (ours, mut theirs) = futures::join!(ours(), walk());
     let unread = theirs.unread_parent.take();
+    // Whether a repository the walk named is this one: by the name typed, or the name read.
+    let read_as: Option<RepoSlug> = theirs.this.full_name.parse().ok();
+    let is_here = |repo: &RepoSlug| {
+        repo.same_repo(slug) || read_as.as_ref().is_some_and(|r| r.same_repo(repo))
+    };
     let mut used = Vec::new();
     // The ids of the pull requests found, to find each once.
     let mut seen: Vec<gitea_core::types::ids::PullRequestId> = Vec::new();
@@ -793,16 +798,18 @@ pub async fn used_by(
     }
     // A pull request found again elsewhere (this repository, or one of the network, reached
     // under another name) is the one already found, the one being cleaned up among them: by its
-    // id, which is the server's whatever the name.
+    // id, which is the server's whatever the name; without one, by its number in the same
+    // repository.
     seen.extend(this.map(|t| t.id));
     for found in &theirs.from {
         let again = if found.id.get() > 0 {
             seen.contains(&found.id)
         } else {
+            let here = is_here(&found.repo);
             used.iter().any(|u| {
                 u.number == found.number
-                    && u.repo.as_ref().is_some_and(|r| r.same_repo(&found.repo))
-            })
+                    && u.repo.as_ref().map_or(here, |r| r.same_repo(&found.repo))
+            }) || (here && this.is_some_and(|t| t.number == found.number))
         };
         if !again {
             seen.push(found.id);
@@ -1268,6 +1275,88 @@ mod tests {
                     .unwrap();
             assert_eq!(!used.is_empty(), kept, "{head} in {repo}");
         }
+    }
+
+    /// Bug this prevents: without ids in the listings, a pull request of `me/old` found again
+    /// under the parent's name for it (`me/new`) was matched only against the other entries
+    /// found elsewhere, so it was listed twice, and the one being cleaned up as another user.
+    /// Without an id, it is matched by its number in this repository.
+    #[tokio::test]
+    async fn a_pull_request_without_an_id_found_under_two_names_is_one() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let open = r#"[{"number":9,"state":"open","head":{"ref":"topic","sha":"abc","repo_id":7,"repo":{"id":7,"full_name":"me/new"}},"base":{"ref":"main","sha":"def","repo_id":7,"repo":{"id":7,"full_name":"me/new"}}},{"number":6,"state":"open","head":{"ref":"topic","sha":"abc","repo_id":7,"repo":{"id":7,"full_name":"me/new"}},"base":{"ref":"main","sha":"def","repo_id":7,"repo":{"id":7,"full_name":"me/new"}}}]"#;
+        let fork = r#"{"id":7,"full_name":"me/new","fork":true,"forks_count":0,"parent":{"id":1,"full_name":"up/proj"}}"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/old",
+            Canned::json(200, fork),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/up/proj",
+            Canned::json(200, r#"{"id":1,"full_name":"up/proj","forks_count":1}"#),
+        );
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/forks", |c| {
+            testing::paged(c, r#"[{"full_name":"me/new","forks_count":0}]"#)
+        });
+        let f =
+            testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", |c| testing::paged(c, "[]"));
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/old/pulls", move |c| {
+            testing::paged(c, open)
+        });
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/new/pulls", move |c| {
+            testing::paged(c, open)
+        });
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr: PullRequest = serde_json::from_str(r#"{"number":9,"state":"closed"}"#).unwrap();
+        let used = used_by(
+            &api,
+            &RepoSlug::new("me", "old"),
+            "topic",
+            Some(&pr),
+            &mut Network::new(false),
+        )
+        .await
+        .unwrap();
+        let said: Vec<String> = used.iter().map(UsedBy::to_string).collect();
+        assert_eq!(said, ["#9 (reopened since: its head again)", "#6 (its head)"]);
+        // And the one being cleaned up, closed, is not found again under the other name.
+        let closed = r#"[{"number":9,"state":"open","head":{"ref":"topic","sha":"abc","repo_id":7,"repo":{"id":7,"full_name":"me/new"}},"base":{"ref":"main","sha":"def","repo_id":7,"repo":{"id":7,"full_name":"me/new"}}}]"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/old",
+            Canned::json(200, fork),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/up/proj",
+            Canned::json(200, r#"{"id":1,"full_name":"up/proj","forks_count":1}"#),
+        );
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/forks", |c| {
+            testing::paged(c, r#"[{"full_name":"me/new","forks_count":0}]"#)
+        });
+        let f =
+            testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", |c| testing::paged(c, "[]"));
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/old/pulls", |c| testing::paged(c, "[]"));
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/new/pulls", move |c| {
+            testing::paged(c, closed)
+        });
+        let api = testing::api(std::sync::Arc::new(f));
+        let used = used_by(
+            &api,
+            &RepoSlug::new("me", "old"),
+            "topic",
+            Some(&pr),
+            &mut Network::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(used.is_empty(), "{:?}", used.iter().map(UsedBy::to_string).collect::<Vec<_>>());
     }
 
     /// Bug this prevents, the other way: the parent's own branch of the same name, the head of a
