@@ -565,11 +565,19 @@ pub fn headline(kind: &ErrorKind) -> String {
         Archived { slug, .. } => {
             format!("{slug} is archived and read-only (HTTP 423)")
         }
-        StateConflict { resource, state, .. } | WorkTreeConflict { resource, state, .. } => {
+        StateConflict { resource, state, .. } => {
             let what = resource.clone().unwrap_or_else(|| "that resource".to_owned());
             match state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => format!("operation unavailable: {what} is {s}"),
                 None => format!("operation unavailable in the current state of {what}"),
+            }
+        }
+        // Nothing was refused: what is in what state, as found.
+        WorkTreeConflict { resource, state, .. } => {
+            let what = resource.clone().unwrap_or_else(|| "the work tree".to_owned());
+            match state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => format!("{what} is {s}"),
+                None => format!("{what} needs a look"),
             }
         }
         ChecksPending { subject, .. } => {
@@ -5272,6 +5280,9 @@ mod tests {
         // "run the command again", for a command that is done. The work tree is where to look.
         assert!(local.contains("git status"), "{local}");
         assert!(!local.contains("repo view") && !local.contains("command again"), "{local}");
+        // Bug this prevents: a work tree's state headed "operation unavailable", as if a request
+        // had been refused. It says what is in what state.
+        assert!(local.starts_with("error: branch main is in conflict\n"), "{local}");
         // Bug this prevents: every state gea built itself with no request behind it (a draft
         // pull request it read, a head that moved) taken for a work tree's, and pointed at
         // `git status`. Only a work tree's says so; the rest are as they were.
