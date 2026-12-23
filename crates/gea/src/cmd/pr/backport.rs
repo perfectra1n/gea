@@ -1933,6 +1933,8 @@ enum Unchecked {
     Unmergeable,
     /// The merge's own tree could not be read.
     NoTree,
+    /// Its parents have no history in common, which `merge-tree` refuses to merge.
+    Unrelated,
 }
 
 impl Unchecked {
@@ -1948,6 +1950,7 @@ impl Unchecked {
                  --unshallow`"
             }
             Self::NoTree => "its own tree could not be read",
+            Self::Unrelated => "its parents share no history, which git will not merge to compare",
         }
     }
 
@@ -1973,7 +1976,16 @@ fn clean_merge(
         Some(0) => {}
         Some(1) => return Ok(Ok(false)),
         Some(129) => return Ok(Err(Unchecked::NoWriteTree)),
-        _ if merged.stderr.contains("unknown option") => return Ok(Err(Unchecked::NoWriteTree)),
+        // An older git takes `--write-tree` for an option it lacks, or for a revision.
+        _ if merged.stderr.contains("unknown option")
+            || (merged.stderr.contains("unknown rev")
+                && merged.stderr.contains("--write-tree")) =>
+        {
+            return Ok(Err(Unchecked::NoWriteTree));
+        }
+        _ if merged.stderr.contains("unrelated histories") => {
+            return Ok(Err(Unchecked::Unrelated));
+        }
         _ => return Ok(Err(Unchecked::Unmergeable)),
     }
     let Some(tree) = merged.stdout.lines().next().map(str::trim).filter(|t| !t.is_empty()) else {
@@ -2392,6 +2404,24 @@ mod tests {
         let said = refuse_merges_of_their_own(&unknown, "a..b").expect_err("unchecked").to_string();
         assert!(said.contains("merge main (this git has no `merge-tree --write-tree`"), "{said}");
         assert!(!said.contains("--unshallow") && said.contains("make them checkable"), "{said}");
+        // Bug this prevents: an older git reading `--write-tree` as a revision (exit 128) told
+        // to fetch with `--unshallow`, and parents with no history in common the same.
+        let as_a_rev = FakeGit::repo()
+            .with_version("git version custom")
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(128, "fatal: unknown rev --write-tree"))
+            .with_response(out("merge main"));
+        let said =
+            refuse_merges_of_their_own(&as_a_rev, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("merge main (this git has no `merge-tree --write-tree`"), "{said}");
+        let unrelated = FakeGit::repo()
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(128, "fatal: refusing to merge unrelated histories"))
+            .with_response(out("merge main"));
+        let said =
+            refuse_merges_of_their_own(&unrelated, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("merge main (its parents share no history"), "{said}");
+        assert!(!said.contains("--unshallow") && !said.contains("make them checkable"), "{said}");
     }
 
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
