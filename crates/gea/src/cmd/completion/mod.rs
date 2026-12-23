@@ -689,13 +689,6 @@ mod tests {
         assert!(script(Shell::Zsh, true).contains("_CLAP_COMPLETE_INDEX"));
     }
 
-    /// **Security.** Bug this prevents: clap's PowerShell script running `Invoke-Expression`
-    /// over the line typed so far, so a TAB ran what was on it (`… > keep.txt --we<TAB>`
-    /// truncated keep.txt, a `$(…)` was evaluated), and a TAB inside an open quote threw before
-    /// `GEA_COMPLETE` was put back, leaving every later `gea` in that session printing the
-    /// script. gea's own script takes the words from the parsed command's elements as text,
-    /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
-    /// evaluates the line.
     /// Bug this prevents: the PowerShell script calling whichever `gea` is on `PATH` (or none),
     /// rather than the gea that wrote it, as clap's script does: a gea run from a directory not
     /// on `PATH` completed nothing, or through another version.
@@ -749,6 +742,13 @@ mod tests {
         }
     }
 
+    /// **Security.** Bug this prevents: clap's PowerShell script running `Invoke-Expression`
+    /// over the line typed so far, so a TAB ran what was on it (`… > keep.txt --we<TAB>`
+    /// truncated keep.txt, a `$(…)` was evaluated), and a TAB inside an open quote threw before
+    /// `GEA_COMPLETE` was put back, leaving every later `gea` in that session printing the
+    /// script. gea's own script takes the words from the parsed command's elements as text,
+    /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
+    /// evaluates the line.
     #[test]
     fn no_completion_script_evaluates_the_line() {
         let ps = script(Shell::PowerShell, true);
