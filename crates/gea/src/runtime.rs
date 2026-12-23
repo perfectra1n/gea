@@ -103,6 +103,9 @@ pub struct Runtime {
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
     /// on a command that needs no repository, and that must not fail the command.
     repo: OnceCell<RepoContext>,
+    /// When the host is only a guess, the checkout's remote being on several saved instances, as
+    /// [`locate`] found choosing it ([`Runtime::refuse_a_guessed_host`]).
+    tied: Option<Tied>,
     /// What [`Runtime::inspect`] would have warned about, building it and since (the client's
     /// warnings as it carries on), kept for [`Runtime::take_warnings`] instead of printed.
     /// Always empty for [`Runtime::new`], which prints them.
@@ -205,6 +208,41 @@ pub struct Selection {
     pub host: HostKey,
     pub source: HostSource,
     pub repo: Option<RepoContext>,
+    /// When the host is only a guess because the checkout's remote may be on either of several
+    /// saved instances: what resolution found, kept so a refusal need not resolve again.
+    pub tied: Option<Tied>,
+}
+
+/// A checkout whose remote may be on either of several saved instances, as resolution found it
+/// ([`ErrorKind::RemoteOnSeveralHosts`]).
+#[derive(Debug, Clone)]
+pub struct Tied {
+    pub remote: String,
+    pub endpoint: String,
+    pub hosts: Vec<String>,
+}
+
+impl Tied {
+    /// What `e` says, when it is that refusal.
+    fn of(e: &Error) -> Option<Self> {
+        match e.kind() {
+            ErrorKind::RemoteOnSeveralHosts { remote, endpoint, hosts } => Some(Self {
+                remote: remote.clone(),
+                endpoint: endpoint.clone(),
+                hosts: hosts.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The refusal again, for a command about to send something to the guessed host.
+    fn refusal(&self) -> Error {
+        Error::new(ErrorKind::RemoteOnSeveralHosts {
+            remote: self.remote.clone(),
+            endpoint: self.endpoint.clone(),
+            hosts: self.hosts.clone(),
+        })
+    }
 }
 
 /// The credential a runtime's client sends, described: its kind and where it was found, never
@@ -288,7 +326,7 @@ impl Runtime {
     pub fn deciding_for_itself(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(seam);
+            return testing::runtime(seam, globals);
         }
         Self::build(globals, Self::stage(globals)?, Mode::Command)
     }
@@ -305,7 +343,7 @@ impl Runtime {
         crate::session::begin_inspect();
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(seam);
+            return testing::runtime(seam, globals);
         }
         Self::build(globals, Self::stage(globals)?, Mode::Inspect(how))
     }
@@ -324,7 +362,7 @@ impl Runtime {
         if let Some(seam) = testing::installed() {
             let staged = testing::staged()?;
             return match gate(&staged) {
-                true => testing::runtime(seam).map(Some),
+                true => testing::runtime(seam, globals).map(Some),
                 false => Ok(None),
             };
         }
@@ -504,7 +542,7 @@ impl Runtime {
         spell_hosts(&hosts);
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
-        let Selection { source, repo: resolved, .. } = selection;
+        let Selection { source, repo: resolved, tied, .. } = selection;
         let rt = Self {
             config,
             hosts,
@@ -521,6 +559,7 @@ impl Runtime {
             connection: conn,
             trusted,
             repo: seeded(resolved),
+            tied,
             warnings: kept,
         };
 
@@ -698,14 +737,12 @@ impl Runtime {
     /// instances ([`ErrorKind::RemoteOnSeveralHosts`]), of which this is only the active one. The
     /// commands that take a path (`api`, `raw`, `web`) ask it of every request but the few that
     /// name nobody's data (`crate::api::names_nobody`).
-    pub fn refuse_a_guessed_host(&self, globals: &GlobalOpts) -> Result<()> {
+    pub fn refuse_a_guessed_host(&self, _globals: &GlobalOpts) -> Result<()> {
         if matches!(self.source, HostSource::Flag | HostSource::Env(_)) {
             return Ok(());
         }
-        match self.repo(globals) {
-            Err(e) if matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }) => Err(e),
-            _ => Ok(()),
-        }
+        // As choosing the host found it: no resolution again.
+        self.tied.as_ref().map_or(Ok(()), |tied| Err(tied.refusal()))
     }
 
     /// This runtime's host, for a repository given with `named` as its host (or none): refused,
@@ -1166,13 +1203,14 @@ pub fn locate(
     // environment's token is for it; nothing else here names a host to adopt.
     if let Some(source) = named_explicitly(globals, env) {
         let host = resolve_host(globals.host.as_deref(), hosts, env)?;
-        return Ok(Selection { host, source, repo: None });
+        return Ok(Selection { host, source, repo: None, tied: None });
     }
     match resolve_repo(&resolve_options(globals), hosts, git, env) {
         Ok(ctx) => Ok(Selection {
             host: ctx.host.clone(),
             source: HostSource::Repo(ctx.source.clone()),
             repo: Some(ctx),
+            tied: None,
         }),
         // No repository here: not a work tree, a remote on a host `hosts.toml` does not know, or
         // two equally plausible remotes. None of those is fatal — `gea api user` and `gea repo
@@ -1187,9 +1225,9 @@ pub fn locate(
         // http is the exception: falling back to the saved host would reach that very instance
         // in the clear, so the refusal stands.
         Err(e) if Hosts::is_plain_http_refusal(&e) => Err(e),
-        Err(_) => {
+        Err(e) => {
             let (host, source) = saved_host(hosts, env)?;
-            Ok(Selection { host, source, repo: None })
+            Ok(Selection { host, source, repo: None, tied: Tied::of(&e) })
         }
     }
 }
@@ -1785,11 +1823,11 @@ pub mod testing {
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let selection = Selection { host, source: HostSource::Active, repo: None };
+        let selection = Selection { host, source: HostSource::Active, repo: None, tied: None };
         Ok(Staged { config, hosts, selection, warnings: Vec::new(), resolver: GitCli::default() })
     }
 
-    pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
+    pub(super) fn runtime(seam: Seam, globals: &GlobalOpts) -> Result<Runtime> {
         count_built(&seam.transport);
         let (config, hosts) = config()?;
         let host =
@@ -1806,6 +1844,11 @@ pub mod testing {
                 .probe_404(false)
                 .build()?;
         let git = guarded(GitCli::default(), None);
+        // As `locate` finds it for a real runtime: from resolving the repository, once.
+        let tied = resolve_repo(&resolve_options(globals), &hosts, git.as_ref(), SYS_ENV)
+            .err()
+            .as_ref()
+            .and_then(Tied::of);
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let credential =
@@ -1829,6 +1872,7 @@ pub mod testing {
             connection: Connection::default(),
             trusted: TrustedRoots::default(),
             repo: OnceCell::new(),
+            tied,
         })
     }
 }
@@ -2214,6 +2258,37 @@ mod tests {
         assert!(taken[0].headline.contains("redirects to https://git.example.org"), "{taken:?}");
         assert!(taken[0].remedy.is_some());
         assert!(kept.take().is_empty(), "handed over once");
+    }
+
+    /// Bug this prevents: every refusal of a guessed host resolving the repository again, a
+    /// handful of git runs each time, to learn what choosing the host had already found: that
+    /// the checkout's remote is on several saved instances. `locate` keeps it; `--host`, or a
+    /// pin that settles the checkout, leaves none.
+    #[test]
+    fn locate_keeps_a_remote_on_several_instances() {
+        use gitea_core::config::MapEnv;
+        use gitea_core::context::git::FakeGit;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "active = \"h.example:3000\"\n[[hosts]]\nname = \"h.example:3000\"\n\
+             url = \"https://h.example:3000\"\n[[hosts]]\nname = \"h.example:4000\"\n\
+             url = \"https://h.example:4000\"\n",
+        )
+        .unwrap();
+        let tied = FakeGit::repo().with_remote("origin", "git@h.example:o/r.git");
+        let none = GlobalOpts::default();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let found = locate(&none, &mut hosts, &tied, &MapEnv::new()).unwrap();
+        let on = found.tied.expect("a remote on several instances").hosts;
+        assert_eq!(on, ["h.example:3000", "h.example:4000"]);
+        let flag = GlobalOpts { host: Some("h.example:4000".into()), ..GlobalOpts::default() };
+        assert!(locate(&flag, &mut hosts, &tied, &MapEnv::new()).unwrap().tied.is_none());
+        let pinned = FakeGit::repo()
+            .with_remote("origin", "git@h.example:o/r.git")
+            .with_config("remote.origin.gea-resolved", "h.example:4000/o/r");
+        assert!(locate(&none, &mut hosts, &pinned, &MapEnv::new()).unwrap().tied.is_none());
     }
 
     /// `locate` says why it chose its host, for each of the places a host can come from.
