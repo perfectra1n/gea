@@ -2112,3 +2112,28 @@ fn a_login_at_an_http_address_in_capitals_sends_no_token_over_http() {
         assert!(!head.contains("sekrit-token"), "the token crossed plain http:\n{head}");
     }
 }
+
+/// Bug this prevents: a new `http://` address that moves to an https address another entry is
+/// saved at saved a second time, under a second name.
+#[test]
+fn a_new_host_that_moves_onto_a_saved_one_is_not_saved_twice() {
+    let (addr, _) = moved_to_https();
+    let dir = tmp();
+    write_hosts_toml(
+        dir.path(),
+        &format!(
+            "[[hosts]]\nname = \"box\"\nurl = \"https://{addr}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"b\"\n"
+        ),
+    );
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
+        .write_stdin("t\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("box"), "{stderr}");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert_eq!(saved.matches("[[hosts]]").count(), 1, "{saved}");
+}

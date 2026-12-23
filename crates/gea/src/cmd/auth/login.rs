@@ -501,6 +501,15 @@ fn move_to_https(
     args: &Args,
 ) -> Result<(HostKey, Vec<InstanceKey>)> {
     if new {
+        // An address another entry is saved at is that entry, not a second one.
+        if let Some(other) = setup.hosts.saved_at(https, key) {
+            let other = other.name.clone();
+            // raw on purpose: the names hosts.toml saves, which the user gave
+            return Err(support::usage(format!(
+                "{key} moves to {https}, where the saved host {other} is: log in to {other} \
+                 instead (`gea auth login --host {other}`)"
+            )));
+        }
         setup.hosts.remove_host(key);
         let moved = setup.hosts.add_host(https)?.name.clone();
         let cleared = apply_settings(setup, &moved, args)?;
