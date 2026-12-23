@@ -1118,6 +1118,8 @@ async fn edit(
 
     let index = found.index();
     let patched_nothing = body.is_empty();
+    // The fields sent, to tell what was applied once the answer shows what was ignored.
+    let sent_keys: Vec<String> = body.keys().cloned().collect();
     let (mut updated, what) = if patched_nothing {
         (found.pr.clone(), format!("pull request #{this} was found"))
     } else {
@@ -1175,8 +1177,18 @@ async fn edit(
     let milestone = sent_milestone.filter(|id| *id != 0 || (cleared && read_again));
     let before = found.pr.milestone.as_ref().map_or(0, |m| m.id.get());
     let sent = sent_fields(args, sent_assignees.as_deref(), (milestone, Some(before)));
-    sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
-    let changed = !patched_nothing || steps.did_any();
+    let ignored =
+        sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
+    // What was applied: the fields sent but those the answer shows ignored, or a step.
+    let applied = sent_keys.iter().any(|key| match key.as_str() {
+        "assignees" => !ignored.assignees,
+        "milestone" => !ignored.milestone,
+        _ => true,
+    });
+    let changed = applied || steps.did_any();
+    if !changed {
+        steps.retitle(format!("pull request #{this} was found"));
+    }
     Ok((updated, notes, steps, changed))
 }
 
@@ -1915,6 +1927,24 @@ mod tests {
         };
         let sent = serde_json::to_value(&model).expect("serialisable");
         assert_eq!(sent, serde_json::json!({"title": "new title"}));
+    }
+
+    /// Bug this prevents: "Updated pull request #5" over an edit whose every field the server
+    /// ignored (an author without write access, only `--add-assignee` sent): nothing was
+    /// applied, so it is found, as it was, and the command fails naming the flag.
+    #[test]
+    fn an_edit_whose_every_field_the_server_ignored_says_found() {
+        use crate::cmd::support::testing;
+
+        let fake = closable();
+        let argv = ["pr", "edit", "5", "--add-assignee", "alice", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        let gitea_core::ErrorKind::PartlyDone { what, failed, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        // Said as the note's verb is: "Found #5", from the same judgement.
+        assert_eq!(what, "pull request #5 was found");
+        assert!(failed[0].0.contains("--add-assignee"), "{failed:?}");
     }
 
     /// Bug this prevents: `--add-label bug --remove-label bug` meaning "add" here and "remove"

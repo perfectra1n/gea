@@ -203,6 +203,15 @@ impl IssuePatch {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The patch as applied: without the fields the answer showed `ignored`.
+    pub fn without(&self, ignored: Ignored) -> Self {
+        Self {
+            assignees: self.assignees.clone().filter(|_| !ignored.assignees),
+            milestone: self.milestone.filter(|_| !ignored.milestone),
+            ..self.clone()
+        }
+    }
 }
 
 /// A partial `PATCH /repos/{o}/{r}/milestones/{id}` body.
@@ -517,8 +526,17 @@ pub struct Asked<'a> {
     pub labels: Option<(&'a [i64], &'static str)>,
 }
 
+/// The fields of a create or `PATCH` whose answer does not carry them as sent:
+/// [`Asked::ignored`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ignored {
+    pub assignees: bool,
+    pub milestone: bool,
+    pub labels: bool,
+}
+
 impl Asked<'_> {
-    /// The flags among these whose field the answer does not carry as sent.
+    /// The fields among these the answer does not carry as sent.
     ///
     /// Gitea answers a create or an edit by an issue's own author who may not write to the
     /// repository with a success, having skipped the assignees, the milestone and (on a create)
@@ -529,33 +547,37 @@ impl Asked<'_> {
         assignees: &[gitea_model::User],
         milestone: Option<&Milestone>,
         labels: &[Label],
-    ) -> Vec<&'static str> {
-        let mut flags = Vec::new();
-        if let Some((sent, flag)) = self.assignees {
+    ) -> Ignored {
+        let assignees = self.assignees.is_some_and(|(sent, _)| {
             let mut want: Vec<String> = sent.iter().map(|l| l.to_lowercase()).collect();
             let mut got: Vec<String> = assignees.iter().map(|u| u.login.to_lowercase()).collect();
             want.sort_unstable();
             want.dedup();
             got.sort_unstable();
             got.dedup();
-            if want != got {
-                flags.push(flag);
-            }
-        }
-        if let Some((sent, flag)) = self.milestone
-            && milestone.map_or(0, |m| m.id.get()) != sent
-            && self.moved_by_another(milestone).is_none()
-        {
-            flags.push(flag);
-        }
+            want != got
+        });
+        let moved = self.moved_by_another(milestone).is_some();
+        let milestone = self
+            .milestone
+            .is_some_and(|(sent, _)| milestone.map_or(0, |m| m.id.get()) != sent && !moved);
         // None of them, not some: of two exclusive labels of one scope Gitea keeps one.
-        if let Some((sent, flag)) = self.labels
-            && !sent.is_empty()
-            && sent.iter().all(|id| labels.iter().all(|l| l.id.get() != *id))
-        {
-            flags.push(flag);
-        }
-        flags
+        let labels = self.labels.is_some_and(|(sent, _)| {
+            !sent.is_empty() && sent.iter().all(|id| labels.iter().all(|l| l.id.get() != *id))
+        });
+        Ignored { assignees, milestone, labels }
+    }
+
+    /// The flags that asked for the fields `ignored`, in the order of the fields.
+    fn flags(&self, ignored: Ignored) -> Vec<&'static str> {
+        [
+            self.assignees.map(|(_, f)| f).filter(|_| ignored.assignees),
+            self.milestone.map(|(_, f)| f).filter(|_| ignored.milestone),
+            self.labels.map(|(_, f)| f).filter(|_| ignored.labels),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// The answer in a milestone that is neither the one asked for nor the one it was in: so
@@ -572,20 +594,22 @@ impl Asked<'_> {
         })
     }
 
-    /// Record in `steps` the flags the answer shows were ignored, if any.
+    /// Record in `steps` the flags the answer shows were ignored, if any, and answer which
+    /// fields they were: what the write did not apply.
     pub fn check(
         &self,
         steps: &mut follow_ups::FollowUps,
         assignees: &[gitea_model::User],
         milestone: Option<&Milestone>,
         labels: &[Label],
-    ) {
+    ) -> Ignored {
         if let Some(moved) = self.moved_by_another(milestone) {
             steps.ignored("change the milestone".to_owned(), &moved);
         }
-        let flags = self.ignored(assignees, milestone, labels);
+        let ignored = self.ignored(assignees, milestone, labels);
+        let flags = self.flags(ignored);
         if flags.is_empty() {
-            return;
+            return ignored;
         }
         let flags = flags.join(", ");
         steps.ignored(
@@ -594,6 +618,7 @@ impl Asked<'_> {
                 "the server ignored {flags}: setting them needs write access to the repository"
             ),
         );
+        ignored
     }
 }
 

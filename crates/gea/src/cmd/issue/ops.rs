@@ -1069,7 +1069,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
         milestone_before: before_milestone,
         labels: None,
     };
-    asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
+    let ignored =
+        asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
         let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
@@ -1087,7 +1088,11 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
             Err(e) => steps.fail(format!("read issue #{n} again to show it"), e)?,
         }
     }
-    let changed = !patch.is_empty() || steps.did_any();
+    // What was applied: the patch but the fields the answer shows ignored, or a step.
+    let changed = !patch.without(ignored).is_empty() || steps.did_any();
+    if !changed {
+        steps.retitle(format!("issue #{n} was found"));
+    }
     Ok((issue, notes, steps, changed))
 }
 
@@ -2830,7 +2835,8 @@ mod tests {
     /// Bug this prevents: an issue's author without write access told "Updated" when Gitea
     /// answered the edit with a success having skipped the assignees. The answer is compared
     /// with what was sent, and a field it does not carry fails the command, naming the flag; a
-    /// milestone cleared and answered as none is no such field.
+    /// milestone already none is not sent. With nothing else sent, nothing was applied: the
+    /// issue is found, as it was, not updated.
     #[test]
     fn an_edit_whose_assignees_the_server_ignored_fails_naming_the_flag() {
         let fake = writable();
@@ -2839,11 +2845,18 @@ mod tests {
         let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
         let e = result.unwrap_err();
         let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
-        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(what, "issue #1 was found");
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0].0, "apply --add-assignee");
         assert!(failed[0].1.reason.contains("needs write access to the repository"), "{failed:?}");
-        assert!(out.contains("#1"), "the issue is still shown: {out}");
+        assert!(out.contains("Found issue #1") && !out.contains("Updated"), "{out}");
+        // With a title that went through, it was updated all the same.
+        let argv = ["issue", "edit", "1", "--add-assignee", "alice", "--title", "new", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, writable(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was updated");
+        assert!(out.contains("Updated issue #1"), "{out}");
     }
 
     /// The same for a create: an author without write access gets the issue, without its
