@@ -1299,6 +1299,18 @@ mod tests {
         other: Option<(&str, &str)>,
         repo: gitea_core::http::transport::Canned,
     ) -> gitea_core::http::FakeTransport {
+        closable_routed(tip, other, move |_| repo.clone())
+    }
+
+    /// [`closable_answering`], with each `GET /repos/o/r` answered by `repo` as it is asked.
+    fn closable_routed(
+        tip: Option<&str>,
+        other: Option<(&str, &str)>,
+        repo: impl Fn(&gitea_core::http::transport::RecordedCall) -> gitea_core::http::transport::Canned
+        + Send
+        + Sync
+        + 'static,
+    ) -> gitea_core::http::FakeTransport {
         use gitea_core::http::transport::Canned;
 
         use crate::cmd::support::testing;
@@ -1349,7 +1361,7 @@ mod tests {
             let pull_ref = format!("/api/v1/repos/o/r/git/refs/pull/{n}/head");
             fake = testing::on(fake, "GET", &pull_ref, Canned::json(200, frozen));
         }
-        testing::on(fake, "GET", "/api/v1/repos/o/r", repo)
+        testing::on_fn(fake, "GET", "/api/v1/repos/o/r", repo)
     }
 
     /// Decision #29: `pr close 5 6` closes both, one `PATCH` each, as `pr reopen 9 10` reopens.
@@ -1700,6 +1712,44 @@ mod tests {
         // Read again for the second: it may answer now.
         let reads = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/o/r");
         assert_eq!(reads.len(), 2);
+    }
+
+    /// Bug this prevents: a walk made again, after `o/r` could not be read for the first pull
+    /// request from `b9`, saying nothing of what it did not look into, as the first walk's
+    /// (empty) notes had been said. Each walk's notes are said once.
+    #[test]
+    fn a_walk_made_again_says_what_it_did_not_look_into() {
+        use gitea_core::http::transport::Canned;
+
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let fake = closable_routed(Some("abc"), None, move |_| {
+            match reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Canned::json(500, r#"{"message":"boom"}"#),
+                _ => Canned::json(200, r#"{"full_name":"o/r","fork":false,"forks_count":1}"#),
+            }
+        });
+        let fake = crate::cmd::support::testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/forks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let api = crate::cmd::support::testing::api(std::sync::Arc::new(fake));
+        let pr = |n: i64| -> PullRequest {
+            serde_json::from_str(&format!(
+                r#"{{"id":{n}0,"number":{n},"head":{{"ref":"b9","sha":"abc","repo":{{"full_name":"o/r"}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let slug = RepoSlug::new("o", "r");
+        let mut walked = Walked::default();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let first = rt.block_on(kept(&api, &slug, &pr(9), "b9", (Since::JustClosed, &mut walked)));
+        assert!(first.0.is_some_and(|w| w.contains("could not be read")));
+        let second =
+            rt.block_on(kept(&api, &slug, &pr(10), "b9", (Since::JustClosed, &mut walked)));
+        let notes = second.1.expect("the second walk's notes");
+        assert!(notes.debug_note.is_some_and(|n| n.contains("the forks of o/r")));
     }
 
     /// A network larger than the walk reads is not guessed at: the branch is kept, saying why.

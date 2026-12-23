@@ -580,8 +580,6 @@ pub struct Network {
     /// `--debug`: say what was not looked into even for a repository that is no fork.
     pub debug: bool,
     found: Option<super::state::Elsewhere>,
-    /// Whether [`Network::untold`] gave its notes already.
-    told: bool,
 }
 
 impl Network {
@@ -589,15 +587,12 @@ impl Network {
         Self { debug, ..Self::default() }
     }
 
-    /// What the walk did not look into, the first time it is asked after the walk; `None` after
-    /// that, so it is said once.
+    /// What the last walk did not look into, the first time it is asked after that walk; `None`
+    /// after that, or when there is nothing to say, so each walk's notes are said once (a
+    /// refresh of the parents has none of its own; a walk made again has).
     pub(super) fn untold(&mut self) -> Option<super::state::Notes> {
-        if self.told {
-            return None;
-        }
         let notes = std::mem::take(&mut self.found.as_mut()?.notes);
-        self.told = true;
-        Some(notes)
+        (notes != super::state::Notes::default()).then_some(notes)
     }
 
     /// Say [`Network::untold`] with `say`, its `--debug` note too under `--debug`.
