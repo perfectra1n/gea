@@ -151,7 +151,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = Command::new(gea_itest::gea_bin());
+    let mut cmd = gea_testenv::command(gea_itest::gea_bin());
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in inst.child_env() {
         cmd.env(k, v);

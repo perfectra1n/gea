@@ -13,7 +13,7 @@ use predicates::str::contains;
 /// including the compatibility names, which would otherwise leak a developer's (or a Gitea
 /// Actions runner's) setup into the test.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir).env("GEA_CREDENTIAL_STORE", "env");
@@ -454,14 +454,14 @@ fn asks_for_a_password() -> String {
 #[cfg(unix)]
 #[test]
 fn no_input_stops_git_asking_for_a_password() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let marker = dir.path().join("asked");
     let askpass = dir.path().join("askpass.sh");
-    std::fs::write(&askpass, format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()))
-        .unwrap();
-    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gea_testenv::write_program(
+        &askpass,
+        format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()),
+    );
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     for how in ["GIT_ASKPASS", "SSH_ASKPASS", "core.askPass"] {
@@ -507,14 +507,14 @@ fn no_input_stops_git_asking_for_a_password() {
 #[cfg(unix)]
 #[test]
 fn a_piped_gea_leaves_git_its_askpass_program() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let marker = dir.path().join("asked");
     let askpass = dir.path().join("askpass.sh");
-    std::fs::write(&askpass, format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()))
-        .unwrap();
-    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gea_testenv::write_program(
+        &askpass,
+        format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()),
+    );
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     let out = cmd(dir.path())
@@ -547,12 +547,11 @@ fn a_piped_gea_leaves_git_its_askpass_program() {
 #[cfg(unix)]
 #[test]
 fn no_input_has_ssh_ask_an_askpass_that_answers_no() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let log = dir.path().join("asked");
     let ssh = dir.path().join("ssh");
-    std::fs::write(
+    gea_testenv::write_program(
         &ssh,
         format!(
             "#!/bin/sh\nif [ \"$SSH_ASKPASS_REQUIRE\" = force ] && [ -n \"$SSH_ASKPASS\" ]; then\n  \
@@ -560,9 +559,7 @@ fn no_input_has_ssh_ask_an_askpass_that_answers_no() {
              else echo 'no askpass' >> '{log}'; fi\nexit 255\n",
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     for (flag, want) in [(&["--no-input"][..], "rc=1 out=[]"), (&[], "no askpass")] {
         let _ = std::fs::remove_file(&log);
         let work = tempfile::tempdir().unwrap();
@@ -690,20 +687,17 @@ fn auth_logout_resolves_its_host_as_every_command_does() {
 #[cfg(unix)]
 #[test]
 fn the_refusing_askpass_is_false() {
-    use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
     let log = dir.path().join("env");
     let ssh = dir.path().join("ssh");
-    std::fs::write(
+    gea_testenv::write_program(
         &ssh,
         format!(
             "#!/bin/sh\necho \"$GIT_ASKPASS|$SSH_ASKPASS|$SSH_ASKPASS_REQUIRE\" > '{}'\nexit 255\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let work = tempfile::tempdir().unwrap();
     let _ = cmd(dir.path())
         .env("GEA_HOST", &host)
@@ -1549,7 +1543,7 @@ fn the_credential_helper_answers_from_the_jobs_environment() {
 
     // git itself, through the helper setup-git configured.
     let fill = |host: &str| {
-        let mut git = std::process::Command::new("git");
+        let mut git = gea_testenv::git();
         git.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir.path())
@@ -2181,7 +2175,7 @@ fn api_placeholders_are_filled_from_the_repository_or_refused_by_name() {
 fn a_repository_named_in_the_environment_does_not_follow_gea_into_another_directory() {
     let dir = tmp();
     let git = |at: &std::path::Path, args: &[&str]| {
-        let mut c = std::process::Command::new("git");
+        let mut c = gea_testenv::git();
         for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"] {
             c.env_remove(var);
         }
@@ -2225,7 +2219,7 @@ fn a_repository_named_in_the_environment_does_not_follow_gea_into_another_direct
 fn a_linked_worktrees_repository_does_not_follow_gea_into_another_directory() {
     let dir = tmp();
     let git = |at: &std::path::Path, args: &[&str]| {
-        let mut c = std::process::Command::new("git");
+        let mut c = gea_testenv::git();
         for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"] {
             c.env_remove(var);
         }
@@ -2280,4 +2274,15 @@ fn doctor_reports_a_broken_config_instead_of_failing_before_it() {
     assert!(said.contains("config.toml") && said.contains("not valid TOML"), "{said}");
     // The report's own lines: each check, then the git check doctor always runs.
     assert!(said.contains("\tconfig\t") && said.contains("\tgit\t"), "a report: {said}");
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_linked_worktrees_repository_does_not_follow_gea_into_another_directory",
+        "a_repository_named_in_the_environment_does_not_follow_gea_into_another_directory",
+        "the_credential_helper_answers_from_the_jobs_environment",
+    ]);
 }

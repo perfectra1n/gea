@@ -25,7 +25,7 @@ const PLANTED_TOKEN: &str = "f1cc0nly-planted-token-9d2b7a4e";
 /// `GEA_CREDENTIAL_STORE=file` is not laziness: without it these tests would probe the developer's
 /// login keyring, which is both slow and rude.
 fn cmd(dir: &Path) -> Command {
-    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir)
@@ -1915,7 +1915,7 @@ fn log_in_again_after_the_move(
     let gitconfig = dir.join("gitconfig");
     let file = gitconfig.clone();
     let git = move |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(["config", "--file"])
             .arg(&file)
             .args(args)
@@ -1981,7 +1981,7 @@ fn a_helper_gea_does_not_rewrite_is_said_when_its_host_moves() {
     let included = dir.path().join("included.gitconfig");
     let old = format!("http://localhost:{port}");
     let set = |file: &Path, args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = gea_testenv::git()
             .args(["config", "--file"])
             .arg(file)
             .args(args)
@@ -2051,7 +2051,7 @@ fn a_host_moved_to_https_by_name_takes_its_git_entries_along() {
         );
         let gitconfig = dir.path().join("gitconfig");
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = gea_testenv::git()
                 .args(["config", "--file"])
                 .arg(&gitconfig)
                 .args(args)
@@ -2167,7 +2167,7 @@ fn relogin_after_the_move(dir: &Path, port: u16, env: &[(&str, std::path::PathBu
 
 /// `git config --file file args…`, its stdout.
 fn git_file(file: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
+    let out = gea_testenv::git()
         .args(["config", "--file"])
         .arg(file)
         .args(args)
@@ -2253,4 +2253,20 @@ fn a_section_for_the_new_address_is_found_however_spelled_and_not_doubled() {
     // Nothing renamed after it, with its reset.
     assert_eq!(git_file(&file, &["--get-all", &new]), "", "{stderr}");
     assert_eq!(git_file(&file, &["--get-all", &old]).matches("gea").count(), 0, "{stderr}");
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_helper_gea_does_not_rewrite_is_said_when_its_host_moves",
+        "a_helper_in_gits_xdg_file_is_moved_in_that_file",
+        "a_host_moved_to_https_by_name_takes_its_git_entries_along",
+        "a_moved_helper_does_not_turn_off_one_already_set_for_the_new_address",
+        "a_saved_host_that_moved_to_https_says_its_client_key_was_cleared",
+        "a_saved_host_that_moved_to_https_takes_its_git_entries_along",
+        "a_section_for_the_new_address_is_found_however_spelled_and_not_doubled",
+        "setting_ca_file_says_git_trusts_it_alone",
+    ]);
 }

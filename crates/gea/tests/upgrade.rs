@@ -207,7 +207,7 @@ impl Sandbox {
     /// Run `program` — the copy, or a symlink to it — with nothing inherited from the developer's
     /// environment and a credential planted in every variable that could carry one.
     fn run_as(&self, program: &Path, stub: &Stub, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(program);
+        let mut cmd = gea_testenv::command(program);
         cmd.args(args)
             .current_dir(&self.root)
             .env_clear()
@@ -326,7 +326,8 @@ fn upgrade_replaces_the_running_binary_with_the_released_one() {
     assert!(text(&out.stderr).contains("release URLs are overridden"), "{}", text(&out.stderr));
 
     // And it is now the new version, for real: run what is at the path.
-    let version = output_of(Command::new(&sandbox.exe).current_dir(&sandbox.root).arg("--version"));
+    let version =
+        output_of(gea_testenv::command(&sandbox.exe).current_dir(&sandbox.root).arg("--version"));
     assert_eq!(text(&version.stdout).trim(), format!("gea {NEW} (Gitea API 0.0.0)"));
 }
 

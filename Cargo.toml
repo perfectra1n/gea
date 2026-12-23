@@ -7,6 +7,7 @@ members = [
     "crates/gea-raw",
     "crates/gea",
     "crates/gea-itest",
+    "crates/gea-testenv",
     "crates/xtask",
 ]
 
@@ -23,6 +24,7 @@ gitea-core = { version = "0.1.0", path = "crates/gitea-core" }
 gitea-model = { version = "0.1.0", path = "crates/gitea-model" }
 gitea-client = { version = "0.1.0", path = "crates/gitea-client" }
 gea-raw = { version = "0.1.0", path = "crates/gea-raw" }
+gea-testenv = { version = "0.1.0", path = "crates/gea-testenv" }
 
 # --- serde / data ---
 serde = { version = "1", features = ["derive"] }

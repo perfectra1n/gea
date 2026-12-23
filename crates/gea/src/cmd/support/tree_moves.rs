@@ -581,7 +581,7 @@ mod tests {
     }
 
     fn sh_in(root: &std::path::Path, args: &[&str]) -> String {
-        let mut git = std::process::Command::new("git");
+        let mut git = gea_testenv::git();
         gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
         let out = git
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -602,12 +602,10 @@ mod tests {
         use gitea_core::context::git::{Checkout, GitCli};
         let (repo, main, topic) = topic_ahead();
         let hook = repo.path().join(".git/hooks/post-checkout");
-        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        gea_testenv::write_program(&hook, "#!/bin/sh\nexit 1\n");
+        #[cfg(not(unix))]
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         let git = GitCli::in_dir(repo.path());
         let kept = set_aside(&git, "topic", &topic, &main).unwrap();
         let to = Checkout::new_branch("topic").from_point(&main).forced(true);
@@ -717,7 +715,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| -> String {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -760,7 +758,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| -> String {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")

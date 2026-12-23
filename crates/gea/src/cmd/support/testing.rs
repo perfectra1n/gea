@@ -546,3 +546,20 @@ pub(super) fn aside(message: &str) -> bool {
         None => false,
     })
 }
+
+/// The unit tests that run a real git, run with git's repository variables set, as
+/// `git rebase --exec` and a hook set them. Bug this prevents: they changed the repository the
+/// variables name. They run gea's own git in process, which keeps the settings a `git -c` hands
+/// on, as git does: only the variables that name the repository are set.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    gea_testenv::assert_tests_leave_the_callers_repository_location_alone(&[
+        "cmd::auth::setup_git::tests::",
+        "cmd::pr::backport::tests::",
+        "cmd::pr::checkout::tests::",
+        "cmd::pr::cleanup::tests::",
+        "cmd::pr::merge::tests::",
+        "cmd::repo::sync::tests::",
+        "cmd::support::tree_moves::tests::",
+    ]);
+}

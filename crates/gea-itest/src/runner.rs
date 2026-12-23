@@ -398,6 +398,16 @@ fn take_actions_lease() {
 /// has no timeout of its own, from waiting forever on a runner that died.
 pub const JOB_HARD_LIMIT: Duration = Duration::from_secs(11 * 60);
 
+/// How long a test waits for what the server and the runner do on their own once a run's state
+/// has moved: a run created for a push, its job taken up, its logs uploaded, a cancellation or a
+/// rerun carried out, the commit's statuses written. All of it goes through Gitea's queues and
+/// the runner's polling, which a loaded machine runs late; measured at seconds on an idle one.
+///
+/// Not a budget: every wait polls for the condition itself and returns the moment it holds. It
+/// is only the bound at which a server that never gets there fails the test, with what was seen,
+/// rather than leaving `cargo test`, which has no clock of its own, waiting for ever.
+pub const SETTLE_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
 /// Get the [`shared_runner`] for `inst`, or skip the test — the runner's counterpart of
 /// [`instance_or_skip!`](crate::instance_or_skip), with the same contract: the skip is printed on
 /// stdout, and **`GEA_ITEST_REQUIRE` turns it into a panic**, so `cargo xtask itest` cannot go
@@ -648,7 +658,7 @@ mod tests {
         let m = unique_marker("x");
         let line = echo_unseen(&m);
         assert!(!line.contains(&m), "{line}");
-        let out = std::process::Command::new("sh").args(["-c", &line]).output().expect("sh runs");
+        let out = gea_testenv::command("sh").args(["-c", &line]).output().expect("sh runs");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), m);
     }
 }

@@ -674,7 +674,7 @@ mod tests {
         let on = TrustedRoots::for_instance("https://h/sub", tls);
         on.learn_from_clone_url("https://h/.proxy=http://evil/o/n.git", "o/n");
         on.learn_from_clone_url("https://h:3000/sub/o/n.git", "o/n");
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(on.git_args())
@@ -699,7 +699,7 @@ mod tests {
     /// use for `url`.
     #[cfg(unix)]
     fn urlmatch(roots: &TrustedRoots, name: &str, url: &str) -> String {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(roots.git_args())
@@ -902,7 +902,7 @@ mod tests {
             std::fs::write(&user_config, user).expect("a user config");
             let _ = std::fs::remove_file(&asked);
             reached.store(0, Ordering::SeqCst);
-            let out = std::process::Command::new("git")
+            let out = gea_testenv::git()
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", &user_config)
                 .env("HOME", scratch.path())

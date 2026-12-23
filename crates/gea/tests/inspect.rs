@@ -16,7 +16,7 @@ use assert_cmd::Command;
 const PLANTED: &str = "f1cc0nly-planted-token-77c1e0a2";
 
 fn cmd(dir: &Path) -> Command {
-    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir)
@@ -195,7 +195,7 @@ fn checkout(dir: &Path, stub: &Stub) -> std::path::PathBuf {
     let repo = dir.join("checkout");
     std::fs::create_dir_all(&repo).unwrap();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(args)
             .current_dir(&repo)
             .env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
@@ -470,20 +470,26 @@ fn api_completion_disabled_asks_nothing() {
     assert_eq!(text(&out.stdout).trim(), "number", "offline sources still answer");
 }
 
-/// A server that does not answer costs at most the deadline, and what is known locally (the
-/// checkout's own branch) is still offered.
+/// A server that does not answer costs no more than the completion's own request deadline, and
+/// what is known locally (the checkout's own branch) is still offered.
+///
+/// The server answers only long after any run of the completion. The bound is ten times that
+/// deadline: far past anything a loaded machine adds to a run that gives up at the deadline, and
+/// far short of a completion that waits for the server (which the command's own time limit would
+/// cut at thirty seconds).
 #[test]
 fn a_slow_server_yields_offline_candidates_within_the_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start_slow(
         &[("/api/v1/repos/o/r/branches", 200, r#"[{"name":"remote-only"}]"#)],
         &["/api/v1/repos/o/r/branches"],
-        Duration::from_secs(8),
+        // The stub thread dies with the test process.
+        Duration::from_secs(3_600),
     );
     write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
     let repo = checkout(dir.path(), &stub);
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        gea_testenv::git()
             .args(args)
             .current_dir(&repo)
             .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
@@ -493,10 +499,12 @@ fn a_slow_server_yields_offline_candidates_within_the_deadline() {
     };
     git(&["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "x"]);
     git(&["branch", "-M", "local-one"]);
+    let bound = gea::cmd::completion::api::DEADLINE * 10;
     let started = std::time::Instant::now();
     let out = tab(dir.path(), &repo, &["gea", "branch", "view", ""]);
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert!(took < bound, "the completion waited {took:?} for a server that never answered");
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).lines().any(|l| l == "local-one"), "{}", text(&out.stdout));
     assert!(!text(&out.stdout).contains("remote-only"));
     assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
@@ -572,7 +580,7 @@ fn the_release_guard_refuses_a_powershell_script_that_names_a_path() {
         .join("../../scripts/check-dist-completions.sh");
     let gea = assert_cmd::cargo::cargo_bin("gea");
     let write = |program: &std::path::Path, path_var: &std::ffi::OsStr| {
-        let out = std::process::Command::new(program)
+        let out = gea_testenv::command(program)
             .args(["completion", "powershell"])
             .env("PATH", path_var)
             .env("GEA_CONFIG_DIR", dir.path())
@@ -584,7 +592,7 @@ fn the_release_guard_refuses_a_powershell_script_that_names_a_path() {
         file
     };
     let run_guard = |file: &std::path::Path| {
-        std::process::Command::new("sh").arg(&guard).arg(file).status().unwrap().success()
+        gea_testenv::command("sh").arg(&guard).arg(file).status().unwrap().success()
     };
     // Written where PATH has no gea: the script names this binary's path, and is refused.
     let nowhere = std::ffi::OsString::from(dir.path().join("no-bin"));
@@ -719,29 +727,26 @@ fn completion_reads_no_credential_when_it_will_not_ask() {
 #[cfg(unix)]
 #[test]
 fn programs_completion_runs_do_not_inherit_the_request() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::healthy();
     write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
     let repo = checkout(dir.path(), &stub);
     let real_git = String::from_utf8(
-        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+        gea_testenv::command("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
     )
     .unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let seen = dir.path().join("seen");
     let shim = bin.join("git");
-    std::fs::write(
+    gea_testenv::write_program(
         &shim,
         format!(
             "#!/bin/sh\necho \"[${{GEA_COMPLETE-unset}}]\" >> '{}'\nexec '{}' \"$@\"\n",
             seen.display(),
             real_git.trim()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let out = cmd(dir.path())
         .current_dir(&repo)
@@ -772,7 +777,7 @@ COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 ))
 COMP_TYPE=9
 _clap_complete_gea gea "${COMP_WORDS[COMP_CWORD]}" "${COMP_WORDS[COMP_CWORD-1]}"
 printf '%s\n' "${COMPREPLY[@]}""#;
-    let out = std::process::Command::new("bash")
+    let out = gea_testenv::command("bash")
         .args(["--norc", "--noprofile", "-c", script, "bash", line])
         .current_dir(cwd)
         .env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()))
@@ -836,7 +841,7 @@ fn checkout_repositories_on_another_host_carry_it() {
     let second = Stub::healthy();
     write_hosts(dir.path(), &first, &[host_entry(&first, PLANTED), host_entry(&second, PLANTED)]);
     let repo = checkout(dir.path(), &first);
-    let git = std::process::Command::new("git")
+    let git = gea_testenv::git()
         .args(["remote", "add", "upstream", &format!("{}/them/r.git", second.base)])
         .current_dir(&repo)
         .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
@@ -897,4 +902,23 @@ fn an_alias_a_new_command_shadows_is_reported_and_not_expanded() {
     assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
     let found = text(&out.stdout);
     assert!(found.lines().any(|l| l.starts_with("doctor\t") && !l.contains("alias:")), "{found}");
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_slow_request_is_left_behind_at_the_deadline",
+        "a_slow_server_yields_offline_candidates_within_the_deadline",
+        "api_completion_disabled_asks_nothing",
+        "checkout_repositories_on_another_host_carry_it",
+        "completion_keeps_warnings_off_the_prompt",
+        "completion_offers_issue_numbers_and_says_nothing_on_stderr",
+        "completion_reads_no_credential_when_it_will_not_ask",
+        "doctor_and_dry_run_doctor_read_the_same_and_write_nothing",
+        "doctor_with_no_host_says_how_to_log_in",
+        "login_completes_for_the_host_the_command_would_use",
+        "programs_completion_runs_do_not_inherit_the_request",
+    ]);
 }

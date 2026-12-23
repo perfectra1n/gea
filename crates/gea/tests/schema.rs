@@ -5,8 +5,6 @@
 //! table to the answers: a command that lists fields must have a row, and the row must list the
 //! same names in the same order. A row for a command that lists none is a failure too.
 
-use std::process::Command;
-
 /// Every porcelain leaf, as the inventory counts them.
 fn leaves() -> Vec<String> {
     gea::cli::leaf_paths(&gea::cli::command())
@@ -61,7 +59,7 @@ fn required_args(leaf: &str) -> Vec<String> {
 
 /// What `gea <leaf> --json` lists, or `None` when it lists nothing (an error, or no table).
 fn listed(leaf: &str, dir: &std::path::Path) -> Option<Vec<String>> {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_gea"));
+    let mut c = gea_testenv::command(env!("CARGO_BIN_EXE_gea"));
     c.current_dir(dir).env("GEA_CONFIG_DIR", dir).env("GEA_CREDENTIAL_STORE", "env");
     for var in ["GEA_HOST", "GITEA_HOST", "GITEA_INSTANCE_URL", "GEA_TOKEN", "GITEA_TOKEN"] {
         c.env_remove(var);
@@ -111,7 +109,7 @@ fn schema_lists_pr_list_local() {
         }
         let (leaf, flags) = row.split_once(" --").expect("a leaf and its flag");
         assert!(leaves.iter().any(|l| l == leaf), "{row}: {leaf} is not a command");
-        let mut c = Command::new(env!("CARGO_BIN_EXE_gea"));
+        let mut c = gea_testenv::command(env!("CARGO_BIN_EXE_gea"));
         c.current_dir(dir.path()).env("GEA_CONFIG_DIR", dir.path());
         c.args(leaf.split(' ')).arg(format!("--{flags}")).arg("--json");
         let out = c.output().expect("gea runs");

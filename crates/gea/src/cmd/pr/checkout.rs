@@ -844,7 +844,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -877,7 +877,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             git.env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -918,7 +918,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -984,7 +984,7 @@ mod tests {
         let root = repo.path().join("main");
         let other = repo.path().join("other");
         let sh = |dir: &Path, args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(dir));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1029,7 +1029,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1059,7 +1059,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1101,7 +1101,7 @@ mod tests {
         let server = scratch.path().join("server");
         let clone = scratch.path().join("clone");
         let sh = |dir: &Path, args: &[&str]| -> String {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(dir));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1577,7 +1577,7 @@ mod tests {
         // config, a `GIT_DIR` from a hook) and from background maintenance, which could hold a
         // lock the next step needs. A failure prints git's stderr, so it explains itself.
         let sh = |dir: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = gea_testenv::git()
                 .current_dir(dir)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")

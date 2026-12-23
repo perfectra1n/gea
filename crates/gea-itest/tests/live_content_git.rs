@@ -1925,7 +1925,7 @@ fn a_deploy_token_authenticates_git_over_https_to_a_private_repository() {
 
     let (scheme, rest) = inst.base_url.split_once("://").expect("a base URL with a scheme");
     let ls_remote = |auth: &str| {
-        Command::new("git")
+        gea_testenv::git()
             .args(["ls-remote", &format!("{scheme}://{auth}{rest}/{}.git", repo.slug())])
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")

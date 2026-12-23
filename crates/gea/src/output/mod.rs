@@ -1517,7 +1517,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("target", dir.path().join("token")).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = gea_testenv::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "output::tests::a_bare_link_name_resolves_from_the_working_directory",

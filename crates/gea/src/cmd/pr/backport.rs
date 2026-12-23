@@ -2129,7 +2129,7 @@ mod tests {
         let home = scratch.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let sh = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(scratch.path()));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -2142,7 +2142,7 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        let init = std::process::Command::new("git")
+        let init = gea_testenv::git()
             .args(["init", "-q", "--bare", "-b", "main"])
             .arg(&bare)
             .env_remove("GIT_DIR")
@@ -2153,9 +2153,12 @@ mod tests {
         std::fs::write(home.join(".rc"), "x\n").unwrap();
         sh(&["add", ".rc"]);
         sh(&["commit", "-q", "-m", "rc"]);
+        // The common directory too, as a hook is given it: one left in the environment of
+        // whoever runs the tests would otherwise outrank the bare repository's own.
         let git = gitea_core::context::git::GitCli::new()
             .with_inherited_env("GIT_DIR", &bare)
-            .with_inherited_env("GIT_WORK_TREE", &home);
+            .with_inherited_env("GIT_WORK_TREE", &home)
+            .with_inherited_env("GIT_COMMON_DIR", &bare);
         let canonical = |p: &Path| p.canonicalize().unwrap();
         assert_eq!(canonical(&common_dir(&git).expect("found")), canonical(&bare));
     }
@@ -2246,7 +2249,7 @@ mod tests {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let root = scratch.path();
         let sh = |args: &[&str]| -> String {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -2738,7 +2741,7 @@ mod tests {
         let (scratch, git) = real_clone();
         let root = scratch.path();
         let sh = |args: &[&str]| {
-            let mut c = std::process::Command::new("git");
+            let mut c = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(c.current_dir(root));
             let out = c
                 .env("GIT_EDITOR", "true")
@@ -2779,7 +2782,7 @@ mod tests {
         let (scratch, git) = real_clone();
         let root = scratch.path();
         let sh = |args: &[&str]| {
-            let mut c = std::process::Command::new("git");
+            let mut c = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(c.current_dir(root));
             let out = c
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
@@ -3297,7 +3300,7 @@ mod tests {
         use gitea_core::context::git::GitCli;
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let sh = |dir: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = gea_testenv::git()
                 .current_dir(dir)
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
                 .args(args)
@@ -3669,7 +3672,7 @@ mod tests {
     fn real_clone() -> (tempfile::TempDir, gitea_core::context::git::GitCli) {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let sh = |args: &[&str]| {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             let out =
                 gitea_core::context::git::find_repository_from_dir(git.current_dir(scratch.path()))
                     .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
@@ -3694,7 +3697,7 @@ mod tests {
     fn a_worktree_with_work_in_it_is_never_removed() {
         let (scratch, git) = real_clone();
         let sh = |dir: &Path, args: &[&str]| {
-            let mut c = std::process::Command::new("git");
+            let mut c = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(c.current_dir(dir));
             assert!(c.args(args).status().unwrap().success(), "git {args:?}");
         };
@@ -3730,7 +3733,7 @@ mod tests {
     fn a_clean_worktree_with_a_submodule_is_removed() {
         let (scratch, git) = real_clone();
         let sh = |dir: &Path, args: &[&str]| {
-            let mut c = std::process::Command::new("git");
+            let mut c = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(c.current_dir(dir));
             let out = c
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])

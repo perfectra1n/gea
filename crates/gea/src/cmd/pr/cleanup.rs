@@ -1449,8 +1449,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| {
-            let out =
-                std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+            let out = gea_testenv::git().current_dir(root).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
