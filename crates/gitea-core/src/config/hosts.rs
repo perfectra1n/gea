@@ -930,8 +930,8 @@ impl Hosts {
             }
         };
         let merged = theirs.is_some();
-        let text = match theirs {
-            None => self.text_now()?,
+        let (text, notes) = match theirs {
+            None => (self.text_now()?, Vec::new()),
             Some(theirs) => {
                 let mut base = self.base.clone();
                 self.forget_logged_in(&mut base, &theirs);
@@ -947,11 +947,15 @@ impl Hosts {
                 let text = toml::to_string_pretty(&merged).map_err(serialize)?;
                 // Each run kept the rules alone; the two together may not: checked on what
                 // would be written, before anything is.
-                Self::read(&self.path, Some(text.clone()))?.keeps_its_rules()?;
-                text
+                let notes = Self::read(&self.path, Some(text.clone()))?
+                    .keeps_its_rules(!self.logged_in.is_empty())?;
+                (text, notes)
             }
         };
         write_atomic(&self.path, &text, Some(0o600))?;
+        for note in &notes {
+            super::save_note(note);
+        }
         self.logged_in.clear();
         self.dirty = false;
         if !merged {
@@ -981,7 +985,14 @@ impl Hosts {
     /// Refuses a file that breaks a rule every change keeps alone, as a merge of two changes
     /// may: two entries at one address ([`Hosts::saved_at`]), or one `ssh_host` alias overlapping
     /// another's ([`SshHost::overlaps`]). Names both entries.
-    fn keeps_its_rules(&self) -> Result<()> {
+    ///
+    /// For a login's save (`for_a_login`), an overlapping alias is returned as a note to say once
+    /// the file is written instead: the credential the login made may exist on the server
+    /// already, and every lookup refuses such an alias itself (an SSH remote through it names
+    /// neither instance, and a load warns). Two entries at one address are refused for every
+    /// save, as a lookup finds each by its own name and would never say so.
+    fn keeps_its_rules(&self, for_a_login: bool) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
         let hosts = &self.data.hosts;
         for (i, h) in hosts.iter().enumerate() {
             if let Some(other) = self
@@ -1003,6 +1014,26 @@ impl Hosts {
                 .iter()
                 .find(|o| o.settings.ssh_host.as_ref().is_some_and(|a| a.overlaps(alias)))
             {
+                if for_a_login {
+                    let unset = |on: &HostKey| {
+                        crate::error::render::command(
+                            "config unset ssh_host",
+                            Some(on.as_str()),
+                            None,
+                        )
+                    };
+                    // raw on purpose: the names hosts.toml saves, which the user gave
+                    notes.push(format!(
+                        "warning: ssh_host {alias} for {} overlaps the one another gea set for {} \
+                         meanwhile, so an SSH remote through it names neither; keep it on one: \
+                         {} or {}",
+                        h.name,
+                        other.name,
+                        unset(&other.name),
+                        unset(&h.name)
+                    ));
+                    continue;
+                }
                 // raw on purpose: the names hosts.toml saves, which the user gave
                 return Err(usage(format!(
                     "not saved: ssh_host {alias} for {} overlaps the one another gea set for {} \
@@ -1011,7 +1042,7 @@ impl Hosts {
                 )));
             }
         }
-        Ok(())
+        Ok(notes)
     }
 
     /// Marks `user`'s login to `key` as made by this run: a save writes it even where another gea
@@ -3345,6 +3376,60 @@ kind = "pat"
         h.instance_set(&a, InstanceKey::SshHost, "forge", dir.path()).unwrap();
         let e = h.save().unwrap_err().to_string();
         assert!(e.contains("a.example") && e.contains("b.example") && e.contains("forge"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    /// Bug this prevents: a login's save refused for an alias another gea set meanwhile, leaving
+    /// the credential it just made on the server saved nowhere. One alias on two instances is a
+    /// state every lookup already refuses (an SSH remote through it names neither, and a load
+    /// warns), so a login's save goes through and says how to keep it on one. Two entries at one
+    /// address are not refused by a lookup (each is found by its own name), so that merge is
+    /// still refused, login or not.
+    #[test]
+    fn a_logins_save_goes_through_an_alias_another_gea_set_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\
+                     ssh_host = \"forge\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n";
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace(
+            "url = \"https://b.example\"",
+            "url = \"https://b.example\"\nssh_host = \"forge\"",
+        );
+        std::fs::write(&path, &theirs).unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.add_login(&a, "ada", None, Vec::new(), None).unwrap();
+        h.logged_in(&a, "ada");
+        h.save().expect("a login's save goes through");
+        let saved = Hosts::load_at(&path).unwrap();
+        assert!(saved.get(&a).unwrap().login("ada").is_some(), "the login is saved");
+        // What the save says afterwards, through the note the binary prints.
+        let said = saved.keeps_its_rules(true).unwrap().join("\n");
+        assert!(
+            said.contains("forge") && said.contains("a.example") && said.contains("b.example"),
+            "{said}"
+        );
+        assert!(said.contains("gea config unset ssh_host --host"), "{said}");
+        // Any other save is still refused.
+        assert!(saved.keeps_its_rules(false).is_err());
+
+        // Two at one address: each found by its own name, neither refused, so still refused.
+        let both = "[[hosts]]\nname = \"git.lan\"\nurl = \"https://git.lan\"\n\n\
+                    [[hosts]]\nname = \"box\"\nurl = \"https://git.lan\"\n";
+        let read = Hosts::read(&path, Some(both.to_owned())).unwrap();
+        assert_eq!(read.find("git.lan").unwrap().unwrap().name.as_str(), "git.lan");
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n";
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace("url = \"https://b.example\"", "url = \"https://a.example\"");
+        std::fs::write(&path, &theirs).unwrap();
+        h.move_to_https("https://a.example").unwrap();
+        h.add_login(&a, "ada", None, Vec::new(), None).unwrap();
+        h.logged_in(&a, "ada");
+        assert!(h.save().is_err(), "two at one address stays refused");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
     }
 
