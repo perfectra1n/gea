@@ -226,7 +226,7 @@ fn record_on(
             "this checkout has no Git remotes. Add one or pass -R {host}/{slug} with each command."
         )));
     };
-    pin(rt.git(), &remote.remote, &format!("{host}/{slug}"))?;
+    pin(rt.git(), &remote.remote, &gitea_core::context::pin_value(host, &slug.owner, &slug.name))?;
     support::note(rt.term(), &format!("{host}/{slug} saved for remote {}", remote.remote));
     Ok(())
 }

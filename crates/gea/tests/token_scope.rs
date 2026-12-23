@@ -1806,6 +1806,43 @@ fn a_pin_with_its_host_settles_a_tied_checkout_for_either_instance() {
     }
 }
 
+/// Bug this prevents: a pin for an instance installed under a path (`HOST/gitea`), beside one
+/// at the root of the same host, read back as the root one's, so the checkout's requests went
+/// there. Pinned by name, from the repository argument or `--host`, it is the path's instance.
+#[test]
+fn a_pin_for_an_instance_under_a_path_reaches_that_instance() {
+    let (root, seen) = recording_host();
+    let at = root.trim_start_matches("http://").to_owned();
+    let sub = format!("{at}/gitea");
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some(&at),
+        &[host_entry(&at, &root, "t"), host_entry(&sub, &format!("{root}/gitea"), "t")],
+    );
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let gea = |args: &[&str]| {
+        let out = cmd(dir.path()).current_dir(&clone).args(args).output().expect("runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for pin in [
+        vec!["repo", "set-default", &format!("{sub}/o/r")],
+        vec!["--host", &sub, "repo", "set-default", "o/r"],
+    ] {
+        let (ok, said) = gea(&pin);
+        assert!(ok, "{pin:?}: {said}");
+        let before = heads(&seen).len();
+        let (ok, said) = gea(&["api", "repos/{owner}/{repo}", "--no-retry"]);
+        assert!(ok, "{pin:?}: {said}");
+        let asked = heads(&seen)[before..].to_vec();
+        assert!(
+            asked.iter().any(|h| h.starts_with("GET /gitea/api/v1/repos/o/r ")),
+            "{pin:?}: {asked:?}"
+        );
+    }
+}
+
 /// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the
 /// environment (no saved login at all) failing every command as an unknown login, where the
 /// job's token was the answer. The variable selects among saved logins; with none, the

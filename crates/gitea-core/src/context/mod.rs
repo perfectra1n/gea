@@ -90,6 +90,13 @@ fn by_preference(a: &Remote, b: &Remote) -> std::cmp::Ordering {
     remote_score(&b.name).cmp(&remote_score(&a.name)).then_with(|| a.name.cmp(&b.name))
 }
 
+/// The `gea-resolved` value that pins `owner/name` on the saved host `host`: `host/owner/name`,
+/// which reads back whole, an instance installed under a path (`forge.test/gitea`) included,
+/// since everything between the host and the last two segments is read as part of the host.
+pub fn pin_value(host: &HostKey, owner: &str, name: &str) -> String {
+    format!("{host}/{owner}/{name}")
+}
+
 /// The host this checkout is on, or `None` when its remotes say nothing usable.
 ///
 /// "Nothing usable" covers every shape that is not an answer: outside a work tree, no remotes,
@@ -985,6 +992,32 @@ mod tests {
         let opts = ResolveOptions { host: Some("x.example"), ..Default::default() };
         let e = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap_err();
         assert!(!matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
+    }
+
+    /// Bug this prevents: a pin naming an instance installed under a path (`forge.test/gitea`)
+    /// read back as the root instance on that host, so the checkout's writes went there. A pin
+    /// names its instance whole, beside one at the root, and the host is found alike from the
+    /// pin and from the remotes.
+    #[test]
+    fn a_pin_names_an_instance_under_a_path_whole() {
+        let hosts = hosts_with(&["https://forge.test", "https://forge.test/gitea"]);
+        for (pinned, at) in [("forge.test/gitea", "forge.test/gitea"), ("forge.test", "forge.test")]
+        {
+            let pin = crate::context::pin_value(&HostKey::parse(pinned).unwrap(), "o", "r");
+            let git = FakeGit::repo()
+                .with_remote("origin", "git@forge.test:o/r.git")
+                .with_config(&resolved_key("origin"), &pin);
+            let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+            assert_eq!((ctx.host.as_str(), ctx.slug.to_string().as_str()), (at, "o/r"), "{pin}");
+            let host = host_from_remotes(&hosts, &git).unwrap();
+            assert_eq!(host.as_ref().map(HostKey::as_str), Some(at), "{pin}");
+        }
+        // A pin written as an older gea wrote it still reads.
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@forge.test:o/r.git")
+            .with_config(&resolved_key("origin"), "forge.test/gitea/o/r");
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+        assert_eq!(ctx.host.as_str(), "forge.test/gitea");
     }
 
     /// Bug this prevents: resolution reading the environment's user its own way: an empty
