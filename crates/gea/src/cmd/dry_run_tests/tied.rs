@@ -48,6 +48,9 @@ const PATHS: &[&[&str]] = &[
     // The API, reached through `gea web`, as `gea api` reaches it.
     &["web", "DELETE", "api/v1/repos/o/r"],
     &["web", "/api/v1/repos/o/r/issues"],
+    // An owner's packages through the API, read or written, as the package commands refuse them.
+    &["api", "packages/acme"],
+    &["api", "-X", "DELETE", "packages/acme/generic/tool/1.0"],
     // A package registry's route names its owner, whose packages a guessed instance may not be.
     &["web", "DELETE", "api/packages/acme/generic/tool/1.0"],
     // An owner's packages, named with `--owner` and no host.

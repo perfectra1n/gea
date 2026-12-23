@@ -497,23 +497,36 @@ pub(crate) fn names_repository(method: &str, path: &str) -> bool {
         Some((true, _, op)) => op_names_repository(op),
         // Another method's operation says what the path is about, never what this request's
         // body makes: `PATCH /repos/migrate` is no migration.
-        Some((false, _, op)) => template_names_repository(op.path),
+        Some((false, _, op)) => {
+            template_names_repository(op.path) || template_names_packages(op.path)
+        }
         None => {
-            segments.first().is_some_and(|s| s.eq_ignore_ascii_case("repos")) && segments.len() >= 3
+            let first = |word: &str| segments.first().is_some_and(|s| s.eq_ignore_ascii_case(word));
+            first("repos") && segments.len() >= 3 || first("packages") && segments.len() >= 2
         }
     }
 }
 
-/// Whether the operation `op` is about one repository: its path names one
-/// ([`template_names_repository`]), or it is a write that makes one, by the body the
+/// Whether the operation `op` is about one repository, or one owner's packages
+/// ([`template_names_packages`]): its path names one ([`template_names_repository`]), or it is
+/// a write that makes one, by the body the
 /// specification gives it (`POST /orgs/{org}/repos`, `/user/repos`, `/repos/migrate`, a fork, a
 /// repository from a template): made on a guessed instance, it would be made on the wrong one.
 pub(crate) fn op_names_repository(op: &gitea_client::meta_types::OpMeta) -> bool {
     const MAKES_A_REPOSITORY: &[&str] =
         &["CreateRepoOption", "MigrateRepoOptions", "CreateForkOption", "GenerateRepoOption"];
     template_names_repository(op.path)
+        || template_names_packages(op.path)
         || (!op.method.eq_ignore_ascii_case("GET")
             && op.body.is_some_and(|b| MAKES_A_REPOSITORY.contains(&b.type_name)))
+}
+
+/// Whether an operation's path `template` is about one owner's packages (`/packages/{owner}/…`):
+/// read or written on a guessed instance, they may be another owner's of that name, as the
+/// package commands refuse them.
+pub(crate) fn template_names_packages(template: &str) -> bool {
+    let mut segments = template.split('/').filter(|s| !s.is_empty());
+    segments.next().is_some_and(|s| s.eq_ignore_ascii_case("packages")) && segments.next().is_some()
 }
 
 /// Whether an operation's path `template` is about one repository, by its shape: a parameter

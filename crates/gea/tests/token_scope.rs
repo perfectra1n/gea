@@ -1695,6 +1695,8 @@ fn nothing_names_a_repository_on_a_guessed_instance() {
         &["api", "repos/o/r"][..],
         &["api", "-X", "PUT", "user/starred/o/r"],
         &["raw", "repo", "get", "o", "r"],
+        // An owner's packages, as the package commands refuse them.
+        &["raw", "package", "list-packages", "acme"],
         &["web", "o/r/settings"],
         &["repo", "view", "o/r"],
     ] {
