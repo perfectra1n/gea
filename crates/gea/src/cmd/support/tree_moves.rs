@@ -206,8 +206,8 @@ fn unmerged_paths(status: &str) -> Vec<&str> {
 }
 
 /// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, nor
-/// a remote-tracking branch), newest first: what moving it to `tip` by force would lose for good.
-/// Kept on another branch (`git branch NAME`, as a refusal advises), a commit is not lost.
+/// a remote-tracking branch), newest first: what moving it to `tip`
+/// by force would lose for good. Kept on another branch (`git branch NAME`), a commit is not lost.
 pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String, String)>> {
     let full = format!("refs/heads/{branch}");
     // `--exclude` before `--branches` matches the name `--branches` lists, without `refs/heads/`.
@@ -218,36 +218,58 @@ pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String
 /// Where `-f` sets aside a branch's old tip before moving it ([`set_aside`]).
 pub const KEPT: &str = "refs/gea/kept";
 
+/// How many names [`set_aside`] tries before giving up on keeping a tip, and with it the reset.
+const KEEP_ATTEMPTS: usize = 100;
+
+/// The `n`th name [`set_aside`] tries for `branch`'s old tip: one path component under [`KEPT`],
+/// so no two branches' can be a ref and a directory of each other (`/` as `%2F`, and `%` as
+/// `%25` so that stays undone), and from the second on, `@n`, which no branch name escapes to.
+fn kept_name(branch: &str, n: usize) -> String {
+    let leaf = branch.replace('%', "%25").replace('/', "%2F");
+    if n == 1 { format!("{KEPT}/{leaf}") } else { format!("{KEPT}/{leaf}@{n}") }
+}
+
 /// Before `-f` moves `branch` to `tip`: when it has commits nothing else holds ([`unpushed`]),
-/// a pull request's author rebased and force-pushed, say, keep its old tip under
-/// `refs/gea/kept/<branch>` (with `-2`, `-3`… beside one already there for another commit, never
-/// over it), and say so on stderr: how many, the old tip, and the `git branch` that has them
-/// back. `-f` keeps its meaning, a reset, and nothing is lost. Shared by `repo sync -f` and
-/// `pr checkout -f`.
+/// a pull request's author rebased and force-pushed, say, keep its old tip under [`KEPT`]
+/// ([`kept_name`]: the first free name, never over one there), and say so on stderr: how many,
+/// the old tip, and the `git branch` that has them back. `-f` keeps its meaning, a reset, and
+/// nothing is lost: when no name will take it, the reset is refused. Shared by `repo sync -f`
+/// and `pr checkout -f`.
 pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<()> {
     let only_here = unpushed(git, branch, tip)?;
     let Some(old) = git.ref_id(&format!("refs/heads/{branch}"))?.filter(|_| !only_here.is_empty())
     else {
         return Ok(());
     };
-    let mut n = 1;
-    let kept = loop {
-        let name = if n == 1 { format!("{KEPT}/{branch}") } else { format!("{KEPT}/{branch}-{n}") };
-        match git.ref_id(&name)? {
-            None => break name,
-            Some(at) if at == old => return Ok(()),
-            Some(_) => n += 1,
+    let mut last = None;
+    for n in 1..=KEEP_ATTEMPTS {
+        let name = kept_name(branch, n);
+        // One git would not take, or taken (by another tip, or by another gea meanwhile, which
+        // the create-only update refuses): the next.
+        if !git.succeeds(&["check-ref-format", &name])? || git.ref_id(&name)?.is_some() {
+            continue;
         }
-    };
-    git.update_ref(&kept, &old, None)?;
-    super::warn(&defang_line(&format!(
-        "set aside {} commit(s) only {branch} had ({}), its old tip {old}, as {kept}; get them \
-         back with `{}`",
-        only_here.len(),
-        name_commits(&only_here),
+        match git.update_ref(&name, &old, None) {
+            Ok(()) => {
+                super::warn(&defang_line(&format!(
+                    "set aside {} commit(s) only {branch} had ({}), its old tip {old}, as \
+                     {name}; get them back with `{}`",
+                    only_here.len(),
+                    name_commits(&only_here),
+                    git_hint(&["branch", "NAME", &old])
+                )));
+                return Ok(());
+            }
+            Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(super::usage(defang_line(&format!(
+        "not resetting {branch}: its old tip {old} could not be kept under {KEPT}/ ({}); keep it \
+         on a branch with `{}` and run this again",
+        last.map_or_else(|| "no free name".to_owned(), |e| e.to_string()),
         git_hint(&["branch", "NAME", &old])
-    )));
-    Ok(())
+    ))))
 }
 
 /// `commits`, newest first, as a list a message can carry: each one's short id and subject, the
@@ -348,6 +370,59 @@ mod tests {
     }
 
     use super::*;
+
+    /// Bug this prevents: kept refs named after the branch path by path, so `feature` kept
+    /// first left `feature/x` nowhere to go (git keeps no ref under another), and the forced
+    /// reset failed; and a second set-aside of `feature` named `feature-2`, a name another
+    /// branch's has. Each is one path component (`/` as `%2F`), with `@2`, `@3`… after it.
+    #[test]
+    fn kept_refs_never_collide() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| -> String {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let git = GitCli::in_dir(root);
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let main = sh(&["rev-parse", "HEAD"]);
+        let commit_on = |branch: &str, message: &str| {
+            sh(&["checkout", "-q", "-B", branch, &main]);
+            sh(&["commit", "-q", "--allow-empty", "-m", message]);
+            let tip = sh(&["rev-parse", "HEAD"]);
+            sh(&["checkout", "-q", "main"]);
+            tip
+        };
+        let kept = || sh(&["for-each-ref", "--format=%(refname) %(objectname)", KEPT]);
+        let first = commit_on("feature", "feature's");
+        set_aside(&git, "feature", &main).unwrap();
+        sh(&["branch", "-q", "-D", "feature"]);
+        let slashed = commit_on("feature/x", "feature/x's");
+        set_aside(&git, "feature/x", &main).expect("beside refs/gea/kept/feature");
+        sh(&["branch", "-q", "-D", "feature/x"]);
+        let other = commit_on("feature-2", "another branch's");
+        set_aside(&git, "feature-2", &main).unwrap();
+        let second = commit_on("feature", "feature's, again");
+        set_aside(&git, "feature", &main).unwrap();
+        assert_eq!(
+            kept(),
+            format!(
+                "refs/gea/kept/feature {first}\nrefs/gea/kept/feature%2Fx {slashed}\n\
+                 refs/gea/kept/feature-2 {other}\nrefs/gea/kept/feature@2 {second}"
+            )
+        );
+    }
 
     /// Bug this prevents: a ref force-pushed between `ls-remote` and the fetch, so the id gea
     /// went on to merge, reset to or cherry-pick onto was one the clone never received. The

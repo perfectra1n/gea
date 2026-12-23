@@ -64,7 +64,7 @@ pub struct Args {
     pub detach: bool,
 
     /// Reset an existing local branch to the pull request's tip, setting aside what only it has
-    /// as refs/gea/kept/<branch>. `-f` only: `--force` is global
+    /// under refs/gea/kept/. `-f` only: `--force` is global
     #[arg(short = 'f')]
     pub force: bool,
 
@@ -1006,7 +1006,7 @@ mod tests {
     /// Bug this prevents, with real git: `pr checkout -f` over a local branch with commits held
     /// by no ref losing them for good, or (the other way) refusing the reset `-f` is for: a
     /// pull request its author rebased and force-pushed, whose old commits only the local branch
-    /// still holds. `-f` resets, and sets the old tip aside under `refs/gea/kept/<branch>`.
+    /// still holds. `-f` resets, and sets the old tip aside under `refs/gea/kept/`.
     #[test]
     fn a_forced_checkout_never_loses_commits_only_the_branch_has() {
         use gitea_core::context::git::GitCli;
@@ -1060,7 +1060,7 @@ mod tests {
         sh(&clone, &["checkout", "-q", "main"]);
         update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect("-f resets");
         assert_eq!(kept("feature"), old, "the first set-aside stays");
-        assert_eq!(kept("feature-2"), mine, "the second beside it");
+        assert_eq!(kept("feature@2"), mine, "the second beside it");
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its

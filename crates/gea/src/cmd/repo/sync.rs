@@ -37,8 +37,8 @@ use crate::runtime::Runtime;
 Update a fork from its source repository.
 
 Without a destination, fetches and fast-forwards the current checkout.
--f resets a branch that has diverged; commits only it has are first set aside as
-refs/gea/kept/<branch>, and named with how to have them back.
+-f resets a branch that has diverged; commits only it has are first set aside under
+refs/gea/kept/, and named with how to have them back.
 
 With a destination, asks Gitea to sync that fork. That is a fast-forward only,
 unless --merge allows a merge commit when the fork has diverged. Server-side
@@ -244,7 +244,8 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
              rebase them yourself with `{}`, or pass -f to reset {branch} to {target}: what only \
-             {branch} has is then set aside as {}/{branch}, to have back with `git branch`",
+             {branch} has is then set aside under {}/ (the name is said at the reset), to have \
+             back with `git branch`",
             support::git_hint(&["rebase", &target]),
             support::KEPT
         )));
@@ -361,7 +362,10 @@ mod tests {
         let said = move_branch(&GitCli::in_dir(&clone), "upstream", "main", false)
             .expect_err("diverged")
             .to_string();
-        assert!(said.contains("refs/gea/kept/main"), "{said}");
+        // Bug this prevents: an exact name promised that the reset may not pick (a second
+        // set-aside, or one taken).
+        assert!(said.contains("under refs/gea/kept/ "), "{said}");
+        assert!(!said.contains("refs/gea/kept/main"), "{said}");
         assert!(!said.contains("push") && !said.contains("and lose them"), "{said}");
     }
 

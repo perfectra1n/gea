@@ -20,7 +20,7 @@ Options:
 
   -f
           Reset an existing local branch to the pull request's tip, setting aside what only it has
-          as refs/gea/kept/<branch>. `-f` only: `--force` is global
+          under refs/gea/kept/. `-f` only: `--force` is global
 
       --recurse-submodules
           Update submodules after checking out
