@@ -228,3 +228,37 @@ fn every_api_operation_but_those_naming_nobody_is_refused() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Bug this prevents: the refusal of a guessed host taken before a command read its arguments,
+/// so a host named in them (`repo clone HOST/x/y`, a pull request's URL on that instance)
+/// settled nothing, and the command was refused though it named the instance. A host the
+/// command line names settles the guess; without one, the same command is refused.
+#[test]
+fn a_host_named_in_an_argument_settles_a_guessed_host() {
+    let refused = |r: &gitea_core::Result<()>| {
+        r.as_ref().is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }))
+    };
+    for argv in [
+        &["repo", "clone", "forge.test/x/y"][..],
+        &["pr", "view", "https://forge.test/o/r/pulls/1"],
+        &["repo", "view", "forge.test/o/r"],
+        &["label", "clone", "forge.test/o/r", "--org", "acme"],
+    ] {
+        let (_, result) = asked(argv, &[]);
+        assert!(!refused(&result), "{argv:?}: {result:?}");
+    }
+    for argv in [&["repo", "clone", "x/y"][..], &["pr", "view", "1"], &["repo", "view", "o/r"]] {
+        let (_, result) = asked(argv, &[]);
+        assert!(refused(&result), "{argv:?}: {result:?}");
+    }
+    // The other instance, named so, is never reached through the one in use: the command's own
+    // check of the host it names stops it before anything is asked.
+    for argv in [
+        &["repo", "clone", "forge.test:8443/x/y"][..],
+        &["pr", "view", "https://forge.test:8443/o/r/pulls/1"],
+        &["repo", "view", "forge.test:8443/o/r"],
+    ] {
+        let (calls, result) = asked(argv, &[]);
+        assert!(result.is_err() && calls.is_empty(), "{argv:?}: {result:?} {calls:?}");
+    }
+}

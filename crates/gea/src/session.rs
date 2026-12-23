@@ -44,6 +44,9 @@ struct Session {
     inspect: Option<Arc<DryRunLog>>,
     /// Set by [`begin_completion`]: this process answers a TAB. See there.
     completing: bool,
+    /// The command line's values, as typed: where a host it names (`HOST/owner/name`, a URL on
+    /// an instance) is found. See [`note_arguments`].
+    arguments: Vec<String>,
 }
 
 /// An active dry run: where its withheld writes go, and how they are reported.
@@ -105,8 +108,20 @@ pub fn begin(globals: &GlobalOpts) {
             instance: None,
             inspect: None,
             completing: false,
+            arguments: Vec::new(),
         }
     });
+}
+
+/// Keep the leaf's values as typed, for the runtime to find a host the command line names in
+/// them ([`arguments`]): a host there settles one only guessed, before the command reads them.
+pub fn note_arguments(values: Vec<String>) {
+    CURRENT.with(|s| s.borrow_mut().arguments = values);
+}
+
+/// The values [`note_arguments`] kept.
+pub fn arguments() -> Vec<String> {
+    CURRENT.with(|s| s.borrow().arguments.clone())
 }
 
 /// Make this invocation the answer to a TAB: every git context built from now on stops each git

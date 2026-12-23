@@ -215,7 +215,18 @@ pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) ->
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
     check_output_syntax(globals)?;
     crate::session::begin(globals);
+    crate::session::note_arguments(typed_values(leaf_matches));
     Ok(())
+}
+
+/// Every value the leaf was given, as typed (its positional arguments and its flags' values).
+fn typed_values(matches: &ArgMatches) -> Vec<String> {
+    matches
+        .ids()
+        .filter_map(|id| matches.try_get_raw(id.as_str()).ok().flatten())
+        .flatten()
+        .filter_map(|v| v.to_str().map(str::to_owned))
+        .collect()
 }
 
 /// Parse and run one command line of the derive tree (`api`, `web` and every porcelain group),
