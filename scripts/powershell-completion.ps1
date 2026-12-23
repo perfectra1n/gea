@@ -118,6 +118,13 @@ $script = Join-Path $config 'off-path.ps1'
 Set-Content -Path $script -Value $offPath
 $out = @(pwsh -NoProfile -NonInteractive -File $script (Join-Path $elsewhere 'gea') 2>&1 | ForEach-Object { "$_" })
 Check 'a gea registered from off PATH completes through itself' (@($out | Where-Object { $_ -match '^found=.*\bissue\b' }).Count -eq 1) "$out"
+# A curly quote ends a PowerShell single-quoted string as ' does: a path with one in it must
+# still be the path, not the end of a string and the start of code.
+$curly = Join-Path $config "it$([char]0x2019)s; bin"
+New-Item -ItemType Directory -Path $curly | Out-Null
+Copy-Item (Join-Path $elsewhere 'gea') (Join-Path $curly 'gea')
+$out = @(pwsh -NoProfile -NonInteractive -File $script (Join-Path $curly 'gea') 2>&1 | ForEach-Object { "$_" })
+Check 'a gea registered from a path with a curly quote completes through itself' (@($out | Where-Object { $_ -match '^found=.*\bissue\b' }).Count -eq 1) "$out"
 
 # (b) Nothing on the line runs. clap's script rebuilt the line and ran it through
 # Invoke-Expression, so a redirect truncated the file and a subexpression ran.
@@ -202,7 +209,10 @@ $server = Start-ThreadJob -ScriptBlock {
                 '{"ok":true,"data":[{"full_name":"o/r","name":"r","description":""},' +
                 '{"full_name":"o/it''s","name":"it''s","description":""}]}'
             }
-            '*/labels' { '[{"id":1,"name":"a go","description":""},{"id":2,"name":"bug","description":""}]' }
+            '*/labels' {
+                '[{"id":1,"name":"a go","description":""},{"id":2,"name":"bug","description":""},' +
+                '{"id":3,"name":"x\u2019;Remove-Item -r ~;\u2019","description":""}]'
+            }
             default { '[]' }
         }
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
@@ -237,6 +247,22 @@ foreach ($line in $labelCases) {
     $hit = @($got | Where-Object { $_ -match 'a go' }).Count -gt 0
     Check "a label with a space completes: $line" $hit "$got"
 }
+# A label with curly quotes in it is inserted as one literal word: PowerShell would end a
+# single-quoted string at either, and run what follows.
+$evil = "x$([char]0x2019);Remove-Item -r ~;$([char]0x2019)"
+$got = @(Complete "gea issue edit 1 $on -R o/r --add-label x" | Where-Object { $_ -match 'Remove' })
+$literal = $false
+if ($got.Count -eq 1) {
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput("gea $($got[0])", [ref]$null, [ref]$errors)
+    $elements = $ast.EndBlock.Statements[0].PipelineElements[0].CommandElements
+    $literal = ($errors.Count -eq 0) -and ($ast.EndBlock.Statements.Count -eq 1) -and
+        ($elements.Count -eq 2) -and
+        ($elements[1] -is [System.Management.Automation.Language.StringConstantExpressionAst]) -and
+        ($elements[1].Value -eq $evil)
+}
+Check 'a label with curly quotes is inserted as one literal word' $literal "$got"
+
 # The listener waits in GetContext, which Stop-Job cannot interrupt: a last request ends it.
 try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:18080/stop' -TimeoutSec 5 } catch { }
 $null = Wait-Job $server -Timeout 10

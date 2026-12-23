@@ -481,6 +481,10 @@ fn powershell_gets_splat_and_array_values_single_quoted() {
     assert_eq!(powershell_word("@me"), "'@me'");
     assert_eq!(powershell_word("number,title"), "'number,title'");
     assert_eq!(powershell_word("it's"), "'it''s'");
+    // PowerShell ends a single-quoted string at a curly quote too (U+2018 to U+201B): each is
+    // doubled, or `x’;Remove-Item -r ~;’` would run when inserted.
+    assert_eq!(powershell_word("x’;Remove-Item -r ~;’"), "'x’’;Remove-Item -r ~;’’'");
+    assert_eq!(powershell_word("a‘b‚c‛d"), "'a‘‘b‚‚c‛‛d'");
     assert_eq!(powershell_word("$HOME"), "'$HOME'");
     assert_eq!(powershell_word("--help"), "--help");
 }

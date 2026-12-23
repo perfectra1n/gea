@@ -336,8 +336,23 @@ fn powershell_word(value: &str) -> std::borrow::Cow<'_, str> {
         && value.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=+%@".contains(c));
     match plain {
         true => std::borrow::Cow::Borrowed(value),
-        false => std::borrow::Cow::Owned(format!("'{}'", value.replace('\'', "''"))),
+        false => std::borrow::Cow::Owned(powershell_single_quoted(value)),
     }
+}
+
+/// `value` in a PowerShell single-quoted string. PowerShell ends one at any single quote mark,
+/// the curly ones (U+2018 to U+201B) as well as `'`, so each of them is doubled.
+pub fn powershell_single_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// The candidates as `shell`'s script reads them: what clap's writer for that shell writes.
