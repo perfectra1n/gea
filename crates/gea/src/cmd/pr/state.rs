@@ -1107,15 +1107,12 @@ async fn edit(
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
     let sent_milestone = resolved.0?;
-    // A clear (`-m ""`, milestone 0) is not in the patch: Gitea's `EditPullRequest` skips a
-    // milestone of 0 for everybody. The issue route clears it.
-    let clear_milestone = sent_milestone == Some(0);
-    if let Some(id) = sent_milestone.filter(|id| *id != 0) {
-        body.insert("milestone".to_owned(), Value::from(id));
-    }
+    let (wants_clear, clear_milestone, said) =
+        milestone_change(sent_milestone, &found.pr, &mut body);
     // Not in the patch: see `shared::side_writes`.
     let (labels_change, notes) = resolved.1?.unzip();
     let mut notes = notes.unwrap_or_default();
+    notes.extend(said);
     let sent_assignees = resolved.2?;
     if let Some(names) = &sent_assignees {
         body.insert("assignees".to_owned(), Value::from(names.clone()));
@@ -1126,7 +1123,7 @@ async fn edit(
     if body.is_empty()
         && labels_change.is_none()
         && due.is_none()
-        && !clear_milestone
+        && !wants_clear
         && args.projects.is_empty()
         && links.is_empty()
         && reviewers.is_empty()
@@ -1198,6 +1195,25 @@ async fn edit(
     sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
     let changed = !patched_nothing || steps.did_any();
     Ok((updated, notes, steps, changed))
+}
+
+/// What `pr edit`'s milestone `sent` makes of the edit of `pr`: a milestone is put in `body`;
+/// a clear (`-m ""`, milestone 0) is not, since Gitea's `EditPullRequest` skips a milestone of 0
+/// for everybody and the issue route clears it, and one in none already has nothing to clear.
+/// Answers whether a clear was asked for, whether it is to be sent, and a note when it is not.
+fn milestone_change(
+    sent: Option<i64>,
+    pr: &PullRequest,
+    body: &mut Map<String, Value>,
+) -> (bool, bool, Option<String>) {
+    let wants_clear = sent == Some(0);
+    let clear = wants_clear && pr.milestone.is_some();
+    if let Some(id) = sent.filter(|id| *id != 0) {
+        body.insert("milestone".to_owned(), Value::from(id));
+    }
+    let said = (wants_clear && !clear)
+        .then(|| format!("#{} is in no milestone; there is none to clear", pr.number));
+    (wants_clear, clear, said)
 }
 
 /// The flag that sent milestone `id` on `pr edit`, whose clear is an empty `-m`.
@@ -2413,6 +2429,28 @@ mod tests {
         let e = testing::run_argv(&argv, kept, testing::checkout).unwrap_err();
         let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
         assert_eq!(failed[0].0, r#"apply -m """#);
+    }
+
+    /// Bug this prevents: `pr edit 7 -m ""` on a pull request in no milestone sending
+    /// `{"milestone":0}` through the issue route. Nothing is sent; a note says there is none.
+    #[test]
+    fn clearing_the_milestone_of_a_pull_request_in_none_sends_nothing() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        let argv = ["pr", "edit", "7", "-m", "", "-R", "o/r"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert!(testing::requests(&fake).iter().all(|r| r.starts_with("GET")));
     }
 
     /// Bug this prevents: `pr edit --deadline` sent in the `PATCH` at 23:59:59 UTC+13, overdue

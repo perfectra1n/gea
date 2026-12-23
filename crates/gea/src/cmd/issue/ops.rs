@@ -1123,7 +1123,14 @@ async fn edited_milestone(
                 .get()
         }
         // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the whole
-        // reason this body is a sparse patch.
+        // reason this body is a sparse patch; and not to an issue in none already.
+        None if before == 0 => {
+            support::note(
+                &cx.term,
+                &format!("#{} is in no milestone; there is none to clear", a.target.number),
+            );
+            return Ok((None, Some(before)));
+        }
         None => 0,
     };
     Ok((Some(sent), Some(before)))
@@ -2671,6 +2678,18 @@ mod tests {
         assert_eq!(done, &[r#"remove label "a""#]);
         assert_eq!(failed[0].0, r#"remove label "b""#);
         assert!(out.contains("Updated issue #1"), "{out}");
+    }
+
+    /// Bug this prevents: `issue edit 1 --remove-milestone` on an issue in no milestone sending
+    /// `{"milestone":0}` and saying "Updated". Nothing is sent; it is found, as it was.
+    #[test]
+    fn removing_a_milestone_from_an_issue_in_none_sends_nothing() {
+        let fake = writable();
+        let argv = ["issue", "edit", "1", "--remove-milestone", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/issues/1").is_empty());
+        assert!(out.contains("Found issue #1"), "{out}");
     }
 
     /// Bug this prevents: "Updated issue #1" printed over an edit whose only change, a label,
