@@ -303,8 +303,8 @@ impl GitCtx for GitCli {
     }
 
     /// Given to git only where it runs in gea's own directory ([`find_repository_from_dir`]
-    /// removes it elsewhere): one [`GitCli::with_inherited_env`] names, else gea's own, relative
-    /// to where git runs.
+    /// removes it elsewhere): one [`GitCli::with_inherited_env`] names, else gea's own. git takes
+    /// a relative one from the directory it was started in, which here is gea's own (no `cwd`).
     fn named_common_dir(&self) -> Option<PathBuf> {
         if self.cwd.is_some() {
             return None;
@@ -318,8 +318,7 @@ impl GitCtx for GitCli {
             .or_else(|| std::env::var_os("GIT_COMMON_DIR"))
             .filter(|d| !d.is_empty())?;
         let named = PathBuf::from(named);
-        let base = self.dir().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
-        Some(base.map_or_else(|| named.clone(), |base| base.join(&named)))
+        Some(std::env::current_dir().map_or_else(|_| named.clone(), |cwd| cwd.join(&named)))
     }
 
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {

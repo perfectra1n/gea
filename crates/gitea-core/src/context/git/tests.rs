@@ -691,6 +691,13 @@ fn an_older_git_honours_only_the_common_dir_it_is_given() {
     // Run in a directory, git is not given it: the directory's own repository.
     let elsewhere = super::GitCli::in_dir(&main).with_inherited_env("GIT_COMMON_DIR", &own);
     assert_eq!(super::GitCli::in_dir(&main).named_common_dir(), None);
+    // A relative one is git's from where it starts, gea's own directory (checked with git: a
+    // `GIT_COMMON_DIR=../m/.git` started in `sub/` is `sub/../m/.git`).
+    let relative = super::GitCli::new().with_inherited_env("GIT_COMMON_DIR", "rel/.git");
+    assert_eq!(
+        relative.named_common_dir(),
+        Some(std::env::current_dir().unwrap().join("rel/.git"))
+    );
     assert_eq!(elsewhere.named_common_dir(), None);
     assert_eq!(
         canonical(&OldGit(elsewhere, false).common_git_dir().unwrap()),
