@@ -334,9 +334,12 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
             } else {
                 $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
                 $single = $text.Length -gt 0 -and $singles -contains $text[0]
-                $text = $text.TrimStart($quotes)
-                # `--repo='o`: the quote opened after `=` is not part of the value.
-                $eq = $text.LastIndexOf('=')
+                # Only the quote that opens the word: in `'''t` the doubled quote after it is
+                # one quote of the value.
+                if ($text.Length -gt 0 -and $quotes -contains $text[0]) { $text = $text.Substring(1) }
+                # `--repo='o`: the quote opened after the first `=`, the one ending the flag's
+                # name, is not part of the value (`--add-label='x=` has another).
+                $eq = $text.IndexOf('=')
                 if ($eq -ge 0 -and $eq + 1 -lt $text.Length -and $quotes -contains $text[$eq + 1]) {
                     $single = $single -or $singles -contains $text[$eq + 1]
                     $text = $text.Remove($eq + 1, 1)

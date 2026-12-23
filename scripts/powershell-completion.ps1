@@ -258,7 +258,8 @@ $server = Start-ThreadJob -ScriptBlock {
             '*/labels' {
                 '[{"id":1,"name":"a go","description":""},{"id":2,"name":"bug","description":""},' +
                 '{"id":3,"name":"x\u2019;Remove-Item -r ~;\u2019","description":""},' +
-                '{"id":4,"name":"gr\u00f6\u00dfe","description":""}]'
+                '{"id":4,"name":"gr\u00f6\u00dfe","description":""},' +
+                '{"id":5,"name":"x=y","description":""},{"id":6,"name":"''tick","description":""}]'
             }
             default { '[]' }
         }
@@ -299,6 +300,16 @@ foreach ($line in $labelCases) {
     $hit = @($got | Where-Object { $_ -match 'a go' }).Count -gt 0
     Check "a label with a space completes: $line" $hit "$got"
 }
+# The quote opened after the first `=` is the one left out, though the value has a `=` of its own.
+# With the cursor inside the word, which is cut at the cursor rather than read as a value.
+$line = "gea issue edit 1 $on -R o/r --add-label='x=y' --web"
+$got = Complete $line ("gea issue edit 1 $on -R o/r --add-label='x=".Length)
+Check 'a quote opened after the first = is not part of the value' (@($got | Where-Object { $_ -match 'x=y' }).Count -gt 0) "$got"
+# Only the quote that opens the word is left out: in `'''t` the doubled quote after it is one
+# quote of the value, which starts with it.
+$line = "gea issue edit 1 $on -R o/r --add-label '''tick' --web"
+$got = Complete $line ("gea issue edit 1 $on -R o/r --add-label '''t".Length)
+Check 'a quote doubled after the opening quote is part of the value' (@($got | Where-Object { $_ -match 'tick' }).Count -gt 0) "$got"
 # A label with curly quotes in it is inserted as one literal word: PowerShell would end a
 # single-quoted string at either, and run what follows.
 $evil = "x$([char]0x2019);Remove-Item -r ~;$([char]0x2019)"
