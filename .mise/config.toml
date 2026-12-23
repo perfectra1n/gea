@@ -1017,8 +1017,12 @@ mkdir -p "$out"
 # (built on an arm64 runner) or for either musl target on a glibc runner.
 # Run with the built gea on PATH: the PowerShell script calls the `gea` on PATH whenever there is
 # one, and names a path (this machine's) only when there is none.
-cargo build --locked -q -p gea
-bin="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)"
+# Where cargo put the binary, as cargo says (CARGO_TARGET_DIR, a profile's own directory).
+exe="$(cargo build --locked -q -p gea --message-format=json \
+  | grep '"reason":"compiler-artifact"' | grep '"kind":\["bin"\]' | grep '"name":"gea"' \
+  | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)"
+[ -x "$exe" ] || { echo "error: cargo named no gea binary" >&2; exit 1; }
+bin="$(dirname "$exe")"
 for shell in bash zsh fish powershell elvish; do
   PATH="$bin:$PATH" gea completion "$shell" > "$out/gea.$shell"
 done
