@@ -291,14 +291,18 @@ fn spanning_userinfo_masked(text: &str) -> String {
             .find(['/', '?', '#'])
             .map_or(&text[start..], |end| &text[start..start + end]);
         search = start;
-        // The last `@` that a host follows at once, with whitespace before it: the end of a
-        // password with spaces in it, not an `@` of the prose around (`a literal @ in a path`).
+        // The last `@` that a host follows at once, with whitespace before it, after a `user:`
+        // whose `:` has no whitespace before it: the end of a password with spaces in it, not an
+        // `@` of the prose around (`a literal @ in a path`, `… is down; ping @alice`).
         let host_follows =
             |at: usize| span[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
-        let end = span
-            .rmatch_indices('@')
-            .map(|(at, _)| at)
-            .find(|&at| host_follows(at) && span[..at].contains(char::is_whitespace));
+        let user_colon = |at: usize| {
+            span[..at].find(':').is_some_and(|colon| !span[..colon].contains(char::is_whitespace))
+        };
+        let end = span.rmatch_indices('@').map(|(at, _)| at).find(|&at| {
+            host_follows(at) && span[..at].contains(char::is_whitespace) && user_colon(at)
+        });
+
         if let Some(at) = end {
             out.push_str(&text[from..start]);
             out.push_str(redact::MASK);
@@ -859,6 +863,10 @@ mod tests {
         for shown in [masked(typed), echoed(typed), masked_text(typed)] {
             assert_eq!(shown, "see https://<redacted>@forge.test/o/r please");
         }
+        // An `@` ends a password only after a `user:` with no space before its `:`: prose
+        // naming a host then someone stays as it is.
+        let prose = "the remote https://forge.test is down; ping @alice";
+        assert_eq!(masked_text(prose), prose);
         // One with no space before its `@` is the word maskers' as before.
         assert_eq!(
             masked_text("see https://forge.test/o/r/@x and a@b"),
