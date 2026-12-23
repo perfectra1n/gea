@@ -2195,3 +2195,26 @@ fn a_helper_in_gits_xdg_file_is_moved_in_that_file() {
     assert!(git_file(&file, &["--get-all", &new]).contains("auth git-credential"), "{stderr}");
     assert_eq!(git_file(&file, &["--get-all", &old]), "", "{stderr}");
 }
+
+/// Bug this prevents: a moved host's `credential.<old>` section renamed after a
+/// `credential.<new>` section already in the file, so its `helper = ""` reset, now later,
+/// turned off the helpers set there. Only gea's own entries move then.
+#[test]
+fn a_moved_helper_does_not_turn_off_one_already_set_for_the_new_address() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let file = dir.path().join("gitconfig");
+    let (old, new) = (
+        format!("credential.http://localhost:{port}.helper"),
+        format!("credential.https://localhost:{port}.helper"),
+    );
+    git_file(&file, &["--add", &new, "store"]);
+    git_file(&file, &["--add", &old, ""]);
+    git_file(&file, &["--add", &old, "!/usr/local/bin/gea auth git-credential"]);
+    let stderr = relogin_after_the_move(dir.path(), port, &[("GIT_CONFIG_GLOBAL", file.clone())]);
+    let helpers: Vec<String> =
+        git_file(&file, &["--get-all", &new]).lines().map(str::to_owned).collect();
+    assert_eq!(helpers.first().map(String::as_str), Some("store"), "{helpers:?}\n{stderr}");
+    assert!(helpers.iter().any(|h| h.contains("auth git-credential")), "{helpers:?}\n{stderr}");
+    assert!(!helpers.iter().skip(1).any(String::is_empty), "a reset after store: {helpers:?}");
+}

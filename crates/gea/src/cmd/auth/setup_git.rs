@@ -679,7 +679,10 @@ pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
 /// Move git's entries for the saved instance `entry` from `from`, the address it moved from, to
 /// its address now, in each file of the scopes `setup-git` writes (the global ones, `~/.gitconfig`
 /// and git's XDG file, and this checkout's) where gea's helper is set for `from`, each by its
-/// own path: the `credential.<from>` section is renamed (`useHttpPath` included). The TLS settings git needs for the new address (`http.<root>.sslCAInfo`, `sslCert`, `sslKey`)
+/// own path: the `credential.<from>` section is renamed (`useHttpPath` included), or, where the
+/// file already has a `credential.<to>` section, only gea's own entries move to it (its helper and
+/// `useHttpPath`, never the empty reset, which would turn off the helpers set there before it).
+/// The TLS settings git needs for the new address (`http.<root>.sslCAInfo`, `sslCert`, `sslKey`)
 /// are set there too, as `setup-git` sets them. gea's helper for `from` set anywhere else (the
 /// system's file, a file one of them includes, git's command line), or where git refuses a
 /// write, is said with the command that sets the new address up. Everything is said on stderr.
@@ -802,14 +805,42 @@ fn global_files() -> Vec<String> {
 }
 
 /// Move `credential.<from>` to `credential.<to>` in one git configuration file, through `file`
-/// (`git config --file <it>` with the arguments given).
+/// (`git config --file <it>` with the arguments given): renamed whole, or, where the file
+/// already has a `credential.<to>` section, gea's own helper and `useHttpPath` alone moved into
+/// it, so the old section's empty reset never comes after the helpers set there.
 fn move_in_file(
     file: &dyn Fn(&[&str]) -> std::result::Result<String, String>,
     from: &str,
     to: &str,
 ) -> std::result::Result<(), String> {
     let (old, new) = (format!("credential.{from}"), format!("credential.{to}"));
-    file(&["--rename-section", &old, &new]).map(drop)
+    let already = file(&["--get-regexp", &format!("^{}\\.", exactly_key(&new))])
+        .is_ok_and(|out| !out.trim().is_empty());
+    if !already {
+        return file(&["--rename-section", &old, &new]).map(drop);
+    }
+    let helpers = file(&["--get-all", &format!("{old}.helper")]).unwrap_or_default();
+    for value in helpers.lines().map(str::trim).filter(|v| gea_helper_path(v).is_some()) {
+        file(&["--add", &format!("{new}.helper"), value])?;
+    }
+    if let Ok(sent) = file(&["--get", &format!("{old}.useHttpPath")]) {
+        file(&[&format!("{new}.useHttpPath"), sent.trim()])?;
+        let _ = file(&["--unset-all", &format!("{old}.useHttpPath")]);
+    }
+    let _ = file(&["--unset-all", &format!("{old}.helper"), ANY_GEA]);
+    Ok(())
+}
+
+/// `key` with what a regular expression reads as special escaped, to match it as written.
+fn exactly_key(key: &str) -> String {
+    let mut out = String::new();
+    for c in key.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Every gea helper `git` reads for `helper` (a `credential.<url>.helper` key), as its scope
@@ -1547,7 +1578,8 @@ mod tests {
                 GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
             )
             .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
-            // No checkout's file, and the rename refused.
+            // No checkout's file, no `credential.<to>` section yet, and the rename refused.
+            .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(255, "error: could not lock config file"));
         let (_, said) = moved_with(&git);
@@ -1568,7 +1600,8 @@ mod tests {
                 GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
             )
             .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
-            // No checkout's file, the rename, a refused write.
+            // No checkout's file, no `credential.<to>` section yet, the rename, a refused write.
+            .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::success())
             .with_response(GitOutput::failure(255, "error: could not lock config file"));
