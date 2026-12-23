@@ -1004,29 +1004,24 @@ pub(crate) async fn resolve_file(
     if looks_like_file(given) {
         return Err(not_found());
     }
-    // A display name with an `@` and a `//` in it is refused, bluntly, unless a workflow has
-    // that name exactly: an address with an `@` may hide a password in more shapes than any
+    // A display name with an `@` after a `//` in it is refused, bluntly, unless a workflow has
+    // that name: an address with an `@` may hide a password in more shapes than any
     // reading tells apart (a space in it, a port-like start, an ssh token for a user). Nothing
     // was sent with it: the names are compared here. It is not quoted.
-    let blunt = given.contains('@') && given.contains("//");
+    let blunt = gitea_core::types::holds_unreadable_url(given);
     let parsed = read_all(api, slug, &files, git_ref).await?;
     let named: Vec<(String, &ContentsResponse)> =
         files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
     if blunt {
-        // Every exact hit, ignoring case as any name is matched: more than one is refused with
-        // their files, as any ambiguous name is, the name itself not quoted.
-        let hits: Vec<&ContentsResponse> = named
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(given))
-            .map(|(_, e)| *e)
-            .collect();
-        return match hits.as_slice() {
-            [entry] => Ok((*entry).clone()),
-            [] => Err(unquoted_refusal().into()),
-            _ => Err(support::usage(format!(
+        // Matched as any name is (exactly, else ignoring case); one no workflow has, or more
+        // than one has, is refused without quoting it.
+        return match support::resolve::pick(&named, given, |(name, _)| name, Matching::IgnoreCase) {
+            Ok((_, entry)) => Ok((*entry).clone()),
+            Err(Miss::None { .. }) => Err(unquoted_refusal().into()),
+            Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
                 "{} workflows in {slug} have that name ({}); pass the file name instead",
                 hits.len(),
-                hits.iter().map(|e| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
+                hits.iter().map(|(_, e)| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
             ))),
         };
     }
@@ -1849,6 +1844,12 @@ mod tests {
         let slug = RepoSlug::new("o", "r");
         assert_eq!(workflow_arg(named).unwrap(), named);
         assert_eq!(resolve_file(&api, &slug, named, None).await.unwrap().name, "mirror.yml");
+        // A name whose `@` comes before its `//` holds no such address: not found, as any name
+        // no workflow has.
+        let e = resolve_file(&api, &slug, "Notify ops@corp.org via https://chat.example/x", None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
         // Ignoring case, as any name is matched.
         let upper = "MIRROR TO //FORGE.TEST/@ACME.IO";
         assert_eq!(resolve_file(&api, &slug, upper, None).await.unwrap().name, "mirror.yml");
