@@ -1480,6 +1480,7 @@ pub mod testing {
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
         static CREDENTIAL: RefCell<Option<CredentialState>> = const { RefCell::new(None) };
         static WARNINGS: RefCell<Vec<Error>> = const { RefCell::new(Vec::new()) };
+        static RETRY: RefCell<Option<RetryPolicy>> = const { RefCell::new(None) };
     }
 
     /// How many seam runtimes have been built with `transport`, on any thread: for a test that a
@@ -1518,6 +1519,12 @@ pub mod testing {
         CREDENTIAL.with(|c| *c.borrow_mut() = Some(state));
     }
 
+    /// Have the next runtime this thread builds retry by `policy` (a seam's client retries
+    /// nothing otherwise): for a test of what a command sends again.
+    pub fn retry(policy: RetryPolicy) {
+        RETRY.with(|r| *r.borrow_mut() = Some(policy));
+    }
+
     /// Make every [`Runtime::new`] on this thread use `seam` until [`clear`].
     pub fn install(seam: Seam) {
         SEAM.with(|s| *s.borrow_mut() = Some(seam));
@@ -1529,6 +1536,7 @@ pub mod testing {
         SETTINGS.with(|c| c.borrow_mut().clear());
         CREDENTIAL.with(|c| *c.borrow_mut() = None);
         WARNINGS.with(|w| w.borrow_mut().clear());
+        RETRY.with(|r| *r.borrow_mut() = None);
     }
 
     /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:
@@ -1697,7 +1705,7 @@ pub mod testing {
             client_builder(BASE, Credentials::new(Auth::token("t")), &Connection::default())
                 .on_warning(kept.sink(About::Client))
                 .transport(seam.transport)
-                .retry(RetryPolicy::none())
+                .retry(RETRY.with(|r| r.borrow_mut().take()).unwrap_or_else(RetryPolicy::none))
                 .probe_404(false)
                 .build()?;
         let git = guarded(GitCli::default(), None);
