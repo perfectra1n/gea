@@ -135,8 +135,9 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
     };
     if gitea_core::context::git::files_in_the_way(&out.stderr).is_some()
         || gitea_core::context::git::files_git_would_remove(&out.stderr).is_some()
+        || gitea_core::context::git::dirs_git_would_empty(&out.stderr).is_some()
     {
-        return in_the_way(Err(failure()), "fast-forward");
+        return in_the_way(git, Err(failure()), "fast-forward");
     }
     if !git.is_ancestor(&format!("refs/heads/{branch}"), target)? {
         return Ok(Forwarded::Diverged);
@@ -515,7 +516,7 @@ pub fn reset_checked_out(
             "not resetting {branch}: it moved while this ran (it was at {old}); run this again"
         ))));
     }
-    Reset { ran: true, result: in_the_way(git.checkout(reset), "checkout") }
+    Reset { ran: true, result: in_the_way(git, git.checkout(reset), "checkout") }
 }
 
 /// Before `-f` moves `branch` from `old` (its tip, as read by the caller, who resets only from
@@ -615,10 +616,13 @@ pub fn name_commits(commits: &[(String, String)]) -> String {
 /// failure is returned as it was.
 ///
 /// Files git would *remove* instead (a tracked directory going where an untracked file sits) are
-/// said as such: the {what} would remove them.
-pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
-    moved.map_err(|err| match Blocked::of(&err) {
-        Some(blocked) => {
+/// said as such: the {what} would remove them; so are those in a directory it would replace,
+/// read in `git` ([`Blocked::of_in`]).
+pub fn in_the_way<T>(git: &dyn GitCtx, moved: Result<T>, what: &str) -> Result<T> {
+    moved.map_err(|err| match Blocked::of_in(git, &err) {
+        // Ctrl-C while the files were listed: that, not the refusal.
+        Err(cancelled) => cancelled,
+        Ok(Some(blocked)) => {
             let them = blocked.them();
             super::usage(format!(
                 "the {what} would {}; move {them} aside (or delete {them}), then run the command \
@@ -626,20 +630,28 @@ pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
                 blocked.said()
             ))
         }
-        None => err,
+        Ok(None) => err,
     })
 }
 
 /// The local files git refused a checkout or fast-forward over: untracked or ignored files it
-/// would overwrite, and untracked files it would remove. git names each kind under its own line
-/// and may refuse for both at once, so both are kept: moving one kind aside would only meet the
-/// refusal over the other.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// would overwrite, untracked files it would remove, and the files in directories it would
+/// replace. git names each kind under its own line and may refuse for several at once, so all
+/// are kept: moving one kind aside would only meet the refusal over another.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Blocked {
     /// Untracked or ignored files the move would overwrite.
     pub overwrite: Vec<String>,
     /// Untracked files the move would remove.
     pub remove: Vec<String>,
+    /// Untracked or ignored files in a directory the move would replace with a file (gea's
+    /// moves run with `--no-overwrite-ignore`, so git keeps ignored ones too): the first
+    /// [`SHOWN`] of them, which is all a message names, as a build directory can hold many.
+    pub lose: Vec<String>,
+    /// How many more there are past [`Blocked::lose`].
+    pub lose_more: usize,
+    /// Such directories whose files could not be listed, each as `dir/`.
+    pub dirs: Vec<String>,
 }
 
 impl Blocked {
@@ -647,39 +659,90 @@ impl Blocked {
     pub fn of(err: &gitea_core::Error) -> Option<Self> {
         let overwrite = gitea_core::context::git::in_the_way(err).unwrap_or_default();
         let remove = gitea_core::context::git::removed_in_the_way(err).unwrap_or_default();
-        (!overwrite.is_empty() || !remove.is_empty()).then_some(Self { overwrite, remove })
+        let found = Self { overwrite, remove, ..Self::default() };
+        (!found.overwrite.is_empty() || !found.remove.is_empty()).then_some(found)
+    }
+
+    /// [`Blocked::of`], and git refusing to replace directories over the files in them ("would
+    /// lose untracked files in them"), which it names only by the directory: the untracked and
+    /// ignored files there, listed in `git` (the directory, when they cannot be). Ctrl-C while
+    /// they are listed is the error.
+    pub fn of_in(git: &dyn GitCtx, err: &gitea_core::Error) -> Result<Option<Self>> {
+        let found = Self::of(err);
+        let Some(emptied) = gitea_core::context::git::emptied_in_the_way(err) else {
+            return Ok(found);
+        };
+        // git may name several kinds at once: the directories' files join the rest.
+        let mut blocked = found.unwrap_or_default();
+        for dir in &emptied {
+            let top = format!(":(top,literal){dir}");
+            // `--others` without an exclude: the ignored files as well as the untracked.
+            let argv = ["ls-files", "--others", "--full-name", "-z", "--", &top];
+            // Read as git wrote it: `-z` ends each name with a NUL, and a name may end in a
+            // space, which a trimmed reading would cut.
+            let listed = match git.run(&argv) {
+                Ok(out) => out.stdout,
+                Err(e) if matches!(e.kind(), gitea_core::ErrorKind::Cancelled) => return Err(e),
+                Err(_) => String::new(),
+            };
+            // `ls-files` names each path once, and each directory's are its own: only counted
+            // past the few a message shows.
+            let mut any = false;
+            for file in listed.split('\0').filter(|f| !f.is_empty()) {
+                any = true;
+                if blocked.lose.len() < SHOWN {
+                    blocked.lose.push(file.to_owned());
+                } else {
+                    blocked.lose_more += 1;
+                }
+            }
+            if !any {
+                blocked.dirs.push(format!("{dir}/"));
+            }
+        }
+        Ok(Some(blocked))
     }
 
     /// What the move would do to them: "overwrite 1 untracked or ignored file you have locally:
     /// a, and remove 1 untracked file you have locally: b", at most five of each named.
     pub fn said(&self) -> String {
         let kinds = [
-            (&self.overwrite, "overwrite", "untracked or ignored"),
-            (&self.remove, "remove", "untracked"),
+            (&self.overwrite[..], 0, "overwrite", "untracked or ignored"),
+            (&self.remove[..], 0, "remove", "untracked"),
+            (&self.lose[..], self.lose_more, "remove", "untracked or ignored"),
         ];
-        let said: Vec<String> = kinds
+        let mut said: Vec<String> = kinds
             .into_iter()
             .filter(|(paths, ..)| !paths.is_empty())
-            .map(|(paths, does, which)| refused_as(paths, does, which))
+            .map(|(paths, more, does, which)| refused_as(paths, more, does, which))
             .collect();
+        if !self.dirs.is_empty() {
+            let dirs: Vec<String> = self.dirs.iter().map(|d| defang_line(d)).collect();
+            said.push(format!("remove the files you have locally in {}", dirs.join(", ")));
+        }
         said.join(", and ")
     }
 
     /// `it` for one file, `them` for several.
     pub fn them(&self) -> &'static str {
-        if self.overwrite.len() + self.remove.len() == 1 { "it" } else { "them" }
+        let files = self.overwrite.len() + self.remove.len() + self.lose.len() + self.lose_more;
+        if files == 1 && self.dirs.is_empty() { "it" } else { "them" }
     }
 }
 
-/// "overwrite 2 untracked or ignored files you have locally: a, b", at most five named.
-fn refused_as(paths: &[String], does: &str, which: &str) -> String {
-    const SHOWN: usize = 5;
+/// How many files of each kind [`Blocked::said`] names.
+const SHOWN: usize = 5;
+
+/// "overwrite 2 untracked or ignored files you have locally: a, b", at most [`SHOWN`] named,
+/// of `paths` and `more` past them.
+fn refused_as(paths: &[String], more: usize, does: &str, which: &str) -> String {
     let mut list: Vec<String> = paths.iter().take(SHOWN).map(|p| defang_line(p)).collect();
-    if paths.len() > SHOWN {
-        list.push(format!("and {} more", paths.len() - SHOWN));
+    let total = paths.len() + more;
+    if total > list.len() {
+        list.push(format!("and {} more", total - list.len()));
     }
-    let s = if paths.len() == 1 { "" } else { "s" };
-    format!("{does} {} {which} file{s} you have locally: {}", paths.len(), list.join(", "))
+    let s = if total == 1 { "" } else { "s" };
+    format!("{does} {total} {which} file{s} you have locally: {}", list.join(", "))
 }
 
 #[cfg(test)]
@@ -1271,6 +1334,192 @@ mod tests {
         assert_eq!(fast_forward_to(&dirty, "main", "tip").unwrap(), Forwarded::Uncommitted);
     }
 
+    /// Bug this prevents: switching branches refused because a directory holding untracked
+    /// files would become a file ("would lose untracked files in them"), said in git's words
+    /// with only the directory named. The files are named, as files the move would remove.
+    #[test]
+    fn untracked_files_in_a_directory_git_would_replace_are_named() {
+        use gitea_core::context::git::{Checkout, GitCli};
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let sh = |args: &[&str]| sh_in(repo.path(), args);
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.path().join("a"), "a file\n").unwrap();
+        sh(&["add", "a"]);
+        sh(&["commit", "-q", "-m", "a is a file"]);
+        sh(&["checkout", "-q", "-b", "topic"]);
+        sh(&["rm", "-q", "a"]);
+        std::fs::create_dir(repo.path().join("a")).unwrap();
+        std::fs::write(repo.path().join("a/tracked"), "x\n").unwrap();
+        sh(&["add", "a/tracked"]);
+        sh(&["commit", "-q", "-m", "a is a directory"]);
+        std::fs::write(repo.path().join("a/notes.md"), "mine\n").unwrap();
+        // Bug this prevents: an ignored file there left out, though gea's checkouts run with
+        // `--no-overwrite-ignore`, so git keeps it from being lost too. It is named.
+        std::fs::write(repo.path().join(".git/info/exclude"), "*.log\n").unwrap();
+        std::fs::write(repo.path().join("a/build.log"), "noise\n").unwrap();
+        let git = GitCli::in_dir(repo.path());
+        let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
+        assert_eq!(Blocked::of(&e), None, "git's words name only the directory");
+        let blocked = Blocked::of_in(&git, &e).unwrap().expect("named");
+        let lose = vec!["a/build.log".to_owned(), "a/notes.md".to_owned()];
+        assert_eq!(blocked, Blocked { lose, ..Blocked::default() });
+        let said = blocked.said();
+        assert!(
+            said.contains(
+                "remove 2 untracked or ignored files you have locally: a/build.log, a/notes.md"
+            ),
+            "{said}"
+        );
+        // Bug this prevents: `pr checkout`, a forced reset and a fast-forward, refused the same
+        // way, saying git's words alone. Each names the files.
+        let said = in_the_way(&git, git.checkout(&Checkout::Rev("main".into())), "checkout")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            said.contains("untracked or ignored files you have locally: a/build.log"),
+            "{said}"
+        );
+    }
+
+    /// Bug this prevents: a directory git would replace holding a build's worth of ignored files
+    /// (a hundred thousand), each compared with every one kept before it and all of them kept,
+    /// for a message that names five. The first five are kept and the rest counted, at once.
+    #[test]
+    fn a_directory_of_many_files_is_counted_not_kept() {
+        let err = gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
+            command: "git checkout main".to_owned(),
+            stderr: "error: Updating the following directories would lose untracked files in \
+                     them:\n\ta\n\nAborting"
+                .to_owned(),
+            status: Some(1),
+        });
+        let many = ListsWith(gitea_core::context::git::FakeGit::repo(), || {
+            let listed: String = (0..100_000).map(|i| format!("a/build/{i}.o\0")).collect();
+            Ok(gitea_core::context::git::GitOutput::success().with_stdout(listed))
+        });
+        let started = std::time::Instant::now();
+        let blocked = Blocked::of_in(&many, &err).unwrap().expect("named");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!((blocked.lose.len(), blocked.lose_more), (5, 99_995));
+        let said = blocked.said();
+        assert!(said.starts_with("remove 100000 untracked or ignored files"), "{said}");
+        assert!(said.ends_with("a/build/4.o, and 99995 more"), "{said}");
+    }
+
+    /// Bug this prevents: a file in a directory git would replace whose name ends in a space
+    /// named without it (the listing was trimmed), so moving it aside by that name failed.
+    #[test]
+    fn a_name_ending_in_a_space_is_named_whole() {
+        let err = gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
+            command: "git checkout main".to_owned(),
+            stderr: "error: Updating the following directories would lose untracked files in \
+                     them:\n\ta\n\nAborting"
+                .to_owned(),
+            status: Some(1),
+        });
+        let spaced = ListsWith(gitea_core::context::git::FakeGit::repo(), || {
+            Ok(gitea_core::context::git::GitOutput::success().with_stdout("a/notes \0".to_owned()))
+        });
+        let blocked = Blocked::of_in(&spaced, &err).unwrap().expect("named");
+        assert_eq!(blocked.lose, ["a/notes "]);
+    }
+
+    /// `git` answering `ls-files` with `out`, and every other command as [`FakeGit`] does.
+    struct ListsWith(
+        gitea_core::context::git::FakeGit,
+        fn() -> Result<gitea_core::context::git::GitOutput>,
+    );
+
+    impl GitCtx for ListsWith {
+        fn exec(
+            &self,
+            argv: &[std::ffi::OsString],
+            io: gitea_core::context::git::GitIo,
+        ) -> Result<gitea_core::context::git::GitOutput> {
+            if argv.first().is_some_and(|a| a == "ls-files") {
+                return (self.1)();
+            }
+            self.0.exec(argv, io)
+        }
+        fn git_dir(&self) -> Result<Option<std::path::PathBuf>> {
+            self.0.git_dir()
+        }
+        fn remotes(&self) -> Result<Vec<gitea_core::context::git::Remote>> {
+            self.0.remotes()
+        }
+        fn config_get(&self, key: &str) -> Result<Option<String>> {
+            self.0.config_get(key)
+        }
+        fn config_get_regexp(&self, pattern: &str) -> Result<Vec<(String, String)>> {
+            self.0.config_get_regexp(pattern)
+        }
+        fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
+            self.0.config_set_local(key, value)
+        }
+        fn config_unset_local(&self, key: &str) -> Result<()> {
+            self.0.config_unset_local(key)
+        }
+        fn current_branch(&self) -> Result<Option<String>> {
+            self.0.current_branch()
+        }
+        fn remote_head(&self, remote: &str) -> Result<Option<String>> {
+            self.0.remote_head(remote)
+        }
+    }
+
+    /// Bug this prevents: Ctrl-C while the files in a directory git would replace were listed
+    /// taken for a listing that failed, and the refusal said instead (exit 2, not 130); and a
+    /// listing that failed said as "1 untracked file", the directory. Ctrl-C is the error; the
+    /// directory is said as one.
+    #[test]
+    fn listing_a_directory_git_would_replace_is_cancelled_or_said_as_a_directory() {
+        let err = gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
+            command: "git checkout main".to_owned(),
+            stderr: "error: Updating the following directories would lose untracked files in \
+                     them:\n\ta\n\nAborting"
+                .to_owned(),
+            status: Some(1),
+        });
+        let cancelled = ListsWith(gitea_core::context::git::FakeGit::repo(), || {
+            Err(gitea_core::Error::new(gitea_core::ErrorKind::Cancelled))
+        });
+        let e = Blocked::of_in(&cancelled, &err).unwrap_err();
+        assert_eq!(e.exit_code(), 130, "{e:?}");
+        let failed = ListsWith(gitea_core::context::git::FakeGit::repo(), || {
+            Ok(gitea_core::context::git::GitOutput::failure(128, "fatal: boom"))
+        });
+        let blocked = Blocked::of_in(&failed, &err).unwrap().expect("the directory");
+        assert_eq!(blocked.said(), "remove the files you have locally in a/");
+        assert_eq!(blocked.them(), "them");
+    }
+
+    /// Bug this prevents: git refusing over a file it would overwrite and a directory whose
+    /// untracked files it would lose, at once, said with the first alone. Both are named.
+    #[test]
+    fn files_in_the_way_and_a_directory_git_would_replace_are_named_together() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        sh_in(repo.path(), &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(repo.path().join("d")).unwrap();
+        std::fs::write(repo.path().join("d/mine.md"), "mine\n").unwrap();
+        let err = gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
+            command: "git checkout main".to_owned(),
+            stderr: "error: The following untracked working tree files would be overwritten by \
+                     checkout:\n\tlocal.toml\nPlease move or remove them before you switch \
+                     branches.\nerror: Updating the following directories would lose untracked \
+                     files in them:\n\td\n\nAborting"
+                .to_owned(),
+            status: Some(1),
+        });
+        let git = gitea_core::context::git::GitCli::in_dir(repo.path());
+        let blocked = Blocked::of_in(&git, &err).unwrap().expect("named");
+        let (overwrite, lose) = (vec!["local.toml".to_owned()], vec!["d/mine.md".to_owned()]);
+        assert_eq!(blocked, Blocked { overwrite, lose, ..Blocked::default() });
+    }
+
     /// Files git would remove are said as removed, not as overwritten.
     #[test]
     fn files_git_would_remove_are_said_as_removed() {
@@ -1281,7 +1530,8 @@ mod tests {
                 .to_owned(),
             status: Some(1),
         });
-        let e = in_the_way::<()>(Err(err), "checkout").unwrap_err();
+        let e = in_the_way::<()>(&gitea_core::context::git::FakeGit::repo(), Err(err), "checkout")
+            .unwrap_err();
         let said = e.to_string();
         assert!(
             said.contains("would remove 1 untracked file") && said.contains("old/file"),
@@ -1304,7 +1554,10 @@ mod tests {
                 .to_owned(),
             status: Some(1),
         });
-        let said = in_the_way::<()>(Err(err), "checkout").unwrap_err().to_string();
+        let said =
+            in_the_way::<()>(&gitea_core::context::git::FakeGit::repo(), Err(err), "checkout")
+                .unwrap_err()
+                .to_string();
         assert!(said.contains("would overwrite 1 untracked or ignored file"), "{said}");
         assert!(said.contains("local.toml") && said.contains("old/file"), "{said}");
         assert!(said.contains("remove 1 untracked file"), "{said}");

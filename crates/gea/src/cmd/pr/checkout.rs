@@ -119,7 +119,7 @@ fn checkout(
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
-        support::in_the_way(git.checkout(&Checkout::Detach(head.clone())), "checkout")?;
+        support::in_the_way(git, git.checkout(&Checkout::Detach(head.clone())), "checkout")?;
         if let Err(e) = record_detached(git, index, &head) {
             support::warn(&format!("could not record #{index}'s head under {DETACHED}: {e}"));
         }
@@ -328,7 +328,7 @@ fn place(
 /// git can still refuse the switch (an untracked or ignored file in the way); the branch has
 /// moved by then, so the refusal says so, and how to put it back.
 fn switch_to(git: &dyn GitCtx, branch: &str, before: Option<&str>) -> Result<()> {
-    support::in_the_way(git.checkout(&Checkout::Rev(branch.to_owned())), "checkout")
+    support::in_the_way(git, git.checkout(&Checkout::Rev(branch.to_owned())), "checkout")
         .map_err(|e| moved_before(e, branch, before, "the switch was refused"))
 }
 

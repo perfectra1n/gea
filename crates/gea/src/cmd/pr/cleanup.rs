@@ -318,7 +318,7 @@ pub fn prune(
             if gitea_core::dry_run::withheld(&e) {
                 return Err(e);
             }
-            let why = if let Some(blocked) = Blocked::of(&e) {
+            let why = if let Some(blocked) = Blocked::of_in(git, &e)? {
                 KeptBecause::InTheWay(blocked)
             } else if let Ok(Some(path)) = git.branch_in_use(&base) {
                 KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
@@ -1092,7 +1092,7 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> Result<FastFo
             },
         },
         Ok(false) => FastForward::Failed,
-        Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),
+        Err(e) => Blocked::of_in(git, &e)?.map_or(FastForward::Failed, FastForward::InTheWay),
     })
 }
 
@@ -1545,6 +1545,52 @@ mod tests {
         assert_eq!(sh(&["branch", "--show-current"]), "topic");
     }
 
+    /// Bug this prevents: on the merged branch, the switch to the base refused because a
+    /// directory holding untracked files would become a file, kept with git's words alone,
+    /// which name only the directory. The files are named, as ones the switch would remove.
+    #[test]
+    fn a_switch_refused_over_untracked_files_in_a_directory_names_them() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = gea_testenv::git();
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a"), "a file\n").unwrap();
+        sh(&["add", "a"]);
+        sh(&["commit", "-q", "-m", "a is a file"]);
+        sh(&["checkout", "-q", "-b", "topic"]);
+        sh(&["rm", "-q", "a"]);
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::write(root.join("a/tracked"), "x\n").unwrap();
+        sh(&["add", "a/tracked"]);
+        sh(&["commit", "-q", "-m", "a is a directory"]);
+        std::fs::write(root.join("a/notes.md"), "mine\n").unwrap();
+        let mut pr = found("them/proj");
+        if let Some(head) = pr.pr.head.as_mut() {
+            head.sha = sh(&["rev-parse", "HEAD"]);
+        }
+        let pruned = prune(&GitCli::in_dir(root), &pr, Some("origin"), Match::Name).unwrap();
+        let Pruned::Kept { why: KeptBecause::InTheWay(blocked), .. } = &pruned else {
+            panic!("{pruned:?}")
+        };
+        assert_eq!(blocked.lose, ["a/notes.md"]);
+        let (_, said) = after_merge(&pruned).expect("said");
+        let removed = "remove 1 untracked or ignored file you have locally: a/notes.md";
+        assert!(said.contains(removed), "{said}");
+    }
+
     /// Bug this prevents: a switch to the base git refused for its own reason (local changes,
     /// say) reported as "uncommitted changes?", a guess. The refusal carries git's own words.
     #[test]
@@ -1632,7 +1678,7 @@ mod tests {
         for why in [
             KeptBecause::HeadUnavailable,
             KeptBecause::Unpushed,
-            KeptBecause::InTheWay(Blocked { overwrite: vec!["a".into()], remove: vec![] }),
+            KeptBecause::InTheWay(Blocked { overwrite: vec!["a".into()], ..Blocked::default() }),
             KeptBecause::BaseElsewhere { base: "main".into(), path: "/w".into() },
         ] {
             let pruned = Pruned::Kept { branch: evil.to_owned(), why: why.clone() };

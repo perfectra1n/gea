@@ -510,11 +510,12 @@ pub trait GitCtx {
         args.extend(self.end_of_options());
         args.push(target);
         let out = self.try_run(&args)?;
-        // Untracked or ignored files in the way, or that the move would remove, are not a
-        // divergence: the caller says which.
+        // Untracked or ignored files in the way, that the move would remove, or in a directory
+        // it would replace, are not a divergence: the caller says which.
         if !out.ok
             && (files_in_the_way(&out.stderr).is_some()
-                || files_git_would_remove(&out.stderr).is_some())
+                || files_git_would_remove(&out.stderr).is_some()
+                || dirs_git_would_empty(&out.stderr).is_some())
         {
             return Err(failed(&args, &out));
         }
@@ -824,6 +825,14 @@ pub fn files_git_would_remove(stderr: &str) -> Option<Vec<String>> {
     refused_files(stderr, "untracked working tree files would be removed by")
 }
 
+/// The directories git refused to replace over the untracked files in them (a branch that puts
+/// a file where a directory holding untracked files is): "Updating the following directories
+/// would lose untracked files in them: …". `None` otherwise, or when local changes stopped it
+/// too.
+pub fn dirs_git_would_empty(stderr: &str) -> Option<Vec<String>> {
+    refused_files(stderr, "would lose untracked files in them")
+}
+
 /// The tab-indented paths under git's refusal line containing `marker`, when that is the whole
 /// of why it stopped.
 fn refused_files(stderr: &str, marker: &str) -> Option<Vec<String>> {
@@ -849,6 +858,14 @@ pub fn in_the_way(err: &Error) -> Option<Vec<String>> {
 pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
     match err.kind() {
         ErrorKind::GitFailed { stderr, .. } => files_git_would_remove(stderr),
+        _ => None,
+    }
+}
+
+/// [`dirs_git_would_empty`] for a failed git command.
+pub fn emptied_in_the_way(err: &Error) -> Option<Vec<String>> {
+    match err.kind() {
+        ErrorKind::GitFailed { stderr, .. } => dirs_git_would_empty(stderr),
         _ => None,
     }
 }

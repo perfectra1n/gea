@@ -82,6 +82,8 @@ pub struct FakeGit {
     in_the_way: Vec<String>,
     /// Untracked files `merge --ff-only` refuses to remove.
     removed_in_the_way: Vec<String>,
+    /// Directories `merge --ff-only` and checkout refuse to replace over the files in them.
+    emptied_in_the_way: Vec<String>,
     /// Branches checked out in other worktrees, for `git worktree list --porcelain`.
     worktree_branches: Vec<String>,
 
@@ -276,6 +278,14 @@ impl FakeGit {
         self
     }
 
+    /// Directories the next `merge --ff-only` or checkout would replace with a file, which git
+    /// refuses to do over the files in them, naming only the directory.
+    #[must_use]
+    pub fn with_emptied_in_the_way(mut self, dirs: &[&str]) -> Self {
+        self.emptied_in_the_way.extend(dirs.iter().map(|d| (*d).to_owned()));
+        self
+    }
+
     /// A branch checked out in another worktree of the clone.
     #[must_use]
     pub fn with_worktree_branch(mut self, branch: &str) -> Self {
@@ -297,8 +307,18 @@ impl FakeGit {
                  {what}:\n{listed}Please move or remove them before you {what}.\n"
             )
         };
+        let emptied = if self.emptied_in_the_way.is_empty() {
+            String::new()
+        } else {
+            let listed: String =
+                self.emptied_in_the_way.iter().map(|d| format!("\t{d}\n")).collect();
+            format!(
+                "error: Updating the following directories would lose untracked files in them:\n{listed}\n"
+            )
+        };
         let said = section(&self.in_the_way, "overwritten")
-            + &section(&self.removed_in_the_way, "removed");
+            + &section(&self.removed_in_the_way, "removed")
+            + &emptied;
         GitOutput::failure(1, format!("{said}Aborting"))
     }
 
@@ -551,7 +571,9 @@ impl GitCtx for FakeGit {
                 ));
             }
             ["checkout", "--no-overwrite-ignore", ..]
-                if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() =>
+                if !self.in_the_way.is_empty()
+                    || !self.removed_in_the_way.is_empty()
+                    || !self.emptied_in_the_way.is_empty() =>
             {
                 return Ok(self.refused("checkout"));
             }
@@ -602,7 +624,10 @@ impl GitCtx for FakeGit {
             }
             ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", _]
             | ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
-                if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() {
+                if !self.in_the_way.is_empty()
+                    || !self.removed_in_the_way.is_empty()
+                    || !self.emptied_in_the_way.is_empty()
+                {
                     return Ok(self.refused("merge"));
                 }
                 return Ok(if self.ff_only_succeeds {
