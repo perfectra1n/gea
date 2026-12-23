@@ -1446,18 +1446,28 @@ fn an_old_git_without_show_current_still_reads_the_branch() {
 #[test]
 fn the_callers_repository_is_left_alone() {
     gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_bare_name_with_host_is_pinned_with_the_host",
+        "a_configured_credential_username_is_no_binding_name",
         "a_helper_set_under_a_pattern_git_matches_is_found",
         "a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there",
         "a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it",
+        "a_new_pin_clears_every_older_one",
+        "a_pin_marks_the_remote_that_names_the_repository_on_its_host",
+        "a_pin_records_no_host_the_environment_named",
+        "a_pin_with_a_host_agrees_with_host_and_its_scheme",
+        "a_pin_with_its_host_settles_a_tied_checkout_for_either_instance",
         "a_run_url_needs_no_checkout_that_resolves",
         "a_slow_ssh_configuration_never_hangs_a_command",
         "a_workflow_runs_on_the_default_branch_with_no_git_to_ask",
+        "an_environment_user_not_saved_here_does_not_stop_a_command_in_a_checkout",
         "an_https_checkout_never_falls_back_to_its_instance_over_http",
         "an_old_git_without_config_type_still_sends_the_root_its_token",
         "an_old_git_without_show_current_still_reads_the_branch",
         "an_old_git_without_show_scope_still_shows_gea_as_the_helper",
         "conflicting_host_or_repository_sources_are_refused",
+        "nothing_names_a_repository_on_a_guessed_instance",
         "saving_an_instance_beside_one_set_up_for_git_keeps_git_answered",
+        "setting_up_an_instance_below_the_root_reads_its_own_path_back",
         "setting_up_an_instance_below_the_root_writes_nothing_of_the_roots",
         "setting_up_the_root_has_git_send_the_path_for_the_instances_below_it",
         "ssh_is_asked_once_per_alias",
@@ -1558,7 +1568,7 @@ fn setting_up_an_instance_below_the_root_reads_its_own_path_back() {
     write_hosts(dir.path(), Some(name), &[host_entry(name, &format!("{base}/sub"), "sub-token")]);
     let work = tmp();
     let clone = checkout(work.path(), &format!("{base}/sub/o/r.git"));
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["config", "--local", &format!("credential.{base}/sub.useHttpPath"), "false"])
         .current_dir(&clone)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1838,7 +1848,7 @@ fn a_pin_marks_the_remote_that_names_the_repository_on_its_host() {
     let work = tmp();
     let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(args)
             .current_dir(&clone)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1872,7 +1882,7 @@ fn a_configured_credential_username_is_no_binding_name() {
         Some("127.0.0.1:9"),
         &[host_entry("127.0.0.1:9", "http://127.0.0.1:9", "me-token")],
     );
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["config", "--file"])
         .arg(dir.path().join("gitconfig"))
         .args(["credential.username", "jdoe"])
@@ -1923,7 +1933,7 @@ fn a_configured_credential_username_is_no_binding_name() {
     // as a default would be, answering as the host's login. Set for this address, it binds;
     // set for another site, it is no more than the default.
     let set = |key: &str| {
-        let ok = std::process::Command::new("git")
+        let ok = gea_testenv::git()
             .args(["config", "--file"])
             .arg(dir.path().join("gitconfig"))
             .args([key, "jdoe"])
@@ -2015,7 +2025,7 @@ fn a_new_pin_clears_every_older_one() {
     let work = tmp();
     let clone = checkout(work.path(), &format!("{base}/o/r.git"));
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(args)
             .current_dir(&clone)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -2120,7 +2130,7 @@ fn a_bare_name_with_host_is_pinned_with_the_host() {
         .output()
         .expect("runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let pinned = std::process::Command::new("git")
+    let pinned = gea_testenv::git()
         .args(["config", "--get", "remote.origin.gea-resolved"])
         .current_dir(&clone)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -2148,7 +2158,7 @@ fn a_pin_records_no_host_the_environment_named() {
         .output()
         .expect("runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let pinned = std::process::Command::new("git")
+    let pinned = gea_testenv::git()
         .args(["config", "--get", "remote.origin.gea-resolved"])
         .current_dir(&clone)
         .env("GIT_CONFIG_NOSYSTEM", "1")
