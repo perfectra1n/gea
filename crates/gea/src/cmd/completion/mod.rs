@@ -346,6 +346,8 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
         }
     }
     if (-not $current) { $words.Add('') }
+    # The words travel joined by U+001F: one holding it would split, so complete nothing.
+    foreach ($word in $words) { if ($word.Contains([char]31)) { return } }
 
     # Passed in one variable, joined by U+001F, not as arguments: PowerShell 5.1 (and 7 with
     # Legacy argument passing) drops an empty argument to a native command. Running gea sets
@@ -827,6 +829,13 @@ mod tests {
         for c in ["0x2018", "0x2019", "0x201A", "0x201B", "0x201C", "0x201D", "0x201E"] {
             assert!(ps.contains(c), "{c}: {ps}");
         }
+    }
+
+    /// Bug this prevents: a word with U+001F in it, the separator the words travel to gea
+    /// joined by, split into two, so the wrong word was completed. Such a line completes nothing.
+    #[test]
+    fn the_powershell_script_refuses_a_word_holding_its_separator() {
+        assert!(script(Shell::PowerShell, true).contains("Contains([char]31)"));
     }
 
     /// Bug this prevents: setting `[Console]::OutputEncoding` throwing where there is no console

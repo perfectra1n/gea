@@ -229,6 +229,11 @@ $line = "gea issue list --host=$($ldquo)b.t$([char]0x201D) --web"
 $curlyEq = Complete $line ("gea issue list --host=$($ldquo)b".Length)
 Check 'a curly quote opened after = is not part of the value' (@($curlyEq | Where-Object { $_ -match 'b\.test' }).Count -gt 0) "$curlyEq"
 
+# The words reach gea joined by U+001F: a word with one in it would split, so nothing is
+# completed rather than the wrong word.
+$unit = @(Complete "gea issue list --search 'a$([char]31)b' --sta")
+Check 'a word with U+001F in it completes nothing' ($unit.Count -eq 0) "$unit"
+
 # A string with a variable in it PowerShell replaces whole, losing the variable: nothing is
 # offered for it.
 $var = Complete 'gea issue list --json "$x,ti'
