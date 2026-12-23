@@ -222,12 +222,34 @@ pub const KEPT: &str = "refs/gea/kept";
 /// How many names [`set_aside`] tries before giving up on keeping a tip, and with it the reset.
 const KEEP_ATTEMPTS: usize = 100;
 
+/// The most of the escaped branch name a kept ref's name carries: a file name may be 255 bytes,
+/// and the rest is the hash and the `@n` after it.
+const KEPT_LEAF_MAX: usize = 180;
+
 /// The `n`th name [`set_aside`] tries for `branch`'s old tip: one path component under [`KEPT`],
 /// so no two branches' can be a ref and a directory of each other (`/` as `%2F`, `@` as `%40`,
 /// and `%` as `%25` so those stay undone), and from the second on, `@n`, which no escaped branch
-/// name has.
+/// name has. Longer than [`KEPT_LEAF_MAX`], it is cut there (never inside a character or an
+/// escape) and followed by `%7E` and 8 hex digits of the whole name's SHA-256: an escaped `~`,
+/// which no branch name has, so no other branch's name is ever the same.
 fn kept_name(branch: &str, n: usize) -> String {
-    let leaf = branch.replace('%', "%25").replace('/', "%2F").replace('@', "%40");
+    let mut leaf = branch.replace('%', "%25").replace('/', "%2F").replace('@', "%40");
+    if leaf.len() > KEPT_LEAF_MAX {
+        let mut cut = KEPT_LEAF_MAX;
+        while !leaf.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        // A `%` within the last two bytes begins an escape the cut would split.
+        if let Some(at) = leaf[..cut].rfind('%')
+            && at + 3 > cut
+        {
+            cut = at;
+        }
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(branch.as_bytes());
+        let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        leaf = format!("{}%7E{hash}", &leaf[..cut]);
+    }
     if n == 1 { format!("{KEPT}/{leaf}") } else { format!("{KEPT}/{leaf}@{n}") }
 }
 
@@ -273,13 +295,19 @@ pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Kept> {
     else {
         return Ok(Kept(None));
     };
-    let mut last = None;
     for n in 1..=KEEP_ATTEMPTS {
         let name = kept_name(branch, n);
-        // One git would not take, or taken (by another tip, or by another gea meanwhile, which
-        // the create-only update refuses): the next.
-        if !git.succeeds(&["check-ref-format", &name])? || git.ref_id(&name)?.is_some() {
+        // Taken (by another tip): the next. Only that: any other failure (a name git will not
+        // take, a file system that will not) fails every name alike, and is said at once.
+        if git.ref_id(&name)?.is_some() {
             continue;
+        }
+        if !git.succeeds(&["check-ref-format", &name])? {
+            return Err(super::usage(defang_line(&format!(
+                "not resetting {branch}: git will not take {name} as the name to keep its old \
+                 tip {old} under; keep it on a branch with `{}` and run this again",
+                git_hint(&["branch", "NAME", &old])
+            ))));
         }
         match git.update_ref(&name, &old, None) {
             Ok(()) => {
@@ -292,16 +320,22 @@ pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Kept> {
                 ));
                 return Ok(Kept(Some(KeptTip { name, old, note })));
             }
-            Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-            Err(e) => last = Some(e),
+            // Taken meanwhile (another gea, refused by the create-only update): the next.
+            Err(e) if taken(&e) => {}
+            Err(e) => return Err(e),
         }
     }
     Err(super::usage(defang_line(&format!(
-        "not resetting {branch}: its old tip {old} could not be kept under {KEPT}/ ({}); keep it \
-         on a branch with `{}` and run this again",
-        last.map_or_else(|| "no free name".to_owned(), |e| e.to_string()),
+        "not resetting {branch}: every name to keep its old tip {old} under {KEPT}/ is taken; \
+         keep it on a branch with `{}` and run this again",
         git_hint(&["branch", "NAME", &old])
     ))))
+}
+
+/// Whether `update-ref` failed because the ref was there already, or another git was writing
+/// it: `reference already exists`, a lock file that `File exists`.
+fn taken(err: &gitea_core::Error) -> bool {
+    matches!(err.kind(), gitea_core::ErrorKind::GitFailed { stderr, .. } if stderr.contains("exists"))
 }
 
 /// How many tips [`set_aside`] keeps under [`KEPT`], and how to list and drop them, for `pr
@@ -417,6 +451,53 @@ mod tests {
     }
 
     use super::*;
+
+    /// Bug this prevents: a long nested branch escaped into one leaf past the 255-byte limit on
+    /// a file name, so every name failed and the forced reset was refused. The leaf is capped,
+    /// never mid-escape or mid-character, with a hash of the whole name after it.
+    #[test]
+    fn a_long_branch_is_kept_under_a_capped_name() {
+        use gitea_core::context::git::GitCli;
+        let long = format!("{}end", "seg/".repeat(75));
+        assert!(long.len() >= 300);
+        let leaf = |n| kept_name(&long, n).trim_start_matches("refs/gea/kept/").to_owned();
+        assert!(leaf(1).len() <= 200 && leaf(7).len() <= 200, "{}", leaf(1));
+        assert!(leaf(1).contains("%7E") && leaf(7).ends_with("@7"), "{}", leaf(7));
+        assert_ne!(leaf(1), kept_name(&format!("{}other", "seg/".repeat(75)), 1));
+        // Cut where an escape or a character would be split: before it.
+        for pad in 0..4 {
+            let name = format!("{}{}/{}", "x".repeat(170 + pad), "é".repeat(10), "y".repeat(40));
+            let leaf = kept_name(&name, 1);
+            let cut = leaf.trim_start_matches("refs/gea/kept/").split("%7E").next().unwrap();
+            let tail = &cut.as_bytes()[cut.len() - 2..];
+            assert!(!tail.contains(&b'%'), "{cut}");
+        }
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| -> String {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let main = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", &long]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let tip = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "main"]);
+        let git = GitCli::in_dir(root);
+        set_aside(&git, &long, &main).expect("kept").settle(&git, Ok(())).unwrap();
+        assert_eq!(sh(&["rev-parse", &kept_name(&long, 1)]), tip);
+    }
 
     /// Bug this prevents: a branch named `x@2` kept under the very name `x`'s second set-aside
     /// takes. `@` is escaped (`%40`), so only a suffix has one.
