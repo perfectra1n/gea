@@ -359,7 +359,29 @@ fn write_static(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<(
     let mut cmd = root();
     let mut body = Vec::new();
     clap_complete::generate(clap_complete::Shell::from(shell), &mut cmd, "gea", &mut body);
+    if shell == Shell::PowerShell {
+        body = ascii(&String::from_utf8_lossy(&body)).into_bytes();
+    }
     finish(&body, Kind::Static, out)
+}
+
+/// `text` in plain ASCII, for a PowerShell script: PowerShell 5.1 reads gea's output in an OEM
+/// code page, and a script saved through it (`| Set-Content`) would carry its non-ASCII help
+/// text re-encoded, and no longer match its checksum. The punctuation help text uses (`…`, `—`,
+/// `→`) becomes its ASCII spelling, and anything else `?`, never a quote mark.
+fn ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            c if c.is_ascii() => out.push(c),
+            '\u{2026}' => out.push_str("..."),
+            '\u{2014}' | '\u{2013}' => out.push('-'),
+            '\u{2192}' => out.push_str("->"),
+            // Never a quote: in the script's strings one would end the string.
+            _ => out.push('?'),
+        }
+    }
+    out
 }
 
 /// Which kind of script `gea completion` wrote.
@@ -694,6 +716,19 @@ mod tests {
         // Bug this prevents: the fallback, for when that path is gone, rewritten to the same
         // path, so a moved gea completed nothing instead of using the one on PATH.
         assert!(ps.contains("-PathType Leaf)) { $program = 'gea' }"), "{ps}");
+    }
+
+    /// Bug this prevents: a PowerShell script saved through PowerShell (doctor's own
+    /// `| Set-Content` fix among them) counting as edited for ever, because PowerShell 5.1 reads
+    /// gea's output in an OEM code page and re-encodes its non-ASCII help text (`…`, `—`). Both
+    /// PowerShell scripts are plain ASCII, so there is nothing to re-encode.
+    #[test]
+    fn the_powershell_scripts_are_ascii() {
+        for dynamic in [true, false] {
+            let text = script(Shell::PowerShell, dynamic);
+            let odd: String = text.chars().filter(|c| !c.is_ascii()).collect();
+            assert!(odd.is_empty(), "dynamic {dynamic}: {odd}");
+        }
     }
 
     /// Bug this prevents: a line the user changed inside a script, rather than added after its
