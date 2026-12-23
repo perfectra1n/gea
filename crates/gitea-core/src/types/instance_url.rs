@@ -147,75 +147,6 @@ pub fn holds_unreadable_url(raw: &str) -> bool {
     leading || schemed
 }
 
-/// How one `scheme://…` URL in some text reads, as a browser or a server reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UrlReading {
-    /// A URL with no userinfo.
-    Plain,
-    /// A URL with a userinfo: a password, or a user name, which no shape tells from a token.
-    Userinfo,
-    /// A URL with an `@` between its `://` and the first `/`, `?` or `#` of the value, spaces
-    /// included, that its userinfo does not account for (a password holding a space,
-    /// `https://ada:my pass@host/…`, or a port-like start, `https://ada:2024 Winter@host/…`);
-    /// or text that starts like a URL, that no URL parser reads, with an `@` after its `://`
-    /// (a password holding a `/`, `?` or `#`): nothing can say safely what it holds. One with
-    /// no `@` there hides no password, and is [`UrlReading::Plain`].
-    Unreadable,
-}
-
-/// Every `scheme://…` URL in `raw`, read as the WHATWG URL standard reads it (the `url`
-/// crate, what a browser or a server would make of it), for a refusal to rest on rather than a
-/// reading of its own. A URL is the text from its scheme up to the next whitespace, without
-/// the punctuation wrapping it (`<https://…>`, `(https://…),`); one inside another's query
-/// (`?u=https://a:b@h/…`) is read as well.
-pub fn url_readings(raw: &str) -> Vec<UrlReading> {
-    url_tokens(raw)
-        .into_iter()
-        .map(|token| {
-            let scheme_end = token.find("://").map_or(0, |at| at + 3);
-            // From the `://` up to the first `/`, `?` or `#` of the whole value, spaces included:
-            // an `@` there may end a password, however many words it spans
-            // (`https://ada:my long pass@host/…`), whatever a parser makes of the token alone.
-            let start = token.as_ptr() as usize - raw.as_ptr() as usize + scheme_end;
-            let authority_at = raw[start..]
-                .chars()
-                .take_while(|c| !matches!(c, '/' | '?' | '#'))
-                .any(|c| c == '@');
-            match url::Url::parse(token) {
-                Ok(u) if !u.username().is_empty() || u.password().is_some() => UrlReading::Userinfo,
-                _ if authority_at => UrlReading::Unreadable,
-                Ok(_) => UrlReading::Plain,
-                // A token no parser reads with an `@` anywhere after its `://` (a password
-                // holding a `/`, `?` or `#`, `https://ada:pa/ss@host/…`). Else (`http://` alone,
-                // a port out of range) it hides nothing.
-                Err(_) if token[scheme_end..].contains('@') => UrlReading::Unreadable,
-                Err(_) => UrlReading::Plain,
-            }
-        })
-        .collect()
-}
-
-/// Every `scheme://…` URL in `raw`, as [`url_readings`] reads them: from its scheme up to the
-/// next whitespace, without the punctuation wrapping it, one inside another's query included.
-fn url_tokens(raw: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    for word in raw.split_whitespace() {
-        for (i, _) in word.match_indices("://") {
-            // The scheme: RFC 3986's letters, digits, `+`, `-` and `.`, starting with a letter,
-            // after the last character that is none of them, stepped past by its own length:
-            // it may be a curly quote or an arrow, several bytes long.
-            let start = word[..i]
-                .char_indices()
-                .rfind(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-                .map_or(0, |(p, c)| p + c.len_utf8());
-            let start =
-                start + word[start..i].find(|c: char| c.is_ascii_alphabetic()).unwrap_or(i - start);
-            tokens.push(word[start..].trim_end_matches(|c: char| WRAPPING.contains(&c)));
-        }
-    }
-    tokens
-}
-
 /// `raw` without the whitespace and punctuation wrapping it (a `:` before an `@` kept, an empty
 /// user's).
 pub fn unwrapped(raw: &str) -> &str {
@@ -832,66 +763,6 @@ mod tests {
         }
     }
 
-    /// A URL in a value is read as a browser or a server reads it (WHATWG, the `url` crate):
-    /// a userinfo is what that reading finds, and a URL it cannot read is unreadable, which a
-    /// refusal treats as unsafe. Every shape the hand-rolled readings disagreed on, by name.
-    #[test]
-    fn a_url_in_text_is_read_as_a_browser_reads_it() {
-        use UrlReading::{Plain, Unreadable, Userinfo};
-        let other = Userinfo;
-        for (text, want) in [
-            // A userinfo, a password's or a user's alone.
-            ("x=https://ada:s3cret@forge.test/o/r", vec![other]),
-            ("Mirror to https://alice@forge.test/x", vec![other]),
-            ("Mirror to https://ghp_t0ken@github.com/x", vec![other]),
-            ("Mirror to https://git@github.com/acme/x", vec![other]),
-            ("Mirror to https://git:pw@github.com/acme/x", vec![other]),
-            ("<https://ada:s3cret@forge.test/o/r>", vec![other]),
-            // A password holding a `/`, `?` or `#` makes a URL no parser reads: unreadable.
-            ("x=https://ada:pa/ss@forge.test/o/r", vec![Unreadable]),
-            ("x=https://ada:s3?cret@forge.test/o/r", vec![Unreadable]),
-            ("x=https://ada:s3#cret@forge.test/o/r", vec![Unreadable]),
-            ("x=https://ada:pa/ss@localhost", vec![Unreadable]),
-            ("x=https://ada:pa/ss@gitea/o/r", vec![Unreadable]),
-            // A port, then an `@` further on: a host, a port and a path, as a server reads it.
-            ("x=https://ada:2024#Winter@forge.test/o/r", vec![Plain]),
-            ("x=https://ada:1234/x@forge.test/o/r", vec![Plain]),
-            ("x=https://ada.lovelace:2024/x@forge.test/o/r", vec![Plain]),
-            ("Publish to https://npm.example:4873/@acme.io/widgets", vec![Plain]),
-            ("Publish to https://localhost:4873/@acme.io/widgets", vec![Plain]),
-            ("Publish to https://gitea:3000/o/@acme.io/w", vec![Plain]),
-            ("Notify https://jenkins:8080/job/x?to=ops@acme.io", vec![Plain]),
-            ("Mirror to https://h.example:3000/o/@x", vec![Plain]),
-            ("Mirror to https://forge.test/o/r/@types/node", vec![Plain]),
-            ("Publish to https://[::1]:4873/@acme.io/widgets", vec![Plain]),
-            ("Publish to https://[::1]/@acme.io/widgets", vec![Plain]),
-            ("Mirror to https://forge.test:/o/@acme.io", vec![Plain]),
-            ("Mirror to https://github.com/acme/x", vec![Plain]),
-            // A URL inside another's query is read too.
-            ("https://h.example/go?u=https://a:b@x.example/y", vec![Plain, other]),
-            ("CI: lint", vec![]),
-            // A URL no parser reads with no `@` after its `://` hides no password: plain.
-            ("Check http:// links", vec![Plain]),
-            ("Lint (*://)", vec![Plain]),
-            ("Probe https://localhost:99999/x", vec![Plain]),
-            ("Probe https://localhost:99999/x@forge.test/o", vec![Unreadable]),
-            // A password holding a space: the `@` is past the whitespace the URL stopped at.
-            ("Mirror to https://ada:my pass@forge.test/x", vec![Unreadable]),
-            ("Mirror to https://ada:my pass/x@forge.test/x", vec![Plain]),
-            // A port-like password then a space: the URL reads whole, with nothing after its
-            // authority, so the next word's `@` may end its password.
-            ("x=https://ada:2024 Winter@forge.test/o/r", vec![Unreadable]),
-            ("x=https://forge.test/o/r team@example.com", vec![Plain]),
-            // From the `://` to the first `/`, `?` or `#`, spaces included: an `@` there may end
-            // a password with spaces in it, however many words long.
-            ("x=https://ada:my long pass@forge.test/o/r", vec![Unreadable]),
-            ("Check http:// links and ping @ops", vec![Unreadable]),
-            ("Check http:// links/docs and ping @ops", vec![Plain]),
-        ] {
-            assert_eq!(url_readings(text), want, "{text}");
-        }
-    }
-
     /// The refusal of every argument parser is blunt: a `://` (or a leading `//`) and an `@`
     /// anywhere after it, whatever a reading makes of it, is an address that may hide a
     /// password.
@@ -954,7 +825,6 @@ mod tests {
     #[test]
     fn no_text_panics_a_reading_of_an_address() {
         for text in unicode_samples() {
-            let _ = url_readings(&text);
             let _ = written_as_address(&text);
             let _ = written_as_url(&text);
             let _ = unwrapped(&text);
