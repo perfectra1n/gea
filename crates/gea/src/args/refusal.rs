@@ -54,13 +54,12 @@ impl Refusal {
         Self(Self::new(message).0, Typed::Checked)
     }
 
-    /// The refusal of `raw` with the message `message` makes of what to show for it: `raw` as
-    /// typed (masked broadly, as [`Refusal::new`] masks), or [`WITHHELD`] when it holds an
-    /// address with an `@` after a `//`, which may hide a password in more shapes than any
+    /// The refusal of `raw` with the message `message` makes of it, handed as a [`Shown`]: the
+    /// value as typed (masked broadly, as [`Refusal::new`] masks), or [`WITHHELD`] when it holds
+    /// an address with an `@` after a `//`, which may hide a password in more shapes than any
     /// masking tells apart. The one way a parser quotes what it was given.
-    pub fn quoting(raw: &str, message: impl FnOnce(&str) -> String) -> Self {
-        let shown = if gitea_core::types::holds_unreadable_url(raw) { WITHHELD } else { raw };
-        Self(Self::new(message(shown)).0, Typed::Checked)
+    pub fn quoting(raw: &str, message: impl FnOnce(Shown<'_>) -> String) -> Self {
+        Self(Self::new(message(Shown(raw))).0, Typed::Checked)
     }
 
     /// A refusal with this message passed through [`gitea_core::types::echoed`], which masks
@@ -164,10 +163,23 @@ fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {
     }
 }
 
-/// `shown`, what [`Refusal::quoting`] hands its message, as the message quotes it: a typed value
-/// masked by `show` and in quotes, or [`WITHHELD`] as it is, which is no value to quote.
-pub fn quoted(shown: &str, show: impl FnOnce(&str) -> String) -> String {
-    if shown == WITHHELD { shown.to_owned() } else { format!("{:?}", show(shown)) }
+/// The value a [`Refusal::quoting`] message refuses, shown only as [`gitea_core::types::shown`]
+/// shows a typed value: by `show`, or as [`WITHHELD`] when it may hide a password. Which it is
+/// is decided from the value itself, never from the text a message is handed.
+#[derive(Debug, Clone, Copy)]
+pub struct Shown<'a>(&'a str);
+
+impl Shown<'_> {
+    /// The value as `show` makes it, or [`WITHHELD`].
+    pub fn text(self, show: impl FnOnce(&str) -> String) -> String {
+        gitea_core::types::shown(self.0, show)
+    }
+
+    /// The value as `show` makes it, in quotes, or [`WITHHELD`] bare, which is no value to quote
+    /// ([`gitea_core::types::shown_quoted`]).
+    pub fn quoted(self, show: impl FnOnce(&str) -> String) -> String {
+        gitea_core::types::shown_quoted(self.0, show)
+    }
 }
 
 /// What `arg` takes, worded from what clap knows of why it refused `value`.
@@ -318,16 +330,31 @@ mod tests {
         assert_eq!(Refusal::echoing(kept).to_string(), kept);
     }
 
+    /// Bug this prevents: a typed value that is the placeholder's own text read as the
+    /// placeholder, and so left unquoted, because the message was handed a string that might be
+    /// either. The message is told which it has.
+    #[test]
+    fn a_value_that_reads_like_the_placeholder_is_still_quoted() {
+        let said = Refusal::quoting(WITHHELD, |shown| {
+            format!("{} is no good", shown.quoted(str::to_owned))
+        })
+        .to_string();
+        assert_eq!(said, format!("{WITHHELD:?} is no good"));
+    }
+
     /// A parser quotes what it was given through [`Refusal::quoting`], which leaves out a
     /// value holding an address with an `@` after a `//`, and keeps the rest of the message.
     #[test]
     fn a_refusal_quoting_its_value_leaves_out_one_that_may_hide_a_password() {
-        let no_good = |shown: &str| format!("{shown:?} is no good; write it as https://h/o");
+        let no_good = |shown: Shown<'_>| {
+            format!("{} is no good; write it as https://h/o", shown.quoted(str::to_owned))
+        };
         for raw in ["x=//ada:my p/ss@h/o", "see //ada:my long s3cret@forge.test/o/r"] {
             let said = Refusal::quoting(raw, no_good).to_string();
-            assert_eq!(said, no_good(WITHHELD), "{raw}");
+            assert_eq!(said, format!("{WITHHELD} is no good; write it as https://h/o"), "{raw}");
         }
-        assert_eq!(Refusal::quoting("a..b", no_good).to_string(), no_good("a..b"));
+        let said = Refusal::quoting("a..b", no_good).to_string();
+        assert_eq!(said, "\"a..b\" is no good; write it as https://h/o");
         // A message alone is masked for display, never replaced.
         let git = "\"x//y\" is not a valid branch or tag name: it contains '..', '//' or '@{'";
         assert_eq!(Refusal::new(git).to_string(), git);

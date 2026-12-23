@@ -173,7 +173,7 @@ impl CloneUrl {
                 format!(
                     "{} is not an address Gitea can clone; write it as \
                      https://host/owner/name.git ({SERVER_PATHS})",
-                    redact::url(shown)
+                    shown.text(|raw| redact::url(raw).into_owned())
                 )
             }));
         };

@@ -611,7 +611,7 @@ fn repo_name_arg(typed: &str) -> std::result::Result<RepoArg, crate::args::Refus
             format!(
                 "{} is not a name Gitea takes for a repository: ASCII letters, digits, `-`, `_` \
                  and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom",
-                crate::args::refusal::quoted(shown, str::to_owned)
+                shown.quoted(str::to_owned)
             )
         }));
     }

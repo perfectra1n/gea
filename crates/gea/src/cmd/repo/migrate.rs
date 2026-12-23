@@ -365,7 +365,7 @@ fn lfs_endpoint(s: &str) -> std::result::Result<CloneUrl, crate::args::Refusal> 
             format!(
                 "LFS is served over http or https, so --lfs-endpoint is written \
                  https://host/path, not {}",
-                gitea_core::http::redact::url(shown)
+                shown.text(|raw| gitea_core::http::redact::url(raw).into_owned())
             )
         }));
     }

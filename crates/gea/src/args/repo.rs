@@ -108,11 +108,7 @@ pub fn repo_ref(s: &str) -> std::result::Result<RepoRef, Refusal> {
 /// masked, or withheld (unquoted) when it holds an address that may hide a password.
 fn refused(raw: &str, e: &gitea_core::types::slug::ParseSlugError) -> Refusal {
     Refusal::quoting(raw, |shown| {
-        format!(
-            "{} is not a repository: {}",
-            super::refusal::quoted(shown, redact::typed),
-            e.reason
-        )
+        format!("{} is not a repository: {}", shown.quoted(redact::typed), e.reason)
     })
 }
 
