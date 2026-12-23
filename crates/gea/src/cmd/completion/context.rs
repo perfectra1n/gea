@@ -67,12 +67,21 @@ fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
                     .map(clap::Arg::is_allow_hyphen_values_set);
             }
         } else if let Some(shorts) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
-            // A cluster (`-vq`): the last one may take the next word.
-            let last = shorts.chars().last();
-            pending = (shorts.chars().count() == 1)
-                .then(|| cmd.get_arguments().find(|a| a.get_short() == last && takes_value(a)))
-                .flatten()
-                .map(clap::Arg::is_allow_hyphen_values_set);
+            // A cluster (`-vH`): read as clap reads it, short by short. One that takes a value
+            // takes the rest of the cluster (`-Hv`), or the next word when it is the last.
+            pending = None;
+            let count = shorts.chars().count();
+            for (i, short) in shorts.chars().enumerate() {
+                let Some(arg) = cmd.get_arguments().find(|a| a.get_short() == Some(short)) else {
+                    break;
+                };
+                if takes_value(arg) {
+                    if i + 1 == count {
+                        pending = Some(arg.is_allow_hyphen_values_set());
+                    }
+                    break;
+                }
+            }
         } else if let Some(sub) = cmd.find_subcommand(word).cloned() {
             cmd = sub;
             cmd.build();
@@ -300,6 +309,32 @@ mod tests {
         }
         assert!(ends_flags(&tree, &words(&["gea", "x", "--jq", "--"])));
         assert!(!ends_flags(&tree, &words(&["gea", "x", "--hy", "--"])));
+    }
+
+    /// Bug this prevents: a short-flag cluster whose last flag takes a value (`-vH --`) read as
+    /// taking none, so the `--` that is `-H`'s value was taken for the end of the flags. The
+    /// last short takes the next word when every one before it takes no value.
+    #[test]
+    fn a_cluster_ending_in_a_flag_that_takes_a_value_takes_the_next_word() {
+        let tree = clap::Command::new("gea").subcommand(
+            clap::Command::new("x")
+                .arg(clap::Arg::new("v").short('v').action(clap::ArgAction::SetTrue))
+                .arg(clap::Arg::new("q").short('q').action(clap::ArgAction::SetTrue))
+                .arg(clap::Arg::new("h").short('H').allow_hyphen_values(true))
+                .arg(clap::Arg::new("rest").index(1).num_args(0..)),
+        );
+        let clap_ends = |line: &[&str]| {
+            let m = tree.clone().ignore_errors(true).try_get_matches_from(words(line)).unwrap();
+            let (_, sub) = m.subcommand().unwrap();
+            sub.get_many::<String>("rest").is_some_and(|mut r| r.any(|v| v == "-w"))
+        };
+        for line in [
+            ["gea", "x", "-vH", "--", "-w"],
+            ["gea", "x", "-Hv", "--", "-w"],
+            ["gea", "x", "-vq", "--", "-w"],
+        ] {
+            assert_eq!(ends_flags(&tree, &words(&line)), clap_ends(&line), "{line:?}");
+        }
     }
 
     #[test]
