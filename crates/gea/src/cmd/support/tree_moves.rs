@@ -300,15 +300,17 @@ fn kept_name(branch: &str, n: usize) -> String {
 pub struct Kept(Option<KeptTip>);
 
 struct KeptTip {
+    branch: String,
     name: String,
     old: String,
     note: String,
 }
 
 impl Kept {
-    /// After the reset: done, the note that the tip was set aside, and where; failed, the kept
-    /// ref deleted (only where it was put), since the branch still holds its commits, and the
-    /// failure returned.
+    /// After the reset: done, the note that the tip was set aside, and where. Failed, the kept
+    /// ref is dropped (only where it was put) while the branch is still at the old tip, which
+    /// holds the commits itself; a reset git reported as failed after the branch moved (a
+    /// `post-checkout` hook that exits 1) keeps it, and says so beside the failure.
     pub fn settle<T>(self, git: &dyn GitCtx, reset: Result<T>) -> Result<T> {
         let Some(kept) = self.0 else { return reset };
         match reset {
@@ -317,7 +319,12 @@ impl Kept {
                 Ok(done)
             }
             Err(e) => {
-                let _ = git.try_run(&["update-ref", "-d", &kept.name, &kept.old]);
+                let full = format!("refs/heads/{}", kept.branch);
+                if git.ref_id(&full).ok().flatten().as_deref() == Some(kept.old.as_str()) {
+                    let _ = git.try_run(&["update-ref", "-d", &kept.name, &kept.old]);
+                } else {
+                    super::warn(&kept.note);
+                }
                 Err(e)
             }
         }
@@ -379,7 +386,7 @@ pub fn set_aside(git: &dyn GitCtx, branch: &str, old: &str, tip: &str) -> Result
                     name_commits(&only_here),
                     git_hint(&["branch", "NAME", &old])
                 ));
-                return Ok(Kept(Some(KeptTip { name, old, note })));
+                return Ok(Kept(Some(KeptTip { branch: branch.to_owned(), name, old, note })));
             }
             // Taken meanwhile (another gea, refused by the create-only update): the next.
             Err(e) if taken(&e) => {}
@@ -558,6 +565,29 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Bug this prevents: a reset git reported as failed after the branch had moved (a
+    /// `post-checkout` hook that exits 1) dropping the kept tip, and with it the only ref to the
+    /// commits. Dropped only while the branch is still where it was.
+    #[test]
+    fn a_reset_that_failed_after_moving_keeps_the_tip() {
+        use gitea_core::context::git::{Checkout, GitCli};
+        let (repo, main, topic) = topic_ahead();
+        let hook = repo.path().join(".git/hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let git = GitCli::in_dir(repo.path());
+        let kept = set_aside(&git, "topic", &topic, &main).unwrap();
+        let to = Checkout::new_branch("topic").from_point(&main).forced(true);
+        let reset = reset_checked_out(&git, "topic", &topic, &to);
+        kept.settle(&git, reset).expect_err("the hook failed");
+        assert_eq!(sh_in(repo.path(), &["rev-parse", "refs/heads/topic"]), main, "moved");
+        assert_eq!(sh_in(repo.path(), &["rev-parse", "refs/gea/kept/topic"]), topic, "kept");
     }
 
     /// Bug this prevents: the reset of a checked-out branch done from an `old` read earlier,
