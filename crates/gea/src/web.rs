@@ -638,6 +638,10 @@ fn names_an_owner(path: &str) -> bool {
 /// Whether `at`, a redirect's path from the origin's root, is a page of the owner and repository
 /// (or the owner alone) the web route `path` is about: where Gitea, behind a proxy that strips
 /// its web root, sends a write it took (`o/r/projects/new` to `/o/r/projects/3`).
+///
+/// Gitea's own `repo/…` routes (create, migrate, fork) make a repository, and lead to its page,
+/// whoever's it is: any owner's repository. `org/NAME/…` is `NAME`'s, and leads to its pages,
+/// under `org/` or not.
 fn leads_to_the_routes_own_page(path: &str, at: &str) -> bool {
     let route: Vec<&str> = path
         .split(['?', '#'])
@@ -646,7 +650,20 @@ fn leads_to_the_routes_own_page(path: &str, at: &str) -> bool {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    let page: Vec<&str> = at.split('/').filter(|s| !s.is_empty()).collect();
+    let mut page: Vec<&str> = at.split('/').filter(|s| !s.is_empty()).collect();
+    let is = |s: Option<&&str>, word: &str| s.is_some_and(|s| s.eq_ignore_ascii_case(word));
+    if is(route.first(), "repo") {
+        return page.len() >= 2 && names_an_owner(page[0]);
+    }
+    let route = if is(route.first(), "org") {
+        if is(page.first(), "org") {
+            page.remove(0);
+        }
+        // The organization alone: `org/acme/settings` is acme's, and no repository's.
+        &route[1..route.len().min(2)]
+    } else {
+        &route[..]
+    };
     let owner_and_repo = route.len().min(2);
     // The owner alone (`/o`), or the owner and the repository; compared as far as the page goes.
     owner_and_repo > 0
@@ -669,6 +686,24 @@ mod tests {
         assert!(!leads_to_the_routes_own_page("o/r/settings", "/p"));
         assert!(!leads_to_the_routes_own_page("o/r/settings", "/sso/login"));
         assert!(!leads_to_the_routes_own_page("o/r/settings", "/"));
+    }
+
+    /// Bug this prevents: a write under Gitea's own `repo/` (create, migrate, fork) or `org/NAME`
+    /// routes taken for a failure when Gitea, behind a proxy that strips its web root, sent it to
+    /// the page it made: the new repository's, the organization's. `repo/…` leads to any owner's
+    /// repository; `org/NAME/…` to `NAME`'s pages, under `org/` or not.
+    #[test]
+    fn a_route_of_gitea_s_own_leads_to_the_page_it_made() {
+        assert!(leads_to_the_routes_own_page("repo/create", "/me/new"));
+        assert!(leads_to_the_routes_own_page("repo/migrate", "/acme/imported"));
+        assert!(leads_to_the_routes_own_page("repo/fork/12", "/me/r"));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/me"));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/user/login"));
+        assert!(leads_to_the_routes_own_page("org/acme/settings", "/org/acme/settings"));
+        assert!(leads_to_the_routes_own_page("org/acme/teams/new", "/org/acme/teams/devs"));
+        assert!(leads_to_the_routes_own_page("org/acme/settings", "/acme"));
+        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/org/other"));
+        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/other"));
     }
 
     /// Bug this prevents: a page of Gitea's own outside an owner's namespace (`.well-known/…`,
