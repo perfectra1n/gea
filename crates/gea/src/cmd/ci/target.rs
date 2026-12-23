@@ -727,7 +727,6 @@ mod tests {
     use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
     use gitea_core::Error;
-    use gitea_core::context::RepoSource;
     use gitea_core::context::git::{FakeGit, GitOutput};
     use gitea_core::http::transport::Canned;
     use gitea_core::types::ids::RunId;
@@ -1370,7 +1369,6 @@ mod tests {
             resolve_commit(None, &testing::api(fake), &slug(), &abbrev("f36d1a7")).await.unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert!(git.command_lines().is_empty());
-        assert!(!resolve::from_checkout(&RepoSource::Flag));
     }
 
     /// A full SHA is used as it is: no git, no request.

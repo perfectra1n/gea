@@ -1103,11 +1103,12 @@ async fn expand(
     slug: &RepoSlug,
     short: &AbbrevSha,
 ) -> Result<gitea_core::types::CommitSha> {
-    let local = rt
-        .repo(globals)
-        .ok()
-        .filter(|ctx| ctx.slug == *slug && resolve::from_checkout(&ctx.source))
-        .map(|_| rt.git());
+    // The checkout's git, when this is a checkout of the pull request's repository however
+    // it was named ([`resolve::checkout_is_of`]).
+    let local = match rt.repo(globals).ok().filter(|ctx| ctx.slug == *slug) {
+        Some(ctx) => resolve::checkout_is_of(rt, ctx).await?.then(|| rt.git()),
+        None => None,
+    };
     resolve::expand_sha(local, api, slug, short).await
 }
 

@@ -1452,6 +1452,7 @@ fn the_callers_repository_is_left_alone() {
         "a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there",
         "a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it",
         "a_new_pin_clears_every_older_one",
+        "local_pull_requests_take_the_checkouts_own_repository_however_named",
         "a_pin_marks_the_remote_that_names_the_repository_on_its_host",
         "a_pin_records_no_host_the_environment_named",
         "a_pin_with_a_host_agrees_with_host_and_its_scheme",
@@ -1841,6 +1842,38 @@ fn a_pin_for_an_instance_under_a_path_reaches_that_instance() {
             "{pin:?}: {asked:?}"
         );
     }
+}
+
+/// Bug this prevents: `pr list --local` refusing `GEA_REPO` naming the very repository this is
+/// a checkout of, as if it were another: the repository's source was asked, not whether the
+/// checkout is one of it. Another repository is still refused.
+#[test]
+fn local_pull_requests_take_the_checkouts_own_repository_however_named() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/pulls") {
+            ("200 OK", String::new(), "[]")
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let run = |repo: &str| {
+        cmd(dir.path())
+            .current_dir(&clone)
+            .env("GEA_REPO", repo)
+            .args(["pr", "list", "--local", "--no-retry"])
+            .output()
+            .expect("runs")
+    };
+    let out = run("o/r");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run("other/repo");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--local"));
 }
 
 /// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the

@@ -1207,16 +1207,6 @@ pub fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
     out.stdout.parse().ok()
 }
 
-/// Whether the repository was inferred from the current checkout's remotes, so that the
-/// checkout's branch and objects are that repository's.
-///
-/// `-R` and `$GEA_REPO` can name any repository; expanding a short SHA against the local clone
-/// of a different one finds the wrong commit (or one the named repository does not have), and
-/// its current branch says nothing about where to look.
-pub fn from_checkout(source: &RepoSource) -> bool {
-    matches!(source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. })
-}
-
 /// The repository the user named outright for this command (`-R`, the environment, a
 /// `gea repo set-default owner/name` choice), or `None` when the command has only the
 /// checkout's remotes or nothing to go on: see [`gitea_core::context::named_repo`], which
@@ -1313,7 +1303,7 @@ pub fn note_if_local_differs(git: &dyn GitCtx, branch: &str, server: &CommitSha)
 
 /// A short SHA as a full one: local `git` first (when given), the server second.
 ///
-/// Pass `git` only when the repository is the checkout's ([`from_checkout`]). `<sha>^{commit}`
+/// Pass `git` only when the repository is the checkout's ([`checkout_is_of`]). `<sha>^{commit}`
 /// rather than the bare SHA, because `git rev-parse --verify` succeeds for any well-formed 40-hex
 /// string whether or not the object exists, and for a short one it would happily resolve a tree
 /// or a blob. A local miss is not final — the commit may simply not have been fetched — so it
@@ -2253,14 +2243,6 @@ mod tests {
         assert_eq!(local_head(&git), None);
         let err = here(&git, "a [TARGET]").unwrap_err();
         assert!(err.to_string().contains("detached"), "{err}");
-    }
-
-    /// Only the checkout's own repository may use its branch and objects.
-    #[test]
-    fn only_a_repository_inferred_from_the_checkout_is_the_checkouts() {
-        assert!(!from_checkout(&RepoSource::Flag));
-        assert!(!from_checkout(&RepoSource::Env { var: "GEA_REPO".to_owned() }));
-        assert!(from_checkout(&RepoSource::Remote { remote: "origin".into(), score: 3 }));
     }
 
     #[tokio::test]

@@ -157,7 +157,7 @@ async fn on_server(api: &Api, slug: &RepoSlug, sha: CommitSha) -> Result<CommitS
 /// The commit lookup itself prefers ref names (on the server as in git), so a prefix shadowed by
 /// a ref of the same name is not seen as a separate commit: that case resolves to the ref.
 ///
-/// Pass `git` only when the repository is the checkout's ([`resolve::from_checkout`]).
+/// Pass `git` only when the repository is the checkout's ([`resolve::checkout_is_of`]).
 pub async fn revision(
     git: Option<&dyn GitCtx>,
     api: &Api,
