@@ -143,10 +143,11 @@ pub enum UrlReading {
     /// A URL with a userinfo: `git_login` when it is `git`'s login alone (`git@host`), which
     /// hides nothing; else a password, or a user name, which no shape tells from a token.
     Userinfo { git_login: bool },
-    /// Text that starts like a URL, that no URL parser reads, and that has an `@` after its
-    /// `://`, or past the whitespace it stops at before any `/`, `?` or `#` (a password holding
-    /// a `/`, `?`, `#` or a space, `https://ada:pa/ss@host/…`, is one):
-    /// nothing can say safely what it holds. One with no `@` there hides no password, and is
+    /// Text that starts like a URL and that no URL parser reads, with an `@` after its `://` or
+    /// in the next word before any `/`, `?` or `#` (a password holding a `/`, `?`, `#` or a
+    /// space, `https://ada:pa/ss@host/…`, is one); or a URL with nothing after its authority
+    /// followed by a word with such an `@` (`https://ada:2024 Winter@host/…`): nothing can say
+    /// safely what it holds. One with no `@` there hides no password, and is
     /// [`UrlReading::Plain`].
     Unreadable,
 }
@@ -159,24 +160,34 @@ pub enum UrlReading {
 pub fn url_readings(raw: &str) -> Vec<UrlReading> {
     url_tokens(raw)
         .into_iter()
-        .map(|token| match url::Url::parse(token) {
-            Ok(u) if u.username().is_empty() && u.password().is_none() => UrlReading::Plain,
-            Ok(u) => {
-                UrlReading::Userinfo { git_login: u.username() == "git" && u.password().is_none() }
-            }
-            // Unreadable only where a password could hide: an `@` after the `://`, in what
-            // would be its authority or path, or further on, past the whitespace the URL
-            // stopped at, before any `/`, `?` or `#` (a password with a space in it,
-            // `https://ada:my pass@host/…`). Else (`http://` alone, a port out of range) it
-            // hides nothing.
-            Err(_) => {
-                let in_token = token[token.find("://").map_or(0, |at| at + 3)..].contains('@');
-                let end = token.as_ptr() as usize - raw.as_ptr() as usize + token.len();
-                let further = raw[end..]
-                    .chars()
-                    .take_while(|c| !matches!(c, '/' | '?' | '#'))
-                    .any(|c| c == '@');
-                if in_token || further { UrlReading::Unreadable } else { UrlReading::Plain }
+        .map(|token| {
+            // The next whitespace-separated word, where a password with a space in it goes on:
+            // an `@` in it before any `/`, `?` or `#` may end one. Only that word: one further
+            // on (`… and ping @ops`) is no part of this URL.
+            let end = token.as_ptr() as usize - raw.as_ptr() as usize + token.len();
+            let rest = raw[end..].trim_start_matches(|c: char| !c.is_whitespace());
+            let next = rest.split_whitespace().next().unwrap_or_default();
+            let next_has_at =
+                next.chars().take_while(|c| !matches!(c, '/' | '?' | '#')).any(|c| c == '@');
+            let after_scheme = &token[token.find("://").map_or(0, |at| at + 3)..];
+            match url::Url::parse(token) {
+                Ok(u) if !u.username().is_empty() || u.password().is_some() => {
+                    UrlReading::Userinfo {
+                        git_login: u.username() == "git" && u.password().is_none(),
+                    }
+                }
+                // Read whole, but with nothing after its authority (`https://ada:2024`): what
+                // looked like a port may be a password the next word ends (`… Winter@host`).
+                Ok(_) if !after_scheme.contains(['/', '?', '#']) && next_has_at => {
+                    UrlReading::Unreadable
+                }
+                Ok(_) => UrlReading::Plain,
+                // Unreadable only where a password could hide: an `@` after the `://`, in what
+                // would be its authority or path, or in the next word (a password with a space
+                // in it, `https://ada:my pass@host/…`). Else (`http://` alone, a port out of
+                // range) it hides nothing.
+                Err(_) if after_scheme.contains('@') || next_has_at => UrlReading::Unreadable,
+                Err(_) => UrlReading::Plain,
             }
         })
         .collect()
@@ -830,6 +841,12 @@ mod tests {
             // A password holding a space: the `@` is past the whitespace the URL stopped at.
             ("Mirror to https://ada:my pass@forge.test/x", vec![Unreadable]),
             ("Mirror to https://ada:my pass/x@forge.test/x", vec![Plain]),
+            // A port-like password then a space: the URL reads whole, with nothing after its
+            // authority, so the next word's `@` may end its password.
+            ("x=https://ada:2024 Winter@forge.test/o/r", vec![Unreadable]),
+            ("x=https://forge.test/o/r team@example.com", vec![Plain]),
+            // Only the next word is looked at, not every word after it.
+            ("Check http:// links and ping @ops", vec![Plain]),
         ] {
             assert_eq!(url_readings(text), want, "{text}");
             let address = written_as_url(unwrapped(text)) || want.iter().any(|r| *r != Plain);
