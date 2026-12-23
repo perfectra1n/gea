@@ -1825,7 +1825,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "the server did not accept the request's SSH signature: the key is not on \
                          this account, or this machine's clock is more than a few seconds off.",
                     ))
-                    .todo(Line::step(1, command("user key add ~/.ssh/id_ed25519.pub", Some(host), None)).and_text("  (with a working login)"))
+                    // Which key is a guess: a template, for the reader's own key file.
+                    .todo(Line::step(1, blank(command("user key add ~/.ssh/id_ed25519.pub", Some(host), None))).and_text("  (with a working login)"))
                     .todo(Line::step(2, command("auth status", Some(host), None))),
                 Some(CredentialKind::Pat) | None => a
                     .todo(Line::text(
@@ -2118,7 +2119,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("file", path.display().to_string())
             .fact("mode", format!("{mode:04o}"))
             .todo(Line::text("restrict the token file to your account:"))
-            .todo(Line::step(1, format!("chmod 600 {}", path.display())))
+            .todo(Line::step(
+                1,
+                format!("chmod 600 {}", crate::dry_run::shell_word(&path.to_string_lossy())),
+            ))
             .todo(Line::note("gea will not read the file until its permissions are restricted.")),
 
         // The headline says what is wrong; the remedy is specific to it, never the generic
@@ -2193,7 +2197,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     )))
                     .todo(Line::text("").and_cmd("ssh-add -l"))
                     .todo(Line::text("then: ").and_blank(login(" --ssh-agent-key SHA256:…")))
-                    .todo(Line::text("or, for a key file: ").and_cmd(login(" --ssh-key FILE"))),
+                    .todo(Line::text("or, for a key file: ").and_blank(login(" --ssh-key FILE"))),
             }
         }
         Warning { fix: WarningFix::SavedAs { host }, .. } => a.todo(
@@ -4505,6 +4509,8 @@ mod tests {
             },
             CorrectAlias { name: "co".into(), file: "-".into() },
             LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
+            // Each proof has its own advice, and the key one has blanks the template test checks.
+            LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::SshKey },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
             SetOneOf {
                 var: "GEA_CREDENTIAL_STORE".into(),
@@ -4998,6 +5004,20 @@ mod tests {
         let first = first.as_str();
         assert!(first.starts_with("gea user key add"), "{first}");
         assert!(first.contains("--host b.example"), "{first}");
+        // Which key to add is a guess (`~/.ssh/id_ed25519.pub`): a template, not a command.
+        let err = Error {
+            kind: Box::new(ErrorKind::TokenRejected {
+                host: "b.example".into(),
+                login: None,
+                settings_url: "https://b.example/user/settings/applications".into(),
+            }),
+            ctx: Box::new({
+                let mut c = ctx();
+                c.credential_kind = Some(CredentialKind::SshSignature);
+                c
+            }),
+        };
+        assert!(matches!(first_remedy(&err), Some(Remedy::Template(_))));
     }
 
     /// The words a remedy writes for something to fill in. Only for the test below, which
@@ -5046,6 +5066,19 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "{}", offenders.into_iter().collect::<Vec<_>>().join("\n"));
+    }
+
+    /// Bug this prevents: the `chmod 600` remedy for a credentials file others can read putting
+    /// the file's path in as it is, so a path with a space (or a `$(…)`) was two words, or ran,
+    /// when pasted.
+    #[test]
+    fn the_chmod_remedy_quotes_the_path() {
+        let err = Error::new(ErrorKind::CredFilePermissions {
+            path: PathBuf::from("/home/a b/$(id)/hosts.toml"),
+            mode: 0o644,
+        });
+        let first = first_remedy(&err).expect("a command");
+        assert_eq!(first.as_str(), "chmod 600 '/home/a b/$(id)/hosts.toml'");
     }
 
     /// Whether every `needle` in `cmd` sits inside a single-quoted shell word.
