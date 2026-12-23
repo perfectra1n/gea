@@ -123,7 +123,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             let api = support::api(rt);
             let host = rt.certain_host(globals, arg.host())?;
             let slug = arg.complete(host, &api, DefaultOwner::Me).await?;
-            record(rt, &candidates, &slug)
+            // A bare name `--host` completes on its instance is pinned with it, as
+            // `HOST/OWNER/NAME` is.
+            if matches!(rt.host_source(), crate::runtime::HostSource::Flag) {
+                record_on(rt, &candidates, host, &slug)
+            } else {
+                record(rt, &candidates, &slug)
+            }
         }
         None => pick(rt, &candidates),
     }

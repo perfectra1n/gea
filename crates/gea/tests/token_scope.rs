@@ -2056,6 +2056,39 @@ fn the_helper_says_gea_user_was_passed_over_only_when_it_was() {
     assert!(why.contains("GEA_USER"), "{why}");
 }
 
+/// Bug this prevents: `repo set-default --host H NAME` pinning the bare name completed with the
+/// user's login but without `H`, so a checkout on two instances still guessed which one. A
+/// name `--host` completes is pinned with that host, as `H/OWNER/NAME` is.
+#[test]
+fn a_bare_name_with_host_is_pinned_with_the_host() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.starts_with("GET /api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@work-forge:whatever/thing.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["--host", &name, "repo", "set-default", "thing"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let pinned = std::process::Command::new("git")
+        .args(["config", "--get", "remote.origin.gea-resolved"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), format!("{name}/me/thing"));
+}
+
 /// Bug this prevents: `repo set-default o/r` with `GEA_HOST` in the environment recording the
 /// variable's instance in the checkout's pin, where it stays when the variable is gone. A host
 /// is recorded only when the repository or `--host` names one.
