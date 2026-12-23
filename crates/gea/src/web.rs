@@ -596,14 +596,14 @@ fn names_nobody(method: &str, path: &str) -> bool {
         .is_some_and(|rest| crate::api::names_nobody(method, rest))
 }
 
-/// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`): every
+/// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`), for
+/// reading where a write's redirect led ([`leads_to_the_routes_own_page`]) and nothing else: every
 /// route but Gitea's own top-level ones, which no owner's name can take. Those are Gitea's
 /// reserved user names (`reservedUsernames` in `models/user/user.go`), less the two that are
 /// accounts (`ghost`, `gitea-actions`), whose pages are an owner's, and less `org` and `repo`,
-/// whose pages act on an organization's or a new repository; with the routes Gitea serves
-/// at the top level outside it (`admin`, `-`, `healthz`, `devtest`, …) and the icons a browser
-/// asks for there. For reading where a write's redirect led ([`leads_to_the_routes_own_page`]);
-/// what goes to a guessed instance at all is [`names_nobody`]'s to say.
+/// whose pages are an organization's or make a repository; with the routes Gitea serves at the
+/// top level outside it (`admin`, `-`, `healthz`, `devtest`, …) and the icons a browser asks
+/// for there. What goes to a guessed instance at all is [`names_nobody`]'s to say.
 fn names_an_owner(path: &str) -> bool {
     const GITEA_S_OWN: &[&str] = &[
         // models/user/user.go, reservedUsernames.
@@ -758,9 +758,10 @@ mod tests {
         assert!(!leads_to_the_routes_own_page("org/acme/settings", "/other", &[]));
     }
 
-    /// Bug this prevents: a page of Gitea's own outside an owner's namespace (`.well-known/…`,
-    /// `avatar/…`, the container registry's `v2/…`) refused in a checkout that could be on two
-    /// instances, as if it named an owner. Gitea's reserved top-level names are its own.
+    /// Bug this prevents: a write's redirect to a page of Gitea's own outside an owner's
+    /// namespace (`.well-known/…`, `avatar/…`, the container registry's `v2/…`, a sign-in page)
+    /// taken for the owner's page the write was about, and the write for done. Gitea's reserved
+    /// top-level names are its own; an owner's or a repository's page is anything else.
     #[test]
     fn gitea_s_own_top_level_routes_name_no_owner() {
         for path in [
@@ -782,7 +783,7 @@ mod tests {
             assert!(!names_an_owner(path), "{path}");
         }
         // `org/NAME/…` is that organization's; `repo/create`, `repo/migrate`, `repo/fork/ID` make
-        // a repository on an instance: guessing it would act on the wrong one.
+        // a repository, whose page the redirect may be.
         for path in [
             "o/r/settings",
             "acme",
