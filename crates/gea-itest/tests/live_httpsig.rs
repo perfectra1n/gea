@@ -183,7 +183,7 @@ fn an_ssh_key_signs_reads_and_writes() {
 fn an_ssh_agent_key_signs_requests() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["auth login"], hits: ["userGetCurrent"]);
-    let have = |tool: &str| Command::new(tool).arg("-h").output().is_ok();
+    let have = |tool: &str| gea_testenv::command(tool).arg("-h").output().is_ok();
     if !have("ssh-agent") || !have("ssh-add") {
         eprintln!("skipping: ssh-agent and ssh-add are needed");
         return;

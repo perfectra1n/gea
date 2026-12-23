@@ -1121,7 +1121,7 @@ mod tests {
     fn a_dry_run_fetch_changes_no_ref_in_a_real_repository() {
         use crate::context::git::GitCli;
         let run = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = gea_testenv::git()
                 .current_dir(dir)
                 .args([
                     "-c",

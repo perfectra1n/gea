@@ -588,7 +588,7 @@ fn end_of_options_is_passed_only_to_a_git_that_takes_it() {
 fn the_common_git_dir_honours_the_environment() {
     let scratch = tempfile::tempdir().unwrap();
     let main = scratch.path().join("m");
-    let init = std::process::Command::new("git")
+    let init = gea_testenv::git()
         .args(["init", "-q", "-b", "main"])
         .arg(&main)
         .env_remove("GIT_DIR")
@@ -662,7 +662,7 @@ impl GitCtx for OldGit {
 fn an_older_git_honours_only_the_common_dir_it_is_given() {
     let scratch = tempfile::tempdir().unwrap();
     let main = scratch.path().join("m");
-    let init = std::process::Command::new("git")
+    let init = gea_testenv::git()
         .args(["init", "-q", "-b", "main"])
         .arg(&main)
         .env_remove("GIT_DIR")

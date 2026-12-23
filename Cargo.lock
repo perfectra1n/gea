@@ -1467,6 +1467,7 @@ dependencies = [
  "clap_mangen",
  "futures",
  "gea-raw",
+ "gea-testenv",
  "gitea-client",
  "gitea-core",
  "gitea-model",
@@ -1502,6 +1503,7 @@ name = "gea-itest"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "gea-testenv",
  "gitea-client",
  "gitea-core",
  "gitea-model",
@@ -1522,6 +1524,13 @@ dependencies = [
  "gitea-core",
  "insta",
  "serde_json",
+]
+
+[[package]]
+name = "gea-testenv"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -1583,6 +1592,7 @@ dependencies = [
  "bytes",
  "etcetera",
  "futures",
+ "gea-testenv",
  "getrandom 0.4.3",
  "http",
  "http-body",

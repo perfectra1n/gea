@@ -68,6 +68,21 @@ pub const REPOSITORY_ENV: [&str; 10] = [
     "GIT_SHALLOW_FILE",
 ];
 
+/// The `GIT_COMMON_DIR` gea itself was started with, which the git it runs in its own directory
+/// is given.
+#[cfg(not(test))]
+fn own_common_dir() -> Option<OsString> {
+    std::env::var_os("GIT_COMMON_DIR")
+}
+
+/// None in the unit tests, whose git ([`GitCli::command`]) is started without the variables of
+/// the repository whoever runs the tests is in: what is asked of the environment agrees with
+/// what git is given, as it does in gea. Only [`GitCli::with_inherited_env`] names one there.
+#[cfg(test)]
+fn own_common_dir() -> Option<OsString> {
+    None
+}
+
 /// Remove [`REPOSITORY_ENV`] from `cmd`'s environment, for a git run in a directory of gea's
 /// choosing (`-C`, or `current_dir`): there it finds the repository from that directory, as it
 /// would run by hand.
@@ -234,7 +249,16 @@ impl GitCli {
     }
 
     fn command(&self, argv: &[OsString]) -> Command {
-        let mut cmd = Command::new("git");
+        #[cfg(not(test))]
+        let cmd = Command::new("git");
+        // The unit tests are often run by git, which then names the repository it is in.
+        #[cfg(test)]
+        let cmd = gea_testenv::git();
+        self.command_from(cmd, argv)
+    }
+
+    /// [`GitCli::command`], made from `cmd`.
+    fn command_from(&self, mut cmd: Command, argv: &[OsString]) -> Command {
         cmd.envs(self.inherited.iter().map(|(k, v)| (k, v)));
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
@@ -332,7 +356,7 @@ impl GitCtx for GitCli {
             .rev()
             .find(|(k, _)| k == "GIT_COMMON_DIR")
             .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var_os("GIT_COMMON_DIR"))
+            .or_else(own_common_dir)
             .filter(|d| !d.is_empty())?;
         let named = PathBuf::from(named);
         Some(std::env::current_dir().map_or_else(|_| named.clone(), |cwd| cwd.join(&named)))
@@ -641,13 +665,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_time_limit_stops_a_slow_process() {
-        let mut slow = std::process::Command::new("sh");
+        let mut slow = gea_testenv::command("sh");
         slow.args(["-c", "sleep 5"]);
         let started = std::time::Instant::now();
         let e = output_within(slow, Some(std::time::Duration::from_millis(200))).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
-        let mut quick = std::process::Command::new("sh");
+        let mut quick = gea_testenv::command("sh");
         quick.args(["-c", "echo ok"]);
         let out = output_within(quick, Some(std::time::Duration::from_secs(5))).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
@@ -659,7 +683,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_process_left_holding_the_output_does_not_outlast_the_limit() {
-        let mut cmd = std::process::Command::new("sh");
+        let mut cmd = gea_testenv::command("sh");
         cmd.args(["-c", "sleep 5 & echo ok"]);
         let started = std::time::Instant::now();
         let _ = output_within(cmd, Some(std::time::Duration::from_millis(500)));
@@ -713,7 +737,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn output_read_before_the_grace_ends_is_kept() {
-        let mut cmd = std::process::Command::new("sh");
+        let mut cmd = gea_testenv::command("sh");
         cmd.args(["-c", "sleep 5 & echo ok"]);
         let out = output_within(cmd, Some(std::time::Duration::from_secs(4))).expect("its output");
         assert!(out.status.success());
@@ -726,7 +750,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_exited_process_keeps_the_output_that_arrived() {
-        let mut cmd = std::process::Command::new("sh");
+        let mut cmd = gea_testenv::command("sh");
         cmd.args(["-c", "echo ok; (sleep 5 >/dev/null &)"]);
         let started = std::time::Instant::now();
         let out = output_within(cmd, Some(std::time::Duration::from_secs(4))).expect("its output");
@@ -741,7 +765,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_exited_process_is_not_waited_on_for_the_rest_of_the_limit() {
-        let mut cmd = std::process::Command::new("sh");
+        let mut cmd = gea_testenv::command("sh");
         cmd.args(["-c", "sleep 5 & echo ok"]);
         let started = std::time::Instant::now();
         let _ = output_within(cmd, Some(std::time::Duration::from_secs(4)));
@@ -859,8 +883,10 @@ mod tests {
     fn a_git_run_in_another_directory_does_not_inherit_the_repository_from_the_environment() {
         let removed = |git: &GitCli, argv: &[&str]| -> Vec<String> {
             let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            // Never run, only read: what gea's own git is given, without what the tests'
+            // `gea_testenv::git` takes away besides.
             let mut gone: Vec<String> = git
-                .command(&argv)
+                .command_from(Command::new("true"), &argv)
                 .get_envs()
                 .filter(|(_, v)| v.is_none())
                 .map(|(k, _)| k.to_string_lossy().into_owned())
@@ -876,7 +902,7 @@ mod tests {
 
     /// `git` in `dir`, which must succeed.
     fn git_ok(dir: &Path, args: &[&str]) {
-        let out = find_repository_from_dir(std::process::Command::new("git").current_dir(dir))
+        let out = find_repository_from_dir(gea_testenv::git().current_dir(dir))
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
             .args(args)
             .output()
@@ -1064,11 +1090,10 @@ mod tests {
         git_ok(&root, &["worktree", "add", "-q", other.to_str().unwrap(), "topic"]);
         std::fs::write(other.join("a"), "topic\n").unwrap();
         git_ok(&other, &["commit", "-q", "-am", "topic"]);
-        let rebase =
-            find_repository_from_dir(std::process::Command::new("git").current_dir(&other))
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
-                .output()
-                .unwrap();
+        let rebase = find_repository_from_dir(gea_testenv::git().current_dir(&other))
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
+            .output()
+            .unwrap();
         assert!(!rebase.status.success(), "stopped on the conflict");
         let git = GitCli::in_dir(&root);
         assert_eq!(git.worktree_of("topic").unwrap(), None, "HEAD is detached there");
@@ -1190,13 +1215,11 @@ mod tests {
         };
         let stopped = |args: &[&str]| {
             let repo = repo();
-            let out = find_repository_from_dir(
-                std::process::Command::new("git").current_dir(repo.path()),
-            )
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
-            .args(args)
-            .output()
-            .unwrap();
+            let out = find_repository_from_dir(gea_testenv::git().current_dir(repo.path()))
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
             assert!(!out.status.success(), "{args:?} stopped on the conflict");
             let found = GitCli::in_dir(repo.path()).operation_in_progress().unwrap();
             (repo, found)
@@ -1210,12 +1233,10 @@ mod tests {
             std::fs::write(reverted.path().join("a"), text).unwrap();
             git_ok(reverted.path(), &["commit", "-q", "-am", text.trim()]);
         }
-        let out = find_repository_from_dir(
-            std::process::Command::new("git").current_dir(reverted.path()),
-        )
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "revert", "HEAD~1"])
-        .output()
-        .unwrap();
+        let out = find_repository_from_dir(gea_testenv::git().current_dir(reverted.path()))
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "revert", "HEAD~1"])
+            .output()
+            .unwrap();
         assert!(!out.status.success(), "the revert stopped");
         let git = GitCli::in_dir(reverted.path());
         assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Revert));
@@ -1237,7 +1258,7 @@ mod tests {
             std::fs::write(root.join("a"), text).unwrap();
             git_ok(root, &["commit", "-q", "-am", text.trim()]);
         }
-        let out = find_repository_from_dir(std::process::Command::new("git").current_dir(root))
+        let out = find_repository_from_dir(gea_testenv::git().current_dir(root))
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
             .args(["revert", "--no-edit", "HEAD~1", "HEAD"])
             .output()

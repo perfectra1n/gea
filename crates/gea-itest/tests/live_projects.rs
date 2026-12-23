@@ -47,7 +47,6 @@
 //! written out in `live_oauth.rs`, which found it first.
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use gea_itest::{Instance, TestRepo, cover, gea_bin, instance_or_skip};
 
@@ -136,7 +135,7 @@ impl Session {
         use std::io::Write;
         use std::process::Stdio;
 
-        let mut cmd = Command::new(gea_bin());
+        let mut cmd = gea_testenv::command(gea_bin());
         cmd.args(args)
             .env("GEA_CONFIG_DIR", &self.scratch.dir)
             // The file store, so the test can inspect and corrupt the stored credential. A

@@ -108,7 +108,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p gitea-core -p gitea-m
 # Private items included, since that is where most of these crates' docs are. A few seconds
 # once the crates are built for clippy.
 RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --locked \
-  --document-private-items -p gea -p gea-raw -p gea-itest -p xtask
+  --document-private-items -p gea -p gea-raw -p gea-itest -p gea-testenv -p xtask
 '''
 
 # ---------------------------------------------------------------------------

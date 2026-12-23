@@ -299,7 +299,7 @@ mod tests {
     /// `git` in `dir`, with only the test's identity and none of the caller's repository or
     /// configuration; whether it succeeded.
     fn sh(dir: &std::path::Path, args: &[&str]) -> bool {
-        let mut git = std::process::Command::new("git");
+        let mut git = gea_testenv::git();
         gitea_core::context::git::find_repository_from_dir(git.current_dir(dir));
         let out = git
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

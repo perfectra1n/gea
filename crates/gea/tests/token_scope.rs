@@ -10,7 +10,7 @@ use assert_cmd::Command;
 /// An empty configuration in `dir`, with every variable that could select a host, a repository
 /// or a token removed.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
     // Outside any git checkout, so no test reads the repository this one runs in.
     c.current_dir(dir).env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
     // Never the git configuration of whoever runs the tests.
@@ -287,7 +287,7 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
     // The one command that repairs it, for the instance at the root.
     assert!(why.contains("run `gea auth setup-git --host h.test`"), "{why}");
     // Once git sends it, a request without one is the root's.
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["config", "--file"])
         .arg(dir.path().join("gitconfig"))
         .args(["credential.https://h.test/sub.useHttpPath", "true"])
@@ -390,7 +390,7 @@ fn checkout(dir: &std::path::Path, remote: &str) -> std::path::PathBuf {
     let clone = dir.join("clone");
     std::fs::create_dir_all(&clone).unwrap();
     for args in [&["init", "-q"][..], &["remote", "add", "origin", remote]] {
-        let ok = std::process::Command::new("git")
+        let ok = gea_testenv::git()
             .args(args)
             .current_dir(&clone)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -452,7 +452,7 @@ fn conflicting_host_or_repository_sources_are_refused() {
     a_seen.lock().unwrap().clear();
     let set = tmp();
     let pinned = checkout(set.path(), &format!("{a}/c/d.git"));
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["config", "remote.origin.gea-resolved", "c/d"])
         .current_dir(&pinned)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -592,7 +592,7 @@ fn saving_an_instance_beside_one_set_up_for_git_keeps_git_answered() {
         c
     };
     let use_path = || {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(["config", "--file"])
             .arg(&gitconfig)
             .args(["--get", &format!("credential.{base}/sub.useHttpPath")])
@@ -672,7 +672,7 @@ fn a_run_url_needs_no_checkout_that_resolves() {
     let on_b = checkout(other.path(), &format!("{b}/c/d.git"));
     let based = tmp();
     let pinned = checkout(based.path(), &format!("{a}/c/d.git"));
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["config", "remote.origin.gea-resolved", "base"])
         .current_dir(&pinned)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -732,7 +732,7 @@ fn the_path_is_sent_only_where_gea_answers_git() {
     let name = base.trim_start_matches("http://").to_owned();
     let key = format!("credential.{base}/sub.useHttpPath");
     let git_in = |dir: &std::path::Path, home: &std::path::Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(args)
             .current_dir(dir)
             .env("HOME", home)
@@ -801,7 +801,7 @@ fn a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it() {
     let home = dir.path();
     let gitconfig = home.join("gitconfig");
     let set = |key: &str, value: &str| {
-        let ok = std::process::Command::new("git")
+        let ok = gea_testenv::git()
             .args(["config", "--file"])
             .arg(&gitconfig)
             .args([key, value])
@@ -870,7 +870,7 @@ fn setting_up_an_instance_below_the_root_writes_nothing_of_the_roots() {
     let work = tmp();
     let clone = checkout(work.path(), &format!("{base}/sub/o/r.git"));
     let git_get = |scope: &str, key: &str| {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(["config", scope, "--get", key])
             .current_dir(&clone)
             .env("HOME", home)
@@ -914,7 +914,7 @@ fn setting_up_the_root_has_git_send_the_path_for_the_instances_below_it() {
     );
     let gitconfig = dir.path().join("gitconfig");
     let git_get = |key: &str| {
-        let out = std::process::Command::new("git")
+        let out = gea_testenv::git()
             .args(["config", "--file"])
             .arg(&gitconfig)
             .args(["--get", key])
@@ -931,7 +931,7 @@ fn setting_up_the_root_has_git_send_the_path_for_the_instances_below_it() {
     // setup-git writes globally changes that, and it does not say git will now authenticate.
     let work = tmp();
     let clone = checkout(work.path(), &format!("{base}/o/r.git"));
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["config", "--local", &format!("credential.{base}/sub.useHttpPath"), "false"])
         .current_dir(&clone)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1003,7 +1003,7 @@ fn said_about_paths(entries: &[String], active: &str, set: &[&[&str]], args: &[&
     write_hosts(dir.path(), Some(active), entries);
     let gitconfig = dir.path().join("gitconfig");
     for args in set {
-        let ok = std::process::Command::new("git")
+        let ok = gea_testenv::git()
             .args(["config", "--file"])
             .arg(&gitconfig)
             .args(*args)
@@ -1096,7 +1096,7 @@ fn a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there() {
 fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
     use std::os::unix::fs::PermissionsExt;
     let real = String::from_utf8(
-        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+        gea_testenv::command("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
     )
     .unwrap();
     let stub = tmp();
@@ -1120,7 +1120,7 @@ fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
     let dir = tmp();
     write_hosts(dir.path(), Some("127.0.0.1:9"), &entries);
     let gitconfig = dir.path().join("gitconfig");
-    let ok = std::process::Command::new(real.trim())
+    let ok = gea_testenv::command(real.trim())
         .args(["config", "--file"])
         .arg(&gitconfig)
         .args(["credential.helper", &helper])
@@ -1151,7 +1151,7 @@ fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
 fn older_git(unknown: &[&str]) -> (tempfile::TempDir, String) {
     use std::os::unix::fs::PermissionsExt;
     let real = String::from_utf8(
-        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+        gea_testenv::command("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
     )
     .unwrap();
     let checks: String = unknown
@@ -1212,7 +1212,7 @@ fn an_old_git_without_config_type_still_sends_the_root_its_token() {
     );
 
     // A value git cannot read is git's error, said as such, not "not sent".
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["config", "--file"])
         .arg(dir.path().join("gitconfig"))
         .args([&format!("credential.{base}/sub.useHttpPath"), "maybe"])
@@ -1382,7 +1382,7 @@ echo 'hostname not-it.invalid'
     let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
     let work = tmp();
     let clone = checkout(work.path(), "git@alias-only.invalid:o/r.git");
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["remote", "add", "upstream", "git@alias-only.invalid:o/r.git"])
         .current_dir(&clone)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1417,7 +1417,7 @@ fn an_old_git_without_show_current_still_reads_the_branch() {
     write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
     let work = tmp();
     let clone = checkout(work.path(), &format!("{base}/o/r.git"));
-    let ok = std::process::Command::new("git")
+    let ok = gea_testenv::git()
         .args(["checkout", "-q", "-b", "topic-branch"])
         .current_dir(&clone)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1437,4 +1437,29 @@ fn an_old_git_without_show_current_still_reads_the_branch() {
     assert!(!said.contains("no branch is checked out"), "{said}");
     let got = heads(&seen);
     assert!(got.iter().any(|h| h.starts_with("GET /api/v1/repos/o/r/pulls")), "{got:?}\n{said}");
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_helper_set_under_a_pattern_git_matches_is_found",
+        "a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there",
+        "a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it",
+        "a_run_url_needs_no_checkout_that_resolves",
+        "a_slow_ssh_configuration_never_hangs_a_command",
+        "a_workflow_runs_on_the_default_branch_with_no_git_to_ask",
+        "an_https_checkout_never_falls_back_to_its_instance_over_http",
+        "an_old_git_without_config_type_still_sends_the_root_its_token",
+        "an_old_git_without_show_current_still_reads_the_branch",
+        "an_old_git_without_show_scope_still_shows_gea_as_the_helper",
+        "conflicting_host_or_repository_sources_are_refused",
+        "saving_an_instance_beside_one_set_up_for_git_keeps_git_answered",
+        "setting_up_an_instance_below_the_root_writes_nothing_of_the_roots",
+        "setting_up_the_root_has_git_send_the_path_for_the_instances_below_it",
+        "ssh_is_asked_once_per_alias",
+        "the_credential_helper_does_not_guess_between_instances_on_one_address",
+        "the_path_is_sent_only_where_gea_answers_git",
+    ]);
 }

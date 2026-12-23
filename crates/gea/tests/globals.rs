@@ -13,7 +13,7 @@ use predicates::str::contains;
 /// including the compatibility names, which would otherwise leak a developer's (or a Gitea
 /// Actions runner's) setup into the test.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir).env("GEA_CREDENTIAL_STORE", "env");
@@ -1549,7 +1549,7 @@ fn the_credential_helper_answers_from_the_jobs_environment() {
 
     // git itself, through the helper setup-git configured.
     let fill = |host: &str| {
-        let mut git = std::process::Command::new("git");
+        let mut git = gea_testenv::git();
         git.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir.path())
@@ -2181,7 +2181,7 @@ fn api_placeholders_are_filled_from_the_repository_or_refused_by_name() {
 fn a_repository_named_in_the_environment_does_not_follow_gea_into_another_directory() {
     let dir = tmp();
     let git = |at: &std::path::Path, args: &[&str]| {
-        let mut c = std::process::Command::new("git");
+        let mut c = gea_testenv::git();
         for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"] {
             c.env_remove(var);
         }
@@ -2225,7 +2225,7 @@ fn a_repository_named_in_the_environment_does_not_follow_gea_into_another_direct
 fn a_linked_worktrees_repository_does_not_follow_gea_into_another_directory() {
     let dir = tmp();
     let git = |at: &std::path::Path, args: &[&str]| {
-        let mut c = std::process::Command::new("git");
+        let mut c = gea_testenv::git();
         for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"] {
             c.env_remove(var);
         }
@@ -2280,4 +2280,15 @@ fn doctor_reports_a_broken_config_instead_of_failing_before_it() {
     assert!(said.contains("config.toml") && said.contains("not valid TOML"), "{said}");
     // The report's own lines: each check, then the git check doctor always runs.
     assert!(said.contains("\tconfig\t") && said.contains("\tgit\t"), "a report: {said}");
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_linked_worktrees_repository_does_not_follow_gea_into_another_directory",
+        "a_repository_named_in_the_environment_does_not_follow_gea_into_another_directory",
+        "the_credential_helper_answers_from_the_jobs_environment",
+    ]);
 }

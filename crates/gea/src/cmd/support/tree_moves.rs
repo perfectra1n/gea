@@ -581,7 +581,7 @@ mod tests {
     }
 
     fn sh_in(root: &std::path::Path, args: &[&str]) -> String {
-        let mut git = std::process::Command::new("git");
+        let mut git = gea_testenv::git();
         gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
         let out = git
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -717,7 +717,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| -> String {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -760,7 +760,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         let sh = |args: &[&str]| -> String {
-            let mut git = std::process::Command::new("git");
+            let mut git = gea_testenv::git();
             gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
             let out = git
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")

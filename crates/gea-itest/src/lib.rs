@@ -1160,7 +1160,7 @@ impl Instance {
         // The harness knows the scheme for a fact. Throwing that away to re-derive it from a
         // heuristic is how a test suite ends up depending on where it happens to be running.
         let host = self.base_url.as_str();
-        let mut cmd = Command::new(gea_bin());
+        let mut cmd = gea_testenv::command(gea_bin());
         cmd.current_dir(cwd)
             .args(args)
             .env("XDG_CONFIG_HOME", scratch_config())
@@ -1199,7 +1199,7 @@ impl Instance {
     {
         use std::io::Write;
 
-        let mut cmd = Command::new(gea_bin());
+        let mut cmd = gea_testenv::command(gea_bin());
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1379,7 +1379,7 @@ impl Drop for TestRepo<'_> {
 
 /// Run `git`, panicking with both streams on failure.
 pub fn git(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = gea_testenv::git()
         .current_dir(cwd)
         .args(args)
         // Never let a developer's global hooks, signing key or template dir change the result.
@@ -1464,7 +1464,7 @@ impl Instance {
     {
         // Scheme included, for the reason spelled out in `gea_env`.
         let host = self.base_url.as_str();
-        let out = Command::new(gea_bin())
+        let out = gea_testenv::command(gea_bin())
             .args(args)
             .env("XDG_CONFIG_HOME", scratch_config())
             .env("GEA_HOST", host)

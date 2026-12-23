@@ -1397,13 +1397,13 @@ mod tests {
 
     #[test]
     fn any_gea_helper_is_removed_and_no_other() {
-        if Command::new("git").arg("--version").output().is_err() {
+        if gea_testenv::git().arg("--version").output().is_err() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config");
         let git = |args: &[&str]| {
-            Command::new("git").arg("config").arg("--file").arg(&file).args(args).output().unwrap()
+            gea_testenv::git().arg("config").arg("--file").arg(&file).args(args).output().unwrap()
         };
         let key = "credential.https://h.example.helper";
         let kept = [
@@ -1439,7 +1439,7 @@ mod tests {
     fn keep_helpers_keeps_other_tools_helpers_in_a_real_git_config() {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap()
+            gea_testenv::git().arg("-C").arg(dir.path()).args(args).output().unwrap()
         };
         assert!(git(&["init", "-q"]).status.success());
         let key = "credential.https://git.example.org.helper";

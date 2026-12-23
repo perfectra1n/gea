@@ -1,0 +1,13 @@
+[package]
+name = "gea-testenv"
+version = "0.1.0"
+description = "How the tests start git and gea"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tempfile.workspace = true

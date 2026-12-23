@@ -469,7 +469,7 @@ mod tests {
             let _ = std::io::Read::read_to_end(&mut master, &mut said);
             String::from_utf8_lossy(&said).into_owned()
         });
-        let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+        let mut command = gea_testenv::command(std::env::current_exe().expect("this binary"));
         command.args(["--exact", NAME, "--test-threads=1", "--quiet"]).env(CHILD, "1");
         // What the runner's environment would force is no part of what this tests.
         for forcing in FORCING {
@@ -554,7 +554,7 @@ mod tests {
             assert!(controlling.is_err(), "opening {path} made it the controlling terminal");
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        let out = gea_testenv::command(std::env::current_exe().expect("this binary"))
             .args(["--exact", NAME, "--test-threads=1", "--quiet"])
             .env(CHILD, "1")
             .stdin(std::process::Stdio::null())

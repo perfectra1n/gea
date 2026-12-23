@@ -22,7 +22,7 @@ use predicates::str::contains;
 /// a keyring backend that cannot find `DBUS_SESSION_BUS_ADDRESS` behaves differently from one
 /// that finds a broken value — neither of which is what these tests are about.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir)
@@ -86,7 +86,7 @@ fn a_closed_pipe_is_silent_and_never_panics() {
     let dir = tmp();
     let exe = assert_cmd::cargo::cargo_bin("gea");
     // `raw repo get --json` lists ~70 field names and needs no network, no token, and no host.
-    let mut gea = StdCommand::new(&exe)
+    let mut gea = gea_testenv::command(&exe)
         .current_dir(dir.path())
         .args(["raw", "repo", "get", "--json"])
         .env("GEA_CONFIG_DIR", dir.path())
@@ -229,7 +229,7 @@ fn a_raw_dry_run_names_the_instance_the_real_run_would_contact() {
     let checkout = dir.path().join("checkout");
     std::fs::create_dir(&checkout).unwrap();
     let git = |args: &[&str]| {
-        let ok = StdCommand::new("git").current_dir(&checkout).args(args).status().unwrap();
+        let ok = gea_testenv::git().current_dir(&checkout).args(args).status().unwrap();
         assert!(ok.success(), "git {args:?}");
     };
     git(&["init", "-q"]);
@@ -483,7 +483,7 @@ fn two_hosts_active_is_the_wrong_one(dir: &std::path::Path) {
 }
 
 fn git_in(dir: &std::path::Path, args: &[&str]) {
-    let out = StdCommand::new("git")
+    let out = gea_testenv::git()
         .args(args)
         .current_dir(dir)
         .output()
@@ -1159,4 +1159,17 @@ fn webhook_secret_and_header_files_never_appear_in_debug_output() {
         }
         assert!(stderr.contains("debug:"), "--debug printed no trace at all:\n{stderr}");
     }
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_host_saved_under_an_earlier_spelling_is_found_however_it_is_reached",
+        "a_raw_dry_run_names_the_instance_the_real_run_would_contact",
+        "a_remote_on_an_unconfigured_host_leaves_active_alone",
+        "an_explicit_host_flag_still_outranks_the_remote",
+        "the_client_talks_to_the_host_the_git_remote_names",
+    ]);
 }

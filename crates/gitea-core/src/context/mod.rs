@@ -1524,4 +1524,15 @@ mod tests {
         let ctx = resolve(&outside, &hosts, &env, opts).unwrap();
         assert_eq!(ctx.host.as_str(), "bücher.example");
     }
+
+    /// The unit tests that run a real git, run with git's repository variables set, as
+    /// `git rebase --exec` and a hook set them. Bug this prevents: they changed the repository
+    /// the variables name.
+    #[test]
+    fn the_callers_repository_is_left_alone() {
+        gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+            "context::git::",
+            "dry_run::tests::",
+        ]);
+    }
 }
