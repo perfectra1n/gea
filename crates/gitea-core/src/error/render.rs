@@ -350,7 +350,8 @@ impl Advice {
 pub enum Remedy {
     /// Runs as it is shown.
     Command(String),
-    /// Has a blank for the reader to fill in (`VALUE`, `<key file>`, an example host).
+    /// Has a blank for the reader to fill in (`VALUE`, `<key file>`, an example host), with
+    /// the steps after it: advice, never run as it is.
     Template(String),
 }
 
@@ -369,27 +370,34 @@ impl Remedy {
     }
 }
 
-/// The first command in the "what to do" section [`render`] gives `err` that runs as it is, or
-/// failing that the first template; `None` when no step of it is a command (or the error has no
-/// such section).
+/// What the "what to do" section [`render`] gives `err` offers to run, decided by its first
+/// command step: one that runs as it is is the remedy; a template (a blank to fill in) makes the
+/// whole remedy a template, every command step in order (`a; then b`), since a later step may
+/// need the first done. `None` when no step is a command (or the error has no such section).
 ///
 /// What a report that lists several problems at once (`gea doctor`) offers as each one's fix, so
 /// that it and the failing command it stands in for always say the same thing.
 pub fn first_remedy(err: &Error) -> Option<Remedy> {
     let todo = advise(&err.kind, &err.ctx).todo;
-    let frags = || todo.iter().flat_map(|line| line.frags.iter());
-    // A command that runs as it is, wherever it comes; a template only when there is none.
-    frags()
-        .find_map(|f| match f {
-            Frag::Cmd(c) => Some(Remedy::Command(c.clone())),
-            _ => None,
-        })
-        .or_else(|| {
-            frags().find_map(|f| match f {
-                Frag::Template(t) => Some(Remedy::Template(t.clone())),
-                _ => None,
-            })
-        })
+    let commands: Vec<&Frag> = todo
+        .iter()
+        .flat_map(|line| line.frags.iter())
+        .filter(|f| matches!(f, Frag::Cmd(_) | Frag::Template(_)))
+        .collect();
+    // The first step decides, and no step is ever skipped: a later command can depend on it.
+    match commands.first()? {
+        Frag::Cmd(c) => Some(Remedy::Command(c.clone())),
+        _ => {
+            let steps: Vec<&str> = commands
+                .iter()
+                .filter_map(|f| match f {
+                    Frag::Cmd(c) | Frag::Template(c) => Some(c.as_str()),
+                    _ => None,
+                })
+                .collect();
+            Some(Remedy::Template(steps.join("; then ")))
+        }
+    }
 }
 
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
@@ -5010,25 +5018,36 @@ mod tests {
         let err = Error { kind: Box::new(kind), ctx: Box::new(signed) };
         let text = render(&err, Color::Never);
         assert!(text.contains("gea user key add ~/.ssh/id_ed25519.pub --host b.example"), "{text}");
-        // Which key to add is a guess (`~/.ssh/id_ed25519.pub`), a template; the first command
-        // that runs as it is, which a report offers as the fix, is the one after it.
-        let first = first_remedy(&err).expect("a command");
-        assert_eq!(first, Remedy::Command("gea auth status --host b.example".into()));
+        // Which key to add is a guess (`~/.ssh/id_ed25519.pub`): the remedy starts with a
+        // template, so it is advice as a whole, every step of it in order.
+        let Some(Remedy::Template(steps)) = first_remedy(&err) else { panic!("a template") };
+        assert!(steps.contains("user key add") && steps.contains("auth status"), "{steps}");
     }
 
-    /// Bug this prevents: a report's fix being a template to fill in (advice) when the same
-    /// remedy also has a command that runs as it is, later in its steps. The first command is
-    /// preferred; a template is the fix only when there is no command at all.
+    /// Bug this prevents: a report's fix skipping a remedy's first step, a template, for a later
+    /// command that depends on it: for an insecure host, `config unset insecure` without the
+    /// `ca_file` step before it cut off every connection. The first step decides: a command is
+    /// the fix; a template makes the whole remedy advice, every step in order.
     #[test]
-    fn the_first_remedy_is_a_command_when_there_is_one() {
-        // Its first step is a template, and a command comes after it: the command.
-        let two_factor = Error::new(ErrorKind::TwoFactorRequired { host: "h".into() });
-        let text = render(&two_factor, Color::Never);
-        assert!(matches!(first_remedy(&two_factor), Some(Remedy::Command(_))), "{text}");
-        // Only a template: the template.
-        let no_repo = Error::new(ErrorKind::NotAGitRepo);
-        let text = render(&no_repo, Color::Never);
-        assert!(matches!(first_remedy(&no_repo), Some(Remedy::Template(_))), "{text}");
+    fn the_first_step_decides_the_remedy() {
+        let insecure = Error::new(ErrorKind::TlsVerificationDisabled {
+            source: crate::http::InsecureSource::Setting {
+                host: crate::config::HostKey::parse("h.example").unwrap(),
+            },
+        });
+        let Some(Remedy::Template(steps)) = first_remedy(&insecure) else { panic!("a template") };
+        let (ca, unset) = (steps.find("ca_file").unwrap(), steps.find("unset insecure").unwrap());
+        assert!(ca < unset, "{steps}");
+        let encrypted = Error::new(ErrorKind::SshSigning {
+            host: "h.example".into(),
+            key: "SHA256:x".into(),
+            failure: SignFailure::EncryptedKeyNoPrompt,
+        });
+        let Some(Remedy::Template(steps)) = first_remedy(&encrypted) else { panic!("a template") };
+        assert!(steps.starts_with("ssh-add") && steps.contains("--ssh-agent-key"), "{steps}");
+        // A first step that runs as it is: that is the fix.
+        let not_logged_in = Error::new(ErrorKind::NotAuthenticated { host: "h.example".into() });
+        assert!(matches!(first_remedy(&not_logged_in), Some(Remedy::Command(_))));
     }
 
     /// The words a remedy writes for something to fill in. Only for the test below, which
