@@ -464,12 +464,14 @@ fn not_ours(link: &Path, target: &Path) -> Error {
 }
 
 /// The user the environment selects: `GEA_USER`, else `GITEA_USER`, else `gt`'s `GITEA_CLI_USER`,
-/// whichever is set to something, with the name that answered. The one reading of it, for
-/// resolving a repository and for choosing a credential alike.
+/// whichever is set to something, with the name that answered, its value trimmed. The one
+/// reading of it, for resolving a repository and for choosing a credential alike.
 pub fn env_user(env: &dyn Env) -> Option<EnvValue> {
-    ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"]
-        .into_iter()
-        .find_map(|name| env.lookup(name).filter(|v| !v.value.trim().is_empty()))
+    ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"].into_iter().find_map(|name| {
+        let v = env.lookup(name)?;
+        let value = v.value.trim();
+        (!value.is_empty()).then(|| EnvValue { name: v.name.clone(), value: value.to_owned() })
+    })
 }
 
 /// Where a save of the configuration says what it could not save (a change to a host another gea
@@ -1187,6 +1189,15 @@ mod tests {
         let saved = Config::load_from_dir(dir.path()).unwrap();
         assert_eq!(saved.get(None, "pager").as_deref(), Some("more"));
         assert_eq!(saved.get(None, "editor").as_deref(), Some("vi"));
+    }
+
+    /// Bug this prevents: `GEA_USER=" bob "` (a stray space from a shell export) taken for a user
+    /// called ` bob `, which no saved login is, so the environment's choice was passed over. The
+    /// name is read trimmed.
+    #[test]
+    fn the_environment_user_is_read_trimmed() {
+        let env = MapEnv::new().with("GEA_USER", " bob \n");
+        assert_eq!(env_user(&env).map(|v| v.value).as_deref(), Some("bob"));
     }
 
     /// Bug this prevents: the first test to ask for save notes keeping them for the whole test
