@@ -495,7 +495,9 @@ pub(crate) fn names_repository(method: &str, path: &str) -> bool {
         .max_by_key(|(same, literal, _)| (*same, *literal));
     match best {
         Some((_, _, op)) => op_names_repository(op),
-        None => segments.first() == Some(&"repos") && segments.len() >= 3,
+        None => {
+            segments.first().is_some_and(|s| s.eq_ignore_ascii_case("repos")) && segments.len() >= 3
+        }
     }
 }
 
@@ -1009,6 +1011,8 @@ mod tests {
             "/repositories/12",
             "/user/starred/o/r",
             "/repos/o/r/a-route-newer-than-this-build",
+            // Gitea's router matches the path in any case.
+            "/Repos/o/r/a-route-newer-than-this-build",
         ] {
             assert!(names_repository("GET", path), "{path}");
         }
