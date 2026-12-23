@@ -838,16 +838,7 @@ impl Job<'_> {
                     None
                 }
                 Err(_) => match git.ls_remote_ref(self.push_to, &refname) {
-                    Ok(None) => None,
-                    Ok(Some(_)) => {
-                        support::warn(&defang_line(&format!(
-                            "warning: could not tell whether {shown} already has a branch \
-                             {branch} (asked through the remote {} instead, it says so); the \
-                             push will say for certain",
-                            self.push_to
-                        )));
-                        None
-                    }
+                    Ok(there) => there,
                     Err(e) if stops(&e) => return Err(e),
                     Err(e) => {
                         unknown(&e);
@@ -2435,6 +2426,11 @@ mod tests {
         assert!(matches!(first.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("ls-remote pushes refs/heads/backport-42-release-1"), "{lines}");
+        // The name asks the URL the push goes to: a branch there is refused, as asked directly.
+        let git = base().with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let taken = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let said = taken.start().expect_err("the push target has the branch").to_string();
+        assert!(said.contains("already has a branch"), "{said}");
         // Neither reachable: on to the push, which says what is wrong.
         let git = base().with_unreachable("pushes");
         let second = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
