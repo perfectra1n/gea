@@ -184,7 +184,9 @@ impl CloneUrl {
             let and = if userinfo { format!("; {}", credentials()) } else { String::new() };
             // Not quoted: an address with an `@` after its `//` may hide a password no masking
             // can be sure of.
-            return Err(Refusal::new(format!("that address is not quoted: {AT_REFUSED}{and}")));
+            return Err(Refusal::withholding(format!(
+                "that address is not quoted: {AT_REFUSED}{and}"
+            )));
         }
         let typed = TypedUrl::parse(s).map_err(|why| {
             Refusal::new(format!("{shown} is not an address Gitea can clone: {why}"))

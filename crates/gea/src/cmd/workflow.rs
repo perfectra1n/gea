@@ -1162,7 +1162,7 @@ pub(crate) fn workflow_file_arg(raw: &str) -> std::result::Result<String, crate:
 /// password, naming the way that works. It does not quote the value: what such an address
 /// hides cannot always be told, so no masking of it is sure.
 fn unquoted_refusal() -> crate::args::Refusal {
-    crate::args::Refusal::new(
+    crate::args::Refusal::withholding(
         "that value is not a workflow: it holds an address with an '@', which may hide a \
          password; name the workflow by its file name (ci.yml), which always works, or by its \
          path",

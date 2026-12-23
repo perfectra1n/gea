@@ -212,7 +212,7 @@ impl FromStr for Target {
         // An address with an `@` after its `://` is refused unquoted: what it hides cannot be
         // told.
         if gitea_core::types::holds_unreadable_url(s) {
-            return Err(Refusal::new(
+            return Err(Refusal::withholding(
                 "that value is not a page of this repository: it holds an address with an '@', \
                  which may hide a password; open it as it is, or name a number, a commit id or a \
                  path",

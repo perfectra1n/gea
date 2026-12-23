@@ -63,7 +63,7 @@ impl FromStr for PrSelector {
         // An address with an `@` after its `://`, a pull request URL's userinfo included, is
         // refused unquoted: what it hides cannot be told.
         if gitea_core::types::holds_unreadable_url(s) {
-            return Err(super::Refusal::new(
+            return Err(super::Refusal::withholding(
                 "that value is not a pull request: it holds an address with an '@', which may \
                  hide a password; pass its https://HOST/OWNER/NAME/pulls/N URL without one, its \
                  number, or its branch",

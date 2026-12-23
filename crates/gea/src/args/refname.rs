@@ -72,7 +72,7 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     // An address no reading can make safe is not quoted at all.
     if gitea_core::types::holds_unreadable_url(raw) {
-        return Err(Refusal::new(
+        return Err(Refusal::withholding(
             "that value is not a branch: it holds an address with an '@', which may hide a \
              password; --head takes BRANCH, OWNER:BRANCH or OWNER/REPO:BRANCH",
         ));
@@ -126,7 +126,7 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     // The branch after an OWNER/REPO: is held to a plain head's checks: an address there is
     // refused, and named masked.
     if gitea_core::types::holds_unreadable_url(name) {
-        return Err(Refusal::new(
+        return Err(Refusal::withholding(
             "that value is not a branch: what follows the first `:` holds an address with an \
              '@', which may hide a password; --head takes BRANCH, OWNER:BRANCH or \
              OWNER/REPO:BRANCH",
