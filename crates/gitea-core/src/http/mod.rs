@@ -1327,8 +1327,10 @@ impl Client {
     }
 
     /// What the `Date` in `headers` says of an answer of `status` with `bytes`, not a success, a
-    /// `5xx` or a `429`, to `req` signed at `created`: read only in Gitea's own answer, a `401`
-    /// or an error in its JSON. `None` when it says nothing against it.
+    /// `5xx` or a `429`, to `req` signed at `created`: read only in Gitea's own answer, a `401`,
+    /// an error in its JSON, or a `403` with a `message` alone, which its API's sign-in and
+    /// account checks answer without the `url` of its docs (`verifyAuthWithOptionsAPI`,
+    /// routers/api/v1/api.go). `None` when it says nothing against it.
     async fn clock_refusal(
         &self,
         req: &Request,
@@ -1337,7 +1339,12 @@ impl Client {
         bytes: &[u8],
         created: jiff::Timestamp,
     ) -> Option<Error> {
-        if status != 401 && !crate::error::classify::is_giteas_own_error(bytes) {
+        let sign_in_check = status == 403
+            && matches!(
+                serde_json::from_slice::<serde_json::Value>(bytes.trim_ascii()),
+                Ok(serde_json::Value::Object(map)) if map.len() == 1 && map.contains_key("message")
+            );
+        if status != 401 && !sign_in_check && !crate::error::classify::is_giteas_own_error(bytes) {
             return None;
         }
         let date = headers.get(http::header::DATE);
@@ -3156,6 +3163,26 @@ mod tests {
             let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
             assert_eq!(e.to_string().contains("clock"), clock, "{body}: {e}");
         }
+    }
+
+    /// Bug this prevents: a signed request Gitea answered as anonymous with its sign-in check's
+    /// 403 (`Only signed in user is allowed to call APIs.`, `verifyAuthWithOptionsAPI`,
+    /// routers/api/v1/api.go), which carries no `url`, not read for the clock, so the clock's
+    /// doing read as a missing permission.
+    #[tokio::test]
+    async fn the_sign_in_checks_403_is_read_for_the_clock() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        let body = r#"{"message":"Only signed in user is allowed to call APIs."}"#;
+        let reply = Canned::json(403, body).with_header("date", date(3600));
+        let t = Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/user", reply));
+        let c = Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
+        let e = c.value(Request::get("/user")).await.unwrap_err();
+        assert!(e.to_string().contains("clock"), "{e}");
+        assert_eq!(e.ctx.status, Some(403));
     }
 
     /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired
