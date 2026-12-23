@@ -45,10 +45,12 @@ fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
             pending = None;
             continue;
         };
-        if let Some(hyphen_values) = pending.take() {
-            if word == "--" && !hyphen_values {
-                return true;
-            }
+        // The word after a flag that takes a value is that value, unless the flag takes no
+        // hyphen values and the word starts with `-`: clap reads that as a flag (or a `--`) of
+        // its own.
+        if let Some(hyphen_values) = pending.take()
+            && (hyphen_values || !word.starts_with('-'))
+        {
             continue;
         }
         if word == "--" {
@@ -333,6 +335,28 @@ mod tests {
             ["gea", "x", "-Hv", "--", "-w"],
             ["gea", "x", "-vq", "--", "-w"],
         ] {
+            assert_eq!(ends_flags(&tree, &words(&line)), clap_ends(&line), "{line:?}");
+        }
+    }
+
+    /// Bug this prevents: a dashed word after a flag that takes a value but no hyphen values
+    /// (`--jq -H`) read as that flag's value, as clap does not read it: clap reads `-H` as a
+    /// flag of its own, here one that takes the `--` after it.
+    #[test]
+    fn a_dashed_word_after_a_flag_that_takes_no_hyphen_values_is_a_flag() {
+        let tree = clap::Command::new("gea").subcommand(
+            clap::Command::new("x")
+                .arg(clap::Arg::new("jq").long("jq"))
+                .arg(clap::Arg::new("h").short('H').allow_hyphen_values(true))
+                .arg(clap::Arg::new("rest").index(1).num_args(0..)),
+        );
+        let clap_ends = |line: &[&str]| {
+            let m = tree.clone().ignore_errors(true).try_get_matches_from(words(line)).unwrap();
+            let (_, sub) = m.subcommand().unwrap();
+            sub.get_many::<String>("rest").is_some_and(|mut r| r.any(|v| v == "-w"))
+        };
+        for line in [["gea", "x", "--jq", "-H", "--", "-w"], ["gea", "x", "--jq", ".", "--", "-w"]]
+        {
             assert_eq!(ends_flags(&tree, &words(&line)), clap_ends(&line), "{line:?}");
         }
     }
