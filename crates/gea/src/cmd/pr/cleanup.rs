@@ -836,17 +836,22 @@ fn same_pull(a: &PullRequest, b: &PullRequest) -> bool {
 
 /// Whether `other`, an open pull request of `repo`, comes from `repo`'s own branch: by what it
 /// says of its head and base ([`common::same_repo`]); where that says nothing, by `repo` as read
-/// (its id, so a renamed repository is still itself; the name typed when it was not read).
+/// (its id, so a renamed repository is still itself; the name typed when it was not read). A
+/// head that names no repository at all, or only an id that cannot be compared, counts as from
+/// here: it keeps the branch, the cautious answer when deleting it would close the pull request.
 fn from_here(other: &PullRequest, repo: &gitea_model::Repository) -> bool {
     if common::is_agit(other) {
         return false;
     }
     let Some(head) = other.head.as_ref() else { return false };
-    other
-        .base
-        .as_ref()
-        .and_then(|base| common::same_repo(head, base))
-        .unwrap_or_else(|| common::head_repo_is(other, repo))
+    if let Some(same) = other.base.as_ref().and_then(|base| common::same_repo(head, base)) {
+        return same;
+    }
+    if head.repo.is_some() {
+        return common::head_repo_is(other, repo);
+    }
+    let id = repo.id.get();
+    head.repo_id <= 0 || id <= 0 || head.repo_id == id
 }
 
 /// For a head in a fork: the other open pull requests of `slug` from the same fork branch,
@@ -1228,6 +1233,41 @@ mod tests {
         .unwrap();
         let said: Vec<String> = used.iter().map(UsedBy::to_string).collect();
         assert_eq!(said, ["#9 (reopened since: its head again)", "#6 (its head)"]);
+    }
+
+    /// Bug this prevents: a pull request of this repository whose head says no repository (only
+    /// an id that cannot be compared, or nothing), with a base that says nothing either, taken
+    /// for another repository's, so its branch was deleted under it. Counted as from here: kept.
+    /// An id that can be compared still decides.
+    #[tokio::test]
+    async fn a_head_naming_no_repository_keeps_the_branch() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        for (head, repo, kept) in [
+            (r#"{"ref":"topic","repo_id":5}"#, r#"{"full_name":"o/r"}"#, true),
+            (r#"{"ref":"topic"}"#, r#"{"id":5,"full_name":"o/r"}"#, true),
+            (r#"{"ref":"topic","repo_id":5}"#, r#"{"id":5,"full_name":"o/r"}"#, true),
+            (r#"{"ref":"topic","repo_id":6}"#, r#"{"id":5,"full_name":"o/r"}"#, false),
+        ] {
+            let open = format!(
+                r#"[{{"id":60,"number":6,"state":"open","head":{head},"base":{{"ref":"main"}}}}]"#
+            );
+            let f = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r",
+                Canned::json(200, repo),
+            );
+            let f = testing::on_fn(f, "GET", "/api/v1/repos/o/r/pulls", move |c| {
+                testing::paged(c, &open)
+            });
+            let api = testing::api(std::sync::Arc::new(f));
+            let used =
+                used_by(&api, &RepoSlug::new("o", "r"), "topic", None, &mut Network::new(false))
+                    .await
+                    .unwrap();
+            assert_eq!(!used.is_empty(), kept, "{head} in {repo}");
+        }
     }
 
     /// Bug this prevents, the other way: the parent's own branch of the same name, the head of a

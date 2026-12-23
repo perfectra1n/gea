@@ -1416,7 +1416,8 @@ pub async fn scan_for_branch(
     branch: &str,
     how: PrForBranch,
 ) -> Result<BranchScan> {
-    let keep = |pr: &PullRequest| !how.base_repo_only || head_is_base(slug, pr);
+    let keep =
+        |pr: &PullRequest| !how.base_repo_only || head_is_base(slug, pr) || head_id_is_base(pr);
     scan_for_branch_where(api, slug, branch, how, keep).await
 }
 
@@ -1518,6 +1519,16 @@ pub fn head_repo_is(pr: &PullRequest, repo: &gitea_model::Repository) -> bool {
         (Some(h), Some(r)) => h == r,
         _ => head_name.is_some_and(|h| h.eq_ignore_ascii_case(&repo.full_name)),
     }
+}
+
+/// Whether a pull request whose head says only its repository's id (no repository with it) is
+/// from its base repository, by that id against the base's, where both are known: a server or
+/// proxy that sends `repo_id` alone. [`head_is_base`] takes a head without a repository for a
+/// deleted fork's, which is right for what it guards (a push, a delete) but would hide such a
+/// pull request from the branch scan.
+fn head_id_is_base(pr: &PullRequest) -> bool {
+    let (Some(head), Some(base)) = (pr.head.as_ref(), pr.base.as_ref()) else { return false };
+    !is_agit(pr) && head.repo.is_none() && head.repo_id > 0 && same_repo(head, base) == Some(true)
 }
 
 /// Open before closed; among equals, the highest number.
@@ -2131,6 +2142,25 @@ mod tests {
         let api = testing::api(std::sync::Arc::new(fake));
         let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: 200 };
         let found = pr_for_branch(&api, &RepoSlug::new("o", "old"), "topic", how).await.unwrap();
+        assert_eq!(found.map(|pr| pr.number.get()), Some(3));
+    }
+
+    /// Bug this prevents: under `base_repo_only`, a pull request whose head says only its
+    /// repository's id (no repository with it) dropped from the branch scan, as a deleted
+    /// fork's is. Its id against the base's decides.
+    #[tokio::test]
+    async fn a_head_with_only_its_repositorys_id_is_matched_by_it_in_the_scan() {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
+            testing::paged(
+                c,
+                r#"[{"number":9,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":2}},
+                    {"number":3,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":1}}]"#,
+            )
+        });
+        let api = testing::api(std::sync::Arc::new(fake));
+        let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: 200 };
+        let found = pr_for_branch(&api, &RepoSlug::new("o", "r"), "main", how).await.unwrap();
         assert_eq!(found.map(|pr| pr.number.get()), Some(3));
     }
 
