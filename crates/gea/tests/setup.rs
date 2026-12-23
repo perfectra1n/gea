@@ -1954,6 +1954,18 @@ fn a_saved_host_that_moved_to_https_says_its_client_key_was_cleared() {
     assert!(stderr.contains("client_key cleared"), "{stderr}");
 }
 
+/// Bug this prevents: a saved `http://` host that moved to https left git calling gea for the
+/// old address only, through the `credential.<url>` entries `setup-git` wrote for it.
+#[test]
+fn a_saved_host_that_moved_to_https_takes_its_git_entries_along() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let (stderr, git) = log_in_again_after_the_move(dir.path(), port);
+    assert_eq!(git(&["--get-all", &format!("credential.http://localhost:{port}.helper")]), "");
+    let moved = git(&["--get-all", &format!("credential.https://localhost:{port}.helper")]);
+    assert!(moved.contains("auth git-credential"), "{moved}\n{stderr}");
+}
+
 /// Bug this prevents: a saved `http://` host moved to an https address another saved entry is
 /// already at, leaving one instance saved twice under two names.
 #[test]

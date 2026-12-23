@@ -676,6 +676,42 @@ pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
     }
 }
 
+/// Rename git's `credential.<from>` section to `credential.<to>`, the saved instance `key` having
+/// moved from the one address to the other (`auth login` finding it moved to https), in each of
+/// the files `setup-git` writes (the global file, this checkout's) where gea's helper is set for
+/// `from`: so git calls gea for the new address, with every entry `setup-git` wrote for the old
+/// one (`useHttpPath` included). Said on stderr; a file where it cannot be done is left, with the
+/// command that sets the new address up.
+pub(crate) fn move_helpers(git: &dyn GitCtx, key: &HostKey, from: &str, to: &str) {
+    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+    let dry_run = crate::session::withholding_log().is_some();
+    // As they are printed: a saved address keeps a userinfo gea could not read around.
+    let (shown_from, shown_to) =
+        (gitea_core::http::redact::url(from), gitea_core::http::redact::url(to));
+    for (scope, flag) in [("global", "--global"), ("local", "--local")] {
+        let helper = format!("credential.{from}.helper");
+        let Ok(out) = git.try_run(&["config", flag, "--get-all", &helper]) else { continue };
+        if !out.ok || !out.stdout.lines().any(|v| gea_helper_path(v.trim()).is_some()) {
+            continue;
+        }
+        let what = format!(
+            "gea's credential helper entries for {shown_from} to {shown_to} in the {scope} git \
+             configuration"
+        );
+        if dry_run {
+            support::warn(&format!("note: --dry-run: not moving {what}"));
+            continue;
+        }
+        let (old, new) = (format!("credential.{from}"), format!("credential.{to}"));
+        match git.try_run(&["config", flag, "--rename-section", &old, &new]) {
+            Ok(out) if out.ok => support::warn(&format!("note: moved {what}")),
+            _ => support::warn(&format!(
+                "warning: could not move {what}; run `gea auth setup-git --host {key}`"
+            )),
+        }
+    }
+}
+
 /// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings;
 /// `paths` are the addresses git must send the path for ([`needing_the_path`]).
 fn plan(entry: &HostEntry, helper: &str, mode: HelperMode, paths: &[String]) -> Vec<Step> {

@@ -207,6 +207,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
     // An http:// address, new or saved: asked first, with no credential, whether the instance
     // moves to https, so the credential never crosses plain http and the https address is saved.
+    // A saved host's address before and after it moved to https, for git's helper entries.
+    let mut moved_from: Option<(String, String)> = None;
     if url.starts_with("http://") {
         let moved = crate::runtime::block_on_value(gitea_core::http::https_address(
             &url,
@@ -228,6 +230,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 .hosts
                 .get(&key)
                 .ok_or_else(|| support::usage(format!("{key} is not saved")))?;
+            if !new {
+                moved_from = Some((url.clone(), entry.url.clone()));
+            }
             (url, settings_url) = (entry.url.clone(), entry.token_settings_url());
             connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
         }
@@ -237,6 +242,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if outcome.is_ok() {
         // Said once the settings are saved, as `config set` says it.
         crate::cmd::config::say_cleared(&key, InstanceKey::ClientCert, &cleared);
+        // git's helper entries for the old address follow it, where `setup-git` wrote them.
+        if let Some((from, to)) = &moved_from {
+            super::setup_git::move_helpers(crate::runtime::work_dir_git().as_ref(), &key, from, to);
+        }
         // A new instance on an address another one gea answers git for is told from it by the
         // path alone, which git sends only when asked to: asked now, not at the next push.
         if let Ok(saved) = Setup::load() {
