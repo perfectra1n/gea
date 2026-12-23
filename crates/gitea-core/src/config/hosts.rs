@@ -1658,7 +1658,10 @@ impl Hosts {
             }
             InstanceKey::Headers => {
                 // `NAME:` removes a header gea could not read as well as a stored one; any other
-                // value replaces only the header of its own name.
+                // value replaces only the header of its own name. A value is checked before
+                // anything held is let go: refused, it leaves what was there.
+                let removes = value.trim_end().ends_with(':');
+                let spec = if removes { None } else { Some(value.parse::<HeaderSpec>()?) };
                 let named = value.split_once(':').map_or(value, |(n, _)| n).trim();
                 // A value ending in `:` may remove a held header whose name holds one (`x:y:`
                 // removes `x:y`), as `remove_stored` reads it: everything before the last `:`.
@@ -1671,7 +1674,10 @@ impl Hosts {
                 let removal = held_whole
                     || value.split_once(':').is_some_and(|(_, rest)| rest.trim().is_empty());
                 if settings.headers.remove_stored(value).is_none() && !(held && removal) {
-                    settings.headers.set(value.parse::<HeaderSpec>()?);
+                    settings.headers.set(match spec {
+                        Some(spec) => spec,
+                        None => value.parse::<HeaderSpec>()?,
+                    });
                 }
                 self.dirty |= held;
             }
@@ -4313,6 +4319,26 @@ kind = "pat"
         h.save().unwrap();
         let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
         assert!(!saved.contains("x:y") && !saved.contains("[hosts.headers]"), "{saved}");
+    }
+
+    /// Bug this prevents: `config set headers` with a value gea refuses taking the header it
+    /// held (one it could not read) out with it, so a later save in the run dropped that header
+    /// though nothing was set. The value is checked before anything held is let go.
+    #[test]
+    fn a_refused_header_leaves_the_held_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\nauthorization = \"t\"\n",
+        );
+        let mut h = load_text(&dir, &text);
+        let refused = h.instance_set(&key, InstanceKey::Headers, "Authorization: u", dir.path());
+        assert!(refused.is_err(), "a header gea sets itself");
+        h.instance_set(&key, InstanceKey::Insecure, "true", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("authorization"), "{saved}");
     }
 
     #[test]
