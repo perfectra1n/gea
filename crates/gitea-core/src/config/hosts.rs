@@ -1720,27 +1720,38 @@ impl Hosts {
             }
             InstanceKey::Headers => {
                 // `NAME:` removes a header gea could not read as well as a stored one; any other
-                // value replaces only the header of its own name. A value is checked before
-                // anything held is let go: refused, it leaves what was there.
-                let removes = value.trim_end().ends_with(':');
-                let spec = if removes { None } else { Some(value.parse::<HeaderSpec>()?) };
+                // value replaces only the header of its own name. Nothing held is let go until
+                // what the value is has been decided, and a value is checked before: refused, it
+                // leaves what was there.
                 let named = value.split_once(':').map_or(value, |(n, _)| n).trim();
                 // A value ending in `:` may remove a held header whose name holds one (`x:y:`
                 // removes `x:y`), as `remove_stored` reads it: everything before the last `:`.
                 let whole = value.trim_end().strip_suffix(':').map(str::trim);
-                let held_whole =
-                    whole.is_some_and(|w| w != named && self.release_held_header(key, w));
-                let held = held_whole || self.release_held_header(key, named);
-                // `NAME:` with nothing after the first `:`; `x: a:` is a value, unless it removed
-                // a held header of that whole name.
-                let removal = held_whole
+                let holds = |name: &str| {
+                    self.held.iter().any(|h| {
+                        &h.host == key
+                            && matches!(h.path.as_slice(), [t, n] if t == "headers" && n.eq_ignore_ascii_case(name))
+                    })
+                };
+                let whole_held = whole.filter(|w| *w != named && holds(w));
+                // `NAME:` with nothing after the first `:`; `x: a:` is a value, unless it names
+                // a held header whole.
+                let removal = whole_held.is_some()
                     || value.split_once(':').is_some_and(|(_, rest)| rest.trim().is_empty());
-                if settings.headers.remove_stored(value).is_none() && !(held && removal) {
-                    settings.headers.set(match spec {
-                        Some(spec) => spec,
-                        None => value.parse::<HeaderSpec>()?,
-                    });
-                }
+                let held = if removal {
+                    let stored = settings.headers.remove_stored(value).is_some();
+                    let released = self.release_held_header(key, whole_held.unwrap_or(named));
+                    if !stored && !released {
+                        settings.headers.set(value.parse::<HeaderSpec>()?);
+                    }
+                    released
+                } else {
+                    let spec = value.parse::<HeaderSpec>()?;
+                    if settings.headers.remove_stored(value).is_none() {
+                        settings.headers.set(spec);
+                    }
+                    self.release_held_header(key, named)
+                };
                 self.dirty |= held;
             }
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
@@ -4422,6 +4433,9 @@ kind = "pat"
         );
         let mut h = load_text(&dir, &text);
         let refused = h.instance_set(&key, InstanceKey::Headers, "Authorization: u", dir.path());
+        assert!(refused.is_err(), "a header gea sets itself");
+        // Nor one ending in `:` that is a value all the same, not a removal.
+        let refused = h.instance_set(&key, InstanceKey::Headers, "Authorization: u:", dir.path());
         assert!(refused.is_err(), "a header gea sets itself");
         h.instance_set(&key, InstanceKey::Insecure, "true", dir.path()).unwrap();
         h.save().unwrap();
