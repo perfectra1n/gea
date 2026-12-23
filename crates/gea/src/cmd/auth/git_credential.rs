@@ -580,6 +580,8 @@ fn wanted_login(
     say: &mut dyn FnMut(String, Remedy),
 ) -> Result<Option<String>, ()> {
     match (named, choice.login.as_deref()) {
+        // `git` is a login saved here ([`named_user`] refuses any other name unsaid), so naming
+        // it shows nothing git was handed in the URL that hosts.toml does not hold already.
         (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => {
             // `--login`, or the variable that answered.
             let by = choice.by.as_deref().unwrap_or("--login");
@@ -641,8 +643,9 @@ fn named_user(
             .is_some_and(|e| e.logins.iter().any(|l| l.user.eq_ignore_ascii_case(n)))
     };
     Ok(match named {
+        // Never echoed: a name no login here has may be a token (`https://$TOKEN@host/…`), and
+        // the helper's stderr reaches CI logs.
         Some(n) if !saved_here(&n) => {
-            let shown = crate::output::table::defang_line(&n);
             let address = format!("{}://{host}/{path}", request.get("protocol").unwrap_or("https"));
             if configured_username(&address).is_some_and(|c| c.eq_ignore_ascii_case(&n))
                 && !scoped_here(&address, &n)
@@ -650,7 +653,7 @@ fn named_user(
             {
                 say(
                     format!(
-                        "git names {shown} from credential.username, which is no login on {key}; \
+                        "git names a user from credential.username who is no login on {key}; \
                          gea answers with {key}'s own login"
                     ),
                     Remedy::None,
@@ -659,8 +662,8 @@ fn named_user(
             } else {
                 say(
                     format!(
-                        "git asks for {shown}'s credential on {key}, where no login has that name; \
-                         gea answers nothing rather than push as another user"
+                        "git asks for the credential of a user who is no login on {key}; gea \
+                         answers nothing rather than push as another user"
                     ),
                     Remedy::None,
                 );

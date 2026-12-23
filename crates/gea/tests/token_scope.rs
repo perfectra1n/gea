@@ -1897,7 +1897,13 @@ fn a_configured_credential_username_is_no_binding_name() {
     assert!(why.contains("credential.username"), "{why}");
     let (said, why) = get("username=eve\n");
     assert_eq!(said, "");
-    assert!(why.contains("eve"), "{why}");
+    assert!(why.contains("no login"), "{why}");
+    // Bug this prevents: the name git sent echoed on stderr, where it may be a token
+    // (`https://$TOKEN@host/…`), into a CI log.
+    let token = "9f8e7d6c5b4a39281706f5e4d3c2b1a0f9e8d7c6";
+    let (said, why) = get(&format!("username={token}\n"));
+    assert_eq!(said, "");
+    assert!(!why.contains(token) && why.contains("no login"), "{why}");
     // Bug this prevents: a name the remote's URL binds to (`http://jdoe@host/…`) passed over
     // because `credential.username` happens to say it too, answering as another login. Named
     // by the URL, it is refused.
@@ -1912,7 +1918,7 @@ fn a_configured_credential_username_is_no_binding_name() {
         .expect("runs");
     let (said, why) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(said, "", "{why}");
-    assert!(why.contains("jdoe"), "{why}");
+    assert!(why.contains("no login") && !why.contains("jdoe"), "{why}");
     // Bug this prevents: a `credential.<url>.username` scoped to this very instance passed over
     // as a default would be, answering as the host's login. Set for this address, it binds;
     // set for another site, it is no more than the default.
@@ -1932,7 +1938,7 @@ fn a_configured_credential_username_is_no_binding_name() {
     set("credential.http://127.0.0.1:9.username");
     let (said, why) = get("username=jdoe\n");
     assert_eq!(said, "", "{why}");
-    assert!(why.contains("jdoe"), "{why}");
+    assert!(why.contains("no login") && !why.contains("jdoe"), "{why}");
 }
 
 /// Bug this prevents: `GEA_USER`, set in a shell for one instance, failing every command on
