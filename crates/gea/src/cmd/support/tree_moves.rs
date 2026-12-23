@@ -235,16 +235,20 @@ fn unmerged_paths(status: &str) -> Vec<&str> {
     paths
 }
 
-/// The commits `branch` has that nothing else holds (not `tip`, nor anything in
+/// The commits `branch`, at `old`, has that nothing else holds (not `tip`, nor anything in
 /// [`HELD_ELSEWHERE`]), newest first: what moving it to `tip`
 /// by force would lose for good. Kept on another branch (`git branch NAME`), a commit is not lost.
-pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String, String)>> {
-    let full = format!("refs/heads/{branch}");
+pub fn unpushed(
+    git: &dyn GitCtx,
+    branch: &str,
+    old: &str,
+    tip: &str,
+) -> Result<Vec<(String, String)>> {
     // `--exclude` before `--branches` matches the name `--branches` lists, without `refs/heads/`.
     let not_itself = format!("--exclude={branch}");
     let mut held = vec![tip, &not_itself];
     held.extend(HELD_ELSEWHERE);
-    git.commits_only_in(&full, &held)
+    git.commits_only_in(old, &held)
 }
 
 /// Where `-f` sets aside a branch's old tip before moving it ([`set_aside`]).
@@ -320,19 +324,38 @@ impl Kept {
     }
 }
 
-/// Before `-f` moves `branch` to `tip`: when it has commits nothing else holds ([`unpushed`]),
-/// a pull request's author rebased and force-pushed, say, keep its old tip under [`KEPT`]
-/// ([`kept_name`]: the first free name, never over one there). The reset's outcome settles it
-/// ([`Kept::settle`]): done, it is said on stderr (how many, the old tip, and the `git branch`
-/// that has them back); failed, it is dropped. `-f` keeps its meaning, a reset, and nothing is
-/// lost: when no name will take it, the reset is refused. Shared by `repo sync -f` and `pr
-/// checkout -f`.
-pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Kept> {
-    let only_here = unpushed(git, branch, tip)?;
-    let Some(old) = git.ref_id(&format!("refs/heads/{branch}"))?.filter(|_| !only_here.is_empty())
-    else {
+/// Reset the checked-out `branch`, which was at `old` when it was read, with `reset` (a
+/// `checkout -B`): only if HEAD is still there, so a commit made meanwhile is never reset away.
+/// Files in the way are [`in_the_way`]'s error.
+pub fn reset_checked_out(
+    git: &dyn GitCtx,
+    branch: &str,
+    old: &str,
+    reset: &gitea_core::context::git::Checkout,
+) -> Result<()> {
+    let head = git.try_run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    let head = head.ok.then(|| head.stdout.trim().to_owned());
+    if git.current_branch()?.as_deref() != Some(branch) || head.as_deref() != Some(old) {
+        return Err(super::usage(defang_line(&format!(
+            "not resetting {branch}: it moved while this ran (it was at {old}); run this again"
+        ))));
+    }
+    in_the_way(git.checkout(reset), "checkout")
+}
+
+/// Before `-f` moves `branch` from `old` (its tip, as read by the caller, who resets only from
+/// there) to `tip`: when it has commits nothing else holds ([`unpushed`]), a pull request's
+/// author rebased and force-pushed, say, keep `old` under [`KEPT`] ([`kept_name`]: the first free
+/// name, never over one there). The reset's outcome settles it ([`Kept::settle`]): done, it is
+/// said on stderr (how many, the old tip, and the `git branch` that has them back); failed, it
+/// is dropped. `-f` keeps its meaning, a reset, and nothing is lost: when no name will take it,
+/// the reset is refused. Shared by `repo sync -f` and `pr checkout -f`.
+pub fn set_aside(git: &dyn GitCtx, branch: &str, old: &str, tip: &str) -> Result<Kept> {
+    let only_here = unpushed(git, branch, old, tip)?;
+    if only_here.is_empty() {
         return Ok(Kept(None));
-    };
+    }
+    let old = old.to_owned();
     for n in 1..=KEEP_ATTEMPTS {
         let name = kept_name(branch, n);
         // Taken (by another tip): the next. Only that: any other failure (a name git will not
@@ -509,6 +532,49 @@ mod tests {
         assert!(shown.contains("unable to read the index"), "{shown}");
     }
 
+    /// A repository with `topic` checked out, one commit ahead of `main`, for the reset tests:
+    /// the scratch directory, `main`'s commit and `topic`'s.
+    fn topic_ahead() -> (tempfile::TempDir, String, String) {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let sh = |args: &[&str]| sh_in(repo.path(), args);
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let main = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "topic"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let topic = sh(&["rev-parse", "HEAD"]);
+        (repo, main, topic)
+    }
+
+    fn sh_in(root: &std::path::Path, args: &[&str]) -> String {
+        let mut git = std::process::Command::new("git");
+        gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+        let out = git
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Bug this prevents: the reset of a checked-out branch done from an `old` read earlier,
+    /// though the branch had moved since (a commit made meanwhile), losing that commit. Refused.
+    #[test]
+    fn a_checked_out_branch_that_moved_is_not_reset() {
+        use gitea_core::context::git::{Checkout, GitCli};
+        let (repo, main, topic) = topic_ahead();
+        sh_in(repo.path(), &["commit", "-q", "--allow-empty", "-m", "meanwhile"]);
+        let now = sh_in(repo.path(), &["rev-parse", "HEAD"]);
+        let git = GitCli::in_dir(repo.path());
+        let to = Checkout::new_branch("topic").from_point(&main).forced(true);
+        let e = reset_checked_out(&git, "topic", &topic, &to).expect_err("moved");
+        assert!(e.to_string().contains("moved"), "{e}");
+        assert_eq!(sh_in(repo.path(), &["rev-parse", "refs/heads/topic"]), now);
+    }
+
     /// Bug this prevents: a long nested branch escaped into one leaf past the 255-byte limit on
     /// a file name, so every name failed and the forced reset was refused. The leaf is capped,
     /// never mid-escape or mid-character, with a hash of the whole name after it.
@@ -552,7 +618,7 @@ mod tests {
         let tip = sh(&["rev-parse", "HEAD"]);
         sh(&["checkout", "-q", "main"]);
         let git = GitCli::in_dir(root);
-        set_aside(&git, &long, &main).expect("kept").settle(&git, Ok(())).unwrap();
+        set_aside(&git, &long, &tip, &main).expect("kept").settle(&git, Ok(())).unwrap();
         assert_eq!(sh(&["rev-parse", &kept_name(&long, 1)]), tip);
     }
 
@@ -600,15 +666,15 @@ mod tests {
         };
         let kept = || sh(&["for-each-ref", "--format=%(refname) %(objectname)", KEPT]);
         let first = commit_on("feature", "feature's");
-        set_aside(&git, "feature", &main).unwrap().settle(&git, Ok(())).unwrap();
+        set_aside(&git, "feature", &first, &main).unwrap().settle(&git, Ok(())).unwrap();
         sh(&["branch", "-q", "-D", "feature"]);
         let slashed = commit_on("feature/x", "feature/x's");
-        set_aside(&git, "feature/x", &main).unwrap().settle(&git, Ok(())).unwrap();
+        set_aside(&git, "feature/x", &slashed, &main).unwrap().settle(&git, Ok(())).unwrap();
         sh(&["branch", "-q", "-D", "feature/x"]);
         let other = commit_on("feature-2", "another branch's");
-        set_aside(&git, "feature-2", &main).unwrap().settle(&git, Ok(())).unwrap();
+        set_aside(&git, "feature-2", &other, &main).unwrap().settle(&git, Ok(())).unwrap();
         let second = commit_on("feature", "feature's, again");
-        set_aside(&git, "feature", &main).unwrap().settle(&git, Ok(())).unwrap();
+        set_aside(&git, "feature", &second, &main).unwrap().settle(&git, Ok(())).unwrap();
         assert_eq!(
             kept(),
             format!(
@@ -620,7 +686,7 @@ mod tests {
         // name, at every forced reset. Held there, they are not lost.
         let before = kept();
         sh(&["update-ref", "refs/heads/feature", &second]);
-        set_aside(&git, "feature", &main).unwrap().settle(&git, Ok(())).unwrap();
+        set_aside(&git, "feature", &second, &main).unwrap().settle(&git, Ok(())).unwrap();
         assert_eq!(kept(), before);
         // And `pr clean` says how many there are, and how to drop them.
         let said = kept_refs_note(&git).expect("four kept");

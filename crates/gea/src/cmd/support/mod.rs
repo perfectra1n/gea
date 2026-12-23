@@ -90,7 +90,7 @@ pub use set_edit::{Compare, SetEdit};
 pub use tree_moves::{
     Forwarded, HELD_ELSEWHERE, KEPT, RemoteCommit, fast_forward_to, fetch_ref_commit,
     fetch_remote_tip, git_hint, git_said, in_the_way, kept_refs_note, name_commits,
-    refuse_conflicts_left, refuse_mid_operation, set_aside, unpushed,
+    refuse_conflicts_left, refuse_mid_operation, reset_checked_out, set_aside, unpushed,
 };
 pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;

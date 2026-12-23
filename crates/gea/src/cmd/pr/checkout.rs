@@ -516,12 +516,14 @@ fn update_branch(
                      which -f could discard; commit or stash them (`git stash -u`) first"
                 )));
             }
+            // Read once: what is set aside, and the only tip the reset is done from.
+            let old = git.ref_id(&full)?.ok_or_else(|| usage(format!("no branch {branch}")))?;
             // What only this branch has (an old pull request, rebased since) is kept aside.
-            let kept = support::set_aside(git, branch, &head)?;
+            let kept = support::set_aside(git, branch, &old, &head)?;
             // `reset --hard` would replace an ignored file the head tracks without a word;
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
             let reset = Checkout::new_branch(branch).from_point(head).forced(true);
-            return kept.settle(git, support::in_the_way(git.checkout(&reset), "checkout"));
+            return kept.settle(git, support::reset_checked_out(git, branch, &old, &reset));
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !lags {
@@ -544,9 +546,9 @@ fn update_branch(
     if old.is_some() && !force {
         guard_existing_branch(git, branch, &head, index)?;
     }
-    if old.is_some() && force {
-        let kept = support::set_aside(git, branch, &head)?;
-        return kept.settle(git, git.update_ref(&full, &head, old.as_deref()));
+    if let (Some(old), true) = (old.as_deref(), force) {
+        let kept = support::set_aside(git, branch, old, &head)?;
+        return kept.settle(git, git.update_ref(&full, &head, Some(old)));
     }
     git.update_ref(&full, &head, old.as_deref())
 }

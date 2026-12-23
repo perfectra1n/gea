@@ -387,6 +387,10 @@ fn full_message(c: &CommitMessage) -> String {
     if c.body.is_empty() { c.subject.clone() } else { format!("{}\n\n{}", c.subject, c.body) }
 }
 
+/// The commit a checked-out branch with no tip of its own is at, as `show-ref` and `rev-parse
+/// HEAD` answer for it.
+const FAKE_HEAD: &str = "fakehead";
+
 impl GitCtx for FakeGit {
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let args: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -420,11 +424,28 @@ impl GitCtx for FakeGit {
                             .find(|b| b.name == name)
                             .map(|b| b.tip.clone())
                     })
-                    .or_else(|| self.refs.get(*refname).cloned());
+                    .or_else(|| self.refs.get(*refname).cloned())
+                    // The checked-out branch, at HEAD.
+                    .or_else(|| {
+                        let current = self.branch.as_deref()?;
+                        (refname.strip_prefix("refs/heads/") == Some(current))
+                            .then(|| FAKE_HEAD.to_owned())
+                    });
                 return Ok(match tip {
                     Some(tip) => GitOutput::success().with_stdout(format!("{tip}\n")),
                     None => GitOutput::failure(1, format!("fatal: '{refname}' - not a valid ref")),
                 });
+            }
+            // HEAD, on a branch, where `show-ref` puts that branch: a commit of its own.
+            ["rev-parse", "--verify", "--quiet", "HEAD"]
+                if self.branch.is_some() && !self.revs.contains("HEAD") =>
+            {
+                let at = self
+                    .branch
+                    .as_deref()
+                    .and_then(|b| self.refs.get(&format!("refs/heads/{b}")).cloned())
+                    .unwrap_or_else(|| FAKE_HEAD.to_owned());
+                return Ok(GitOutput::success().with_stdout(format!("{at}\n")));
             }
             ["rev-parse", "--verify", "--quiet", rev] => {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
