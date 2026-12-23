@@ -545,10 +545,23 @@ async fn blocked_by_dependencies(
 }
 
 /// `--auto` that failed where the server may have scheduled the merge before the failure (the
-/// answer lost, a timeout, a server error after the request): gea cannot tell, so the error says
-/// how to look, and how to cancel a merge that should not happen.
+/// answer lost, a timeout once connected, a server error after the request): gea cannot tell, so
+/// the error says how to look, and how to cancel a merge that should not happen. Not for a
+/// request that never left.
 fn maybe_scheduled(err: Error, found: &common::Found, host: &HostKey) -> Error {
-    if !matches!(err.exit_code(), 6 | 7) {
+    // A request that never left scheduled nothing: a name that did not resolve, a connection,
+    // a TLS handshake or a proxy that never opened, a timeout while connecting.
+    let never_left = err.ctx.unsent
+        || matches!(
+            err.kind(),
+            ErrorKind::Dns { .. }
+                | ErrorKind::Connect { .. }
+                | ErrorKind::Tls { .. }
+                | ErrorKind::TlsElsewhere { .. }
+                | ErrorKind::Proxy { .. }
+                | ErrorKind::Timeout { phase: gitea_core::error::Phase::Connect, .. }
+        );
+    if never_left || !matches!(err.exit_code(), 6 | 7) {
         return err;
     }
     let n = found.pr.number;
@@ -1143,6 +1156,49 @@ mod tests {
         let (result, _) =
             merge_answering(Canned::json(405, r#"{"message":"not allowed"}"#), &["--auto"]);
         assert!(result.unwrap_err().ctx.hint.is_none_or(|h| !h.contains("--disable-auto")));
+    }
+
+    /// Bug this prevents: "the server may have scheduled the merge" said of a request that never
+    /// left (a name that did not resolve, a connection or a proxy that never opened). Only a
+    /// failure after the request may have reached the server says it.
+    #[test]
+    fn only_a_request_that_may_have_been_sent_may_have_scheduled_the_merge() {
+        use gitea_core::error::Phase;
+        let found = common::Found { slug: RepoSlug::new("o", "r"), pr: PullRequest::default() };
+        let host = HostKey::parse("forge.test").unwrap();
+        let hinted = |e: Error| maybe_scheduled(e, &found, &host).ctx.hint.is_some();
+        let never_left = [
+            Error::new(ErrorKind::Dns { host: "h".into() }),
+            Error::new(ErrorKind::Connect {
+                host: "h".into(),
+                port: 443,
+                cause: "refused".into(),
+                scheme: "https".into(),
+            }),
+            Error::new(ErrorKind::Proxy { proxy: "p".into(), cause: "refused".into() }),
+            Error::new(ErrorKind::Timeout {
+                host: "h".into(),
+                after: std::time::Duration::from_secs(1),
+                phase: Phase::Connect,
+            }),
+            Error::new(ErrorKind::Timeout {
+                host: "h".into(),
+                after: std::time::Duration::from_secs(1),
+                phase: Phase::Headers,
+            })
+            .unsent(),
+        ];
+        for e in never_left {
+            assert!(!hinted(e), "never sent");
+        }
+        let timeout = ErrorKind::Timeout {
+            host: "h".into(),
+            after: std::time::Duration::from_secs(1),
+            phase: Phase::Headers,
+        };
+        assert!(hinted(Error::new(timeout)), "the answer was lost");
+        let server = ErrorKind::ServerError { status: 502, server_message: String::new() };
+        assert!(hinted(Error::new(server)), "the server failed after it");
     }
 
     /// Bug this prevents: a merge blocked by an open dependency shown as a bare 500 (Gitea's
