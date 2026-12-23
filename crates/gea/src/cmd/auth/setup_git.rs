@@ -697,7 +697,13 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
     let setup_git = format!("gea auth setup-git --host {key}");
     // Every gea helper for `from`, in every file git reads (includes too), with where it is:
     // its scope too where git can say (`--show-scope` is git 2.26's), its file in any case.
-    let Some(found) = helpers_with_origin(git, &helper).map(|found| {
+    let found = match helpers_with_origin(git, &helper) {
+        // git cannot be started: there is no git configuration, and nothing to move.
+        Read::NoGit => return,
+        Read::Failed => None,
+        Read::Found(found) => Some(found),
+    };
+    let Some(found) = found.map(|found| {
         found.into_iter().map(|(scope, origin)| (scope, same_file(&origin))).collect::<Vec<_>>()
     }) else {
         support::warn(&format!(
@@ -892,10 +898,12 @@ fn exactly_key(key: &str) -> String {
 
 /// Every gea helper `git` reads for `helper` (a `credential.<url>.helper` key), as its scope
 /// (`unknown` for a git older than 2.26, which has no `--show-scope`) and the file it is set in
-/// (`--show-origin`, git 2.8's). `None` when git can say neither; none set is an empty list.
-fn helpers_with_origin(git: &dyn GitCtx, helper: &str) -> Option<Vec<(String, String)>> {
-    let read = |args: &[&str]| -> Option<Vec<String>> {
+/// (`--show-origin`, git 2.8's); none set is an empty list.
+fn helpers_with_origin(git: &dyn GitCtx, helper: &str) -> Read {
+    let mut started = false;
+    let mut read = |args: &[&str]| -> Option<Vec<String>> {
         let out = git.try_run(args).ok()?;
+        started = true;
         // `--get-all` exits 1, saying nothing, when the key is not set anywhere.
         match (out.ok, out.code) {
             (true, _) => Some(out.stdout.lines().map(str::to_owned).collect()),
@@ -903,6 +911,29 @@ fn helpers_with_origin(git: &dyn GitCtx, helper: &str) -> Option<Vec<(String, St
             _ => None,
         }
     };
+    let found = found_with_origin(&mut read, helper);
+    match found {
+        Some(found) => Read::Found(found),
+        None if started => Read::Failed,
+        None => Read::NoGit,
+    }
+}
+
+/// What [`helpers_with_origin`] read.
+enum Read {
+    /// git could not be started.
+    NoGit,
+    /// git ran, and could say neither where nor what.
+    Failed,
+    /// The helpers, with where each is set.
+    Found(Vec<(String, String)>),
+}
+
+/// [`helpers_with_origin`]'s two reads, through `read`.
+fn found_with_origin(
+    read: &mut dyn FnMut(&[&str]) -> Option<Vec<String>>,
+    helper: &str,
+) -> Option<Vec<(String, String)>> {
     let gea = |value: &str| gea_helper_path(value.trim()).is_some();
     if let Some(lines) = read(&["config", "--show-scope", "--show-origin", "--get-all", helper]) {
         return Some(
@@ -1699,5 +1730,51 @@ mod tests {
                 && c.get(1).is_some_and(|k| k == "credential.https://h.helper")
         });
         assert!(added && taken_back, "{calls:?}");
+    }
+
+    /// Bug this prevents: a warning that gea's helper could not be moved, where git cannot be
+    /// started at all, so there is no git configuration and nothing to move.
+    #[test]
+    fn no_git_at_all_says_nothing() {
+        use gitea_core::context::git::{GitIo, GitOutput, Remote};
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        struct NoGit;
+        impl GitCtx for NoGit {
+            fn exec(&self, _: &[OsString], _: GitIo) -> gitea_core::Result<GitOutput> {
+                Err(gitea_core::Error::new(gitea_core::ErrorKind::Usage(
+                    "git is not installed".into(),
+                )))
+            }
+            fn git_dir(&self) -> gitea_core::Result<Option<PathBuf>> {
+                Ok(None)
+            }
+            fn remotes(&self) -> gitea_core::Result<Vec<Remote>> {
+                Ok(Vec::new())
+            }
+            fn config_get(&self, _: &str) -> gitea_core::Result<Option<String>> {
+                Ok(None)
+            }
+            fn config_get_regexp(&self, _: &str) -> gitea_core::Result<Vec<(String, String)>> {
+                Ok(Vec::new())
+            }
+            fn config_set_local(&self, _: &str, _: &str) -> gitea_core::Result<()> {
+                Ok(())
+            }
+            fn config_unset_local(&self, _: &str) -> gitea_core::Result<()> {
+                Ok(())
+            }
+            fn current_branch(&self) -> gitea_core::Result<Option<String>> {
+                Ok(None)
+            }
+            fn remote_head(&self, _: &str) -> gitea_core::Result<Option<String>> {
+                Ok(None)
+            }
+        }
+        let to = entry("https://git.example");
+        let said = crate::cmd::support::testing::warnings(|| {
+            move_helpers(&NoGit, &to, "http://git.example");
+        });
+        assert!(said.is_empty(), "{said:?}");
     }
 }
