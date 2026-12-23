@@ -290,8 +290,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let ctx = rt.repo(globals)?.clone();
         // Whether this is a checkout of the repository, decided once for the directory and the
         // branch alike ([`support::resolve::checkout_is_of`]).
-        // Asked only where something rests on it: a ref, or a path.
-        let asks = needs_ref(args) || matches!(args.target, Some(Target::Path { .. }));
+        // Asked only where something rests on it: a ref the checkout picks (no `--branch` or
+        // `--commit`), or a path from where the shell is (`./x.md`).
+        let dotted =
+            matches!(&args.target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
+        let asks = needs_ref(args) && ref_flag(args).is_none() || dotted;
         let here = asks && support::resolve::checkout_is_of(rt, &ctx).await;
         let cwd = working_dir(rt, here, args.target.as_ref())?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
@@ -1023,6 +1026,30 @@ mod output_contract {
         // Asked once at most, for the one verdict; never again once the server could not say.
         let asked: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
         assert!(asked.iter().filter(|p| p.contains("/repos/me/r")).count() <= 1, "{asked:?}");
+    }
+
+    /// Bug this prevents: browse asking the server whether a pinned fork is a checkout of its
+    /// upstream for a page that does not rest on it: a file at `--branch main`, a path from the
+    /// repository's root. The question is asked only for a ref the checkout picks, or a path
+    /// from where the shell is.
+    #[test]
+    fn nothing_is_asked_about_the_checkout_that_no_answer_changes() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        for argv in [
+            &["browse", "-n", "x.md", "--branch", "main"][..],
+            &["browse", "-n", "--commit", "abc123", "x.md"],
+        ] {
+            let fake = Arc::new(t::transport());
+            let (result, _) = t::run_captured(argv, fake.clone(), fork);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let asked = fake.calls().iter().filter(|c| c.path.contains("/repos/me/r")).count();
+            assert_eq!(asked, 0, "{argv:?}");
+        }
     }
 
     /// Bug this prevents: browse deciding twice whether a fork pinned to its upstream is a
