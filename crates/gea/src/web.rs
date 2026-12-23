@@ -144,7 +144,7 @@ pub fn run(globals: &GlobalOpts, args: &WebArgs, matches: &ArgMatches) -> Result
 
     let specs = ordered_fields(args, matches);
     let parsed = fields::parse(&specs, &mut crate::output::tty::stdin())?;
-    let mut rt = Runtime::new(globals)?;
+    let mut rt = Runtime::deciding_for_itself(globals)?;
     crate::runtime::block_on(execute(&mut rt, globals, args, parsed))
 }
 

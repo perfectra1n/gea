@@ -269,7 +269,23 @@ enum Mode {
 
 impl Runtime {
     /// Build the runtime, printing any non-fatal warnings to stderr as it goes.
+    ///
+    /// Refused where its host is only a guess ([`Runtime::refuse_a_guessed_host`]): in a checkout
+    /// whose remote may be on either of two saved instances, with nothing naming one, no command
+    /// may send anything, whatever it is about (a repository, an organization, a team, a user),
+    /// until `--host` or a pin says which. Deciding command by command which ones name an owner
+    /// let one after another through. The few commands that decide request by request what may
+    /// go to such a host, or that name nobody, build theirs with [`Runtime::deciding_for_itself`].
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
+        let rt = Self::deciding_for_itself(globals)?;
+        rt.refuse_a_guessed_host(globals)?;
+        Ok(rt)
+    }
+
+    /// [`Runtime::new`] without its refusal of a guessed host: for `api`, `raw` and `web`, which
+    /// refuse every request there but the few that name nobody's data; for `nodeinfo`, which is
+    /// one of those; and for `repo set-default`, the way out, which pins only a host it is given.
+    pub fn deciding_for_itself(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
             return testing::runtime(seam);

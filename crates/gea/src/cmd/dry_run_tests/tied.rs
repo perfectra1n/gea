@@ -145,6 +145,43 @@ fn no_command_asks_a_guessed_instance_for_a_repository() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Bug this prevents: one org-, team- or user-scoped command after another (`team member add`,
+/// `org edit`, `label --org`, a webhook or secret of an organization) writing to whichever
+/// instance was active in a checkout whose remote may be on either of two, because only the
+/// commands that resolve a repository were checked. Every command is refused there until
+/// `--host` says which, but those that decide request by request (`api`, `raw`, `web`) or name
+/// nobody (`nodeinfo`), and those that build no client at all.
+#[test]
+fn every_command_is_refused_on_a_guessed_instance() {
+    const DECIDE_FOR_THEMSELVES: &[&str] = &["api", "raw", "web", "nodeinfo"];
+    let mut wrong = Vec::new();
+    for case in all_cases() {
+        if DECIDE_FOR_THEMSELVES.contains(&case.argv[0]) {
+            continue;
+        }
+        let (calls, result) = asked(case.argv, case.reads);
+        let refused =
+            result.is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }));
+        if !refused && !calls.is_empty() {
+            wrong.push(format!("{}: {calls:?}", case.argv.join(" ")));
+        }
+    }
+    for argv in [
+        &["team", "member", "add", "acme", "devs", "bob"][..],
+        &["org", "edit", "acme", "--description", "d"],
+        &["label", "list", "--org", "acme"],
+        &["user", "view", "bob"],
+    ] {
+        let (calls, result) = asked(argv, &[]);
+        let refused =
+            result.is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }));
+        if !refused || !calls.is_empty() {
+            wrong.push(format!("{}: not refused, {calls:?}", argv.join(" ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// What names nobody's data (the instance's version and settings, the signed-in user) still
 /// goes to the active instance, as it does anywhere.
 #[test]

@@ -103,7 +103,7 @@ pub fn run(globals: &GlobalOpts, args: &ApiArgs, matches: &ArgMatches) -> Result
     let parts = compile_output(globals)?;
 
     crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+        let rt = Runtime::deciding_for_itself(globals)?;
         execute(&rt, globals, args, &parsed, &method, &parts).await
     })
 }
