@@ -576,6 +576,12 @@ pub(super) async fn refresh_parents(
     known
 }
 
+/// Keep `what`, a place not looked into, for the note (`unread`) in a fork, and for the
+/// `--debug` one (`quiet`) in a repository that is no fork.
+fn unread_here(unread: &mut Vec<String>, quiet: &mut Vec<String>, is_fork: bool, what: String) {
+    if is_fork { unread.push(what) } else { quiet.push(what) }
+}
+
 /// The open pull requests outside `slug` that come from its `branch`, which Gitea closes when
 /// the branch is deleted (`AdjustPullsCausedByBranchDeleted`: every open pull request whose head
 /// repository is this one and head branch this one, whatever its base).
@@ -603,6 +609,9 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
     };
     let mut out = Elsewhere::default();
     let mut unread: Vec<String> = Vec::new();
+    // What could not be looked into in a repository that is no fork: its forks are the only
+    // place a pull request from it into another can be, and rarely is, so said under `--debug`.
+    let mut quiet: Vec<String> = Vec::new();
     // Up: each parent read in turn, for its own parent.
     let mut lineage: Vec<(RepoSlug, i64)> = Vec::new();
     // Whether `slug` is a fork, as its own read says: its parent may be out of sight.
@@ -652,25 +661,22 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
         }
         let q = gitea_client::query::ListForksQuery::default();
         let listed = api.repo().list_forks(&repo.owner, &repo.name, &q);
-        let forks: Vec<gitea_model::Repository> =
-            match listed.take(NETWORK_REPOS + 1).try_collect().await {
-                Ok(forks) => forks,
-                Err(e) if gone(&e) => Vec::new(),
-                Err(e) => {
-                    unread.push(format!("the forks of {repo} ({e})"));
-                    continue;
-                }
-            };
+        let forks: Vec<gitea_model::Repository> = match listed
+            .take(NETWORK_REPOS + 1)
+            .try_collect()
+            .await
+        {
+            Ok(forks) => forks,
+            Err(e) if gone(&e) => Vec::new(),
+            Err(e) => {
+                unread_here(&mut unread, &mut quiet, is_fork, format!("the forks of {repo} ({e})"));
+                continue;
+            }
+        };
         if forks.len() > NETWORK_REPOS {
             // Its count can lag behind the list: what was listed is what is said.
             let said = format!("the more than {NETWORK_REPOS} forks of {repo}");
-            if is_fork {
-                unread.push(said);
-            } else {
-                out.debug_note = Some(format!(
-                    "{said} were not looked into for an open pull request from branch {branch}"
-                ));
-            }
+            unread_here(&mut unread, &mut quiet, is_fork, said);
             continue;
         }
         for fork in forks {
@@ -699,10 +705,21 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
                 let what = format!("the open pull requests of {place} could not be read");
                 out.unread_parent.get_or_insert((what, e));
             }
-            Err(e) => unread.push(format!("the open pull requests of {place} ({e})")),
+            Err(e) => unread_here(
+                &mut unread,
+                &mut quiet,
+                is_fork,
+                format!("the open pull requests of {place} ({e})"),
+            ),
         }
     }
     out.parents = parents;
+    out.debug_note = (!quiet.is_empty()).then(|| {
+        format!(
+            "not looked into for an open pull request from branch {branch}: {}",
+            quiet.join("; ")
+        )
+    });
     out.note = (!unread.is_empty()).then(|| {
         format!(
             "not looked into for an open pull request from branch {branch}, which deleting it \
@@ -1671,6 +1688,34 @@ mod tests {
         assert!(second.1.is_none(), "nothing to say twice");
         let forks = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/up/r/forks");
         assert_eq!(forks.len(), 1);
+    }
+
+    /// In a repository that is no fork, a fork of it whose pull requests cannot be read is said
+    /// under `--debug` only, as forks too many to read are: not on every delete.
+    #[test]
+    fn an_unread_fork_of_a_root_repository_is_a_debug_note() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let root = r#"{"full_name":"o/r","fork":false,"forks_count":1}"#;
+        let fake = closable_fake(Some("abc"), None, root);
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/forks",
+            testing::one_page(r#"[{"full_name":"f1/r","forks_count":0}]"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/f1/r/pulls",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let (why, elsewhere) = kept_b9_all(fake);
+        let elsewhere = elsewhere.expect("read");
+        assert_eq!((why, elsewhere.note.clone()), (None, None));
+        assert!(elsewhere.debug_note.is_some_and(|n| n.contains("f1/r")));
     }
 
     /// A fork whose parent is out of sight is still a fork: forks of it too many to read are a
