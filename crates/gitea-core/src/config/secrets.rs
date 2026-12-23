@@ -1353,6 +1353,41 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a login's second save (the store saves the login, then `auth login`
+    /// saves the active host and login) no longer knowing the login was this run's, so a
+    /// logout another gea made in between took it out again, and `active_login` named nobody.
+    /// Every save in the run knows the logins it made, as `auth login` makes them.
+    #[test]
+    fn a_logout_between_a_logins_two_saves_keeps_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let start = "active = \"h.example\"\n\n[[hosts]]\nname = \"h.example\"\n\
+                     url = \"https://h.example\"\nactive_login = \"old\"\n\
+                     credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"old\"\n\
+                     token = \"old-token\"\n";
+        crate::config::write_atomic(&path, start, Some(0o600)).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        let env = MapEnv::new().with(STORE_VAR, "file");
+        let mut creds = Credentials::new(&env);
+        // As `auth login --with-token` stores a verified token.
+        hosts.logged_in(&key, "new");
+        creds.store(&mut hosts, &key, "new", &"new-token".into(), Grant::default()).unwrap();
+        // Another gea logs `new` out between the two saves.
+        let mut other = Hosts::load_at(&path).unwrap();
+        let mut theirs = Credentials::new(&env);
+        theirs.forget(&mut other, &key, "new").unwrap();
+        other.remove_login(&key, "new").unwrap();
+        other.save_if_dirty().unwrap();
+        hosts.set_active(&key).unwrap();
+        hosts.select_login(&key, "new").unwrap();
+        hosts.save_if_dirty().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        let entry = saved.get(&key).unwrap();
+        assert!(entry.login("new").is_some(), "{:?}", std::fs::read_to_string(&path));
+        assert_eq!(entry.active_login.as_deref(), Some("new"));
+    }
+
     /// Bug this prevents: a Gitea Actions job's token sent to whichever instance a runner's
     /// `hosts.toml` made active. An environment token is for the instance the environment names
     /// and no other; with none named, it is for whichever host the command targets.

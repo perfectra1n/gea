@@ -1057,7 +1057,8 @@ impl Hosts {
         for note in &notes {
             super::save_note(note);
         }
-        self.logged_in.clear();
+        // `logged_in` stays for the run: a login saves more than once (the store, then the
+        // active login), and each save has to know the login is this run's.
         self.dirty = false;
         if !merged {
             self.read_text = Some(text);
@@ -1168,8 +1169,8 @@ impl Hosts {
         Ok(notes)
     }
 
-    /// Marks `user`'s login to `key` as made by this run: a save writes it even where another gea
-    /// logged it out meanwhile, as a login is meant to.
+    /// Marks `user`'s login to `key` as made by this run: every save in the run writes it even
+    /// where another gea logged it out meanwhile, as a login is meant to.
     pub fn logged_in(&mut self, key: &HostKey, user: &str) {
         self.logged_in.push((key.clone(), user.to_owned()));
     }
