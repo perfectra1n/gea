@@ -494,18 +494,20 @@ fn refuse_a_url(endpoint: &str) -> Result<()> {
     // holds an `@` (`docs//guide.md?ref=v@2`) is refused too, and told to drop the `//`. An
     // ordinary route's query is sent as typed and never quoted, so it is not read.
     if path.contains("//") && gitea_core::types::holds_unreadable_url(endpoint) {
-        // A `//` inside a route is told to go; an endpoint that starts as a URL, to be a path.
-        let route = !gitea_core::types::written_as_url(gitea_core::types::unwrapped(path));
-        let advice = if route {
-            " (a path with a '//' and an '@' after it is read as such a URL: write it without '//')"
-        } else {
-            ""
-        };
-        return Err(usage(format!(
+        // Each is told what it is: an endpoint written as a URL, to be a path; a route holding
+        // an address (a `://` in it), to drop it; a route with a bare `//`, to drop the `//`.
+        let message = if gitea_core::types::written_as_url(gitea_core::types::unwrapped(path)) {
             "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
-             takes a path on the instance, such as `gea api user`; pick the instance with \
-             --host{advice}"
-        )));
+             takes a path on the instance, such as `gea api user`; pick the instance with --host"
+        } else if path.contains("://") {
+            "that endpoint's path holds an address with an '@', which may hide a password, and \
+             must not include it: write the API path alone, such as \
+             `gea api repos/{owner}/{repo}`, and pick the instance with --host"
+        } else {
+            "that endpoint's path has a '//' with an '@' after it, which may be an address hiding \
+             a password: write the path without '//', and pick the instance with --host"
+        };
+        return Err(usage(message));
     }
     // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
     // anywhere after a `://`, as every argument parser reads an address.
@@ -798,12 +800,20 @@ mod tests {
             );
             assert!(e.to_string().contains("--host"), "{url}: {e}");
         }
-        // A `//` inside a route is told to go; a URL is told to be a path.
-        let e = refuse_a_url("repos/o/r/contents/docs//guide.md?ref=release@2").unwrap_err();
-        assert!(e.to_string().contains("without '//'"), "{e}");
-        for url in ["https://user:p?ss@forge.test/api/v1/user", "//user:p?ss@h/user"] {
-            let said = refuse_a_url(url).unwrap_err().to_string();
-            assert!(!said.contains("without '//'") && said.contains("--host"), "{url}: {said}");
+        // Each is told what it is: a URL to be a path; a route holding an address to drop it;
+        // a route with a bare `//` to drop the `//`. Only a URL is called one.
+        for (typed, says) in [
+            ("https://user:p?ss@forge.test/api/v1/user", "is a URL"),
+            ("//user:p?ss@h/user", "is a URL"),
+            ("repos/https://ada:pa?ss@forge.test/o", "write the API path alone"),
+            ("repos/o/r//ada:pa?ss@forge.test/x", "without '//'"),
+            ("repos/o/r/contents/docs//guide.md?ref=release@2", "without '//'"),
+        ] {
+            let said = refuse_a_url(typed).unwrap_err().to_string();
+            assert!(said.contains(says) && said.contains("--host"), "{typed}: {said}");
+            let url = says == "is a URL";
+            assert_eq!(said.contains("is a URL"), url, "{typed}: {said}");
+            assert_eq!(said.contains("without '//'"), says == "without '//'", "{typed}: {said}");
         }
         // A query may carry a URL as a value; the path is what must not be one.
         for path in [
