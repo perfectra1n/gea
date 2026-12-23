@@ -21,9 +21,14 @@ IMAGE="mcr.microsoft.com/powershell:7.5-ubuntu-24.04@sha256:042240d57ec9e47e5110
 if [ -z "${GEA_BIN:-}" ]; then
     # Where cargo put it, as cargo says: CARGO_TARGET_DIR, build.target-dir in a config, a build
     # target's own directory all move it, so the path is not guessed.
-    GEA_BIN=$(cd "$ROOT" && cargo build --locked -p gea --message-format=json \
-        | grep '"reason":"compiler-artifact"' | grep '"kind":\["bin"\]' | grep '"name":"gea"' \
-        | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+    # Captured to a file, not piped, so a failed build stops here rather than leaving an old
+    # binary to be found; the build's own diagnostics still reach the terminal.
+    messages=$(mktemp)
+    trap 'rm -f "$messages"' EXIT
+    (cd "$ROOT" && cargo build --locked -p gea --message-format=json-render-diagnostics) \
+        > "$messages" || { echo "error: cargo build failed" >&2; exit 1; }
+    GEA_BIN=$(grep '"reason":"compiler-artifact"' "$messages" | grep '"kind":\["bin"\]' \
+        | grep '"name":"gea"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
     [ -n "$GEA_BIN" ] || { echo "error: cargo named no gea binary" >&2; exit 1; }
 fi
 [ -x "$GEA_BIN" ] || { echo "error: $GEA_BIN is not an executable gea" >&2; exit 1; }
