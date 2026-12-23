@@ -475,16 +475,32 @@ pub fn env_user(env: &dyn Env) -> Option<EnvValue> {
 /// Where a save of the configuration says what it could not save (a change to a host another gea
 /// removed meanwhile): set once by the binary, which prints it as a warning. Unset, nothing is
 /// said.
+#[cfg(not(test))]
 static SAVE_NOTE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
-/// Has `say` told what a save could not save; the first call wins.
+#[cfg(test)]
+thread_local! {
+    /// In this crate's tests, the collector this thread asked for last: each test hears its own
+    /// notes, whatever order the tests run in.
+    static TEST_NOTE: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Has `say` told what a save could not save; the first call wins. (In this crate's tests, the
+/// last call on the thread does.)
 pub fn on_save_note(say: fn(&str)) {
+    #[cfg(test)]
+    TEST_NOTE.with(|n| n.set(Some(say)));
+    #[cfg(not(test))]
     let _ = SAVE_NOTE.set(say);
 }
 
 /// Says `line` where [`on_save_note`] asked, if anywhere.
 pub(crate) fn save_note(line: &str) {
-    if let Some(say) = SAVE_NOTE.get() {
+    #[cfg(test)]
+    let said = TEST_NOTE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let said = SAVE_NOTE.get().copied();
+    if let Some(say) = said {
         say(line);
     }
 }
@@ -1084,6 +1100,20 @@ fn render_scalar(v: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: the first test to ask for save notes keeping them for the whole test
+    /// binary, so each later test's collector heard nothing and its result hung on test order.
+    /// In tests, a collector asked for later replaces the earlier one on its thread.
+    #[test]
+    fn a_later_save_note_collector_hears_the_notes() {
+        static FIRST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        static SECOND: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        on_save_note(|l| FIRST.lock().unwrap().push(l.to_owned()));
+        on_save_note(|l| SECOND.lock().unwrap().push(l.to_owned()));
+        save_note("heard");
+        assert_eq!(*SECOND.lock().unwrap(), ["heard"]);
+        assert!(FIRST.lock().unwrap().is_empty());
+    }
 
     /// Bug this prevents: a save through a link to a read-only file (one a dotfiles or secrets
     /// tool renders) replacing that file all the same, as a rename onto it may; and a save that
