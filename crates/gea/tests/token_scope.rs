@@ -1922,3 +1922,42 @@ fn an_environment_user_not_saved_here_leaves_the_active_login() {
         cmd(dir.path()).args(["--login", "bob", "api", "user", "--no-retry"]).output().unwrap();
     assert!(!out.status.success());
 }
+
+/// Bug this prevents: `GEA_USER` naming no login on the host, which the runtime passes over for
+/// the host's own login (or a CI job's token), still failing every command in a checkout, since
+/// resolving the repository took the variable as hard as `--login`. Both read it alike.
+#[test]
+fn an_environment_user_not_saved_here_does_not_stop_a_command_in_a_checkout() {
+    let (base, seen) = recording_routing_pulls();
+    let name = base.trim_start_matches("http://").to_owned();
+    // A host with another saved login, and one known only from a CI job's environment.
+    for saved in [true, false] {
+        let dir = tmp();
+        if saved {
+            write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+        }
+        let work = tmp();
+        let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+        let mut c = cmd(dir.path());
+        c.current_dir(&clone).env("GEA_USER", "bob");
+        if !saved {
+            c.env("GITEA_ACTIONS", "true")
+                .env("GITEA_SERVER_URL", &base)
+                .env("GITEA_TOKEN", "job-token");
+        }
+        let out = c.args(["pr", "list", "--no-retry"]).output().expect("runs");
+        assert!(out.status.success(), "saved {saved}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(heads(&seen).iter().any(|h| h.contains("/repos/o/r/pulls")), "{:?}", heads(&seen));
+}
+
+/// A loopback server answering every list with `[]` and anything else with `{}`.
+fn recording_routing_pulls() -> (String, Heads) {
+    recording_host_routing(|line| {
+        if line.contains("/pulls") {
+            ("200 OK", String::new(), "[]")
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    })
+}

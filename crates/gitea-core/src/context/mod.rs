@@ -340,11 +340,13 @@ pub fn resolve_repo(
         .or_else(|| from_env("GEA_HOST"))
         .or_else(|| from_env("GITEA_HOST"));
 
-    let login_pref: Option<String> = opts
+    // `--login` is what it says; the environment's user selects among the host's saved logins,
+    // and leaves the host's own where it names none, as the runtime reads it.
+    let login_pref: Option<LoginPref> = opts
         .login
-        .map(str::to_owned)
-        .or_else(|| env.get("GEA_USER"))
-        .or_else(|| env.get("GITEA_USER"));
+        .map(|u| LoginPref::Named(u.to_owned()))
+        .or_else(|| env.get("GEA_USER").map(LoginPref::FromEnv))
+        .or_else(|| env.get("GITEA_USER").map(LoginPref::FromEnv));
 
     // ---------------------------------------------------------------- 1. -R/--repo
     if let Some(r) = opts.repo {
@@ -374,7 +376,7 @@ pub fn resolve_repo(
             // up that checkout's host instead of `active`.
             (None, _) => host_from_pref(hosts, &host_pref, git, env)?,
         };
-        return finish(hosts, host, login_pref.as_deref(), r.slug.clone(), RepoSource::Flag);
+        return finish(hosts, host, login_pref.as_ref(), r.slug.clone(), RepoSource::Flag);
     }
     tried.push(Attempt::new("-R/--repo", "not given"));
 
@@ -395,7 +397,7 @@ pub fn resolve_repo(
         return finish(
             hosts,
             host,
-            login_pref.as_deref(),
+            login_pref.as_ref(),
             r.slug,
             RepoSource::Env { var: found.name },
         );
@@ -462,7 +464,7 @@ pub fn resolve_repo(
                             // `--host` still wins: one `Client` speaks to one host, and that
                             // host is whatever the user named explicitly.
                             explicit_or(hosts, &host_pref, host, &remote.name)?,
-                            login_pref.as_deref(),
+                            login_pref.as_ref(),
                             slug,
                             RepoSource::GitConfig {
                                 remote: remote.name.clone(),
@@ -484,7 +486,7 @@ pub fn resolve_repo(
                         return finish(
                             hosts,
                             host.clone(),
-                            login_pref.as_deref(),
+                            login_pref.as_ref(),
                             slug,
                             RepoSource::GitConfig {
                                 remote: remote.name.clone(),
@@ -545,7 +547,7 @@ pub fn resolve_repo(
         return finish(
             hosts,
             host,
-            login_pref.as_deref(),
+            login_pref.as_ref(),
             r.slug,
             RepoSource::GitConfig { remote: remote.name.clone(), value: value.to_owned() },
         );
@@ -666,7 +668,7 @@ pub fn resolve_repo(
     finish(
         hosts,
         explicit_or(hosts, &host_pref, host, &remote.name)?,
-        login_pref.as_deref(),
+        login_pref.as_ref(),
         slug.clone(),
         RepoSource::Remote { remote: remote.name.clone(), score: *score },
     )
@@ -789,11 +791,21 @@ fn host_from_pref(
     }
 }
 
+/// The login a command asked for, as [`finish`] reads it.
+#[derive(Debug, Clone)]
+enum LoginPref {
+    /// `--login`: one that does not exist is a usage error.
+    Named(String),
+    /// `GEA_USER`/`GITEA_USER`: selects among the host's saved logins, and leaves the host's own
+    /// where it names none (a variable set for another instance, a CI job's token).
+    FromEnv(String),
+}
+
 /// Validates the host and attaches a login.
 fn finish(
     hosts: &Hosts,
     host: HostKey,
-    login: Option<&str>,
+    login: Option<&LoginPref>,
     slug: RepoSlug,
     source: RepoSource,
 ) -> Result<RepoContext> {
@@ -802,7 +814,11 @@ fn finish(
     // An explicitly requested login that does not exist is a usage error; an absent default
     // is not, because the auth layer reports that far better than we can here.
     let login = match login {
-        Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
+        Some(LoginPref::Named(u)) => Some(hosts.resolve_login(&host, Some(u))?),
+        Some(LoginPref::FromEnv(u)) => hosts
+            .resolve_login(&host, Some(u))
+            .ok()
+            .or_else(|| hosts.resolve_login(&host, None).ok()),
         None => hosts.resolve_login(&host, None).ok(),
     };
     Ok(RepoContext { host, login, slug, source })
