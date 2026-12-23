@@ -630,8 +630,9 @@ fn named_user(
     });
     // git sends `username` alike whether the remote's URL named it (`bob@host`), which binds, or
     // `credential.username` in its configuration did, which may be meant for another site. One
-    // that is no login here and equals git's own `credential.username` for this address is the
-    // configuration's: passed over, and said. Any other name no login has gets nothing, said.
+    // that is no login here and equals git's own `credential.username` for this address, and
+    // that no remote's URL here names, is the configuration's: passed over, and said. Any other
+    // name no login has gets nothing, said.
     let saved_here = |n: &str| {
         setup
             .hosts
@@ -642,7 +643,9 @@ fn named_user(
         Some(n) if !saved_here(&n) => {
             let shown = crate::output::table::defang_line(&n);
             let address = format!("{}://{host}/{path}", request.get("protocol").unwrap_or("https"));
-            if configured_username(&address).is_some_and(|c| c.eq_ignore_ascii_case(&n)) {
+            if configured_username(&address).is_some_and(|c| c.eq_ignore_ascii_case(&n))
+                && !a_remote_names(key, &n)
+            {
                 say(
                     format!(
                         "git names {shown} from credential.username, which is no login on {key}; \
@@ -663,6 +666,27 @@ fn named_user(
             }
         }
         other => other,
+    })
+}
+
+/// Whether a remote of the checkout git runs in names `user` in its URL for the instance `key`
+/// (`http://user@host/…`, as `url` or `pushurl`): a name that binds, even where
+/// `credential.username` says it too. git sends the helper no URL, only the name.
+fn a_remote_names(key: &gitea_core::config::HostKey, user: &str) -> bool {
+    let Ok(remotes) =
+        crate::runtime::work_dir_git().config_get_regexp(r"^remote\..*\.(url|pushurl)$")
+    else {
+        return false;
+    };
+    remotes.iter().filter_map(|(_, url)| url::Url::parse(url).ok()).any(|url| {
+        let authority = match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_owned(),
+            (None, _) => return false,
+        };
+        matches!(url.scheme(), "http" | "https")
+            && url.username().eq_ignore_ascii_case(user)
+            && key.same_host(&authority, gitea_core::config::HostPart::Authority)
     })
 }
 

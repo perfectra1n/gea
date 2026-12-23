@@ -50,6 +50,9 @@ tempfile.workspace = true
 # Download name collisions compare NFC-normalised names on macOS. Already linked through url's
 # IDNA mapping, so this names an existing dependency rather than adding one.
 icu_normalizer.workspace = true
+# The credential helper reads the user a remote's URL names. Already linked through gitea-core,
+# so this names an existing dependency rather than adding one.
+url.workspace = true
 
 jaq-core.workspace = true
 jaq-json.workspace = true

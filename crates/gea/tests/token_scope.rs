@@ -1898,6 +1898,21 @@ fn a_configured_credential_username_is_no_binding_name() {
     let (said, why) = get("username=eve\n");
     assert_eq!(said, "");
     assert!(why.contains("eve"), "{why}");
+    // Bug this prevents: a name the remote's URL binds to (`http://jdoe@host/…`) passed over
+    // because `credential.username` happens to say it too, answering as another login. Named
+    // by the URL, it is refused.
+    let work = tmp();
+    let clone = checkout(work.path(), "http://jdoe@127.0.0.1:9/o/r.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("HOME", dir.path())
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=jdoe\n\n")
+        .output()
+        .expect("runs");
+    let (said, why) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(said, "", "{why}");
+    assert!(why.contains("jdoe"), "{why}");
 }
 
 /// Bug this prevents: `GEA_USER`, set in a shell for one instance, failing every command on
