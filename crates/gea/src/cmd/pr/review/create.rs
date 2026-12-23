@@ -758,6 +758,10 @@ fn on_head_question(
     if state != RefState::Unchecked {
         return moved_draft_question((id, pinned), seen, found);
     }
+    // Nothing pinned: nothing to compare with, as `moved_draft_question` has it.
+    if pinned.is_empty() {
+        return None;
+    }
     let short: String = pinned.chars().take(7).collect();
     Some(format!(
         "#{}'s pull ref could not be read to compare with {short}, and Gitea places the inline \
@@ -3416,6 +3420,13 @@ mod tests {
         let e = testing::run_argv(&argv, f.clone(), testing::checkout).unwrap_err();
         assert!(e.to_string().contains("n3w"), "{e}");
         assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: with nothing pinned (an empty commit) and the ref unreadable, a
+    /// question about comments "compared with" an empty commit was asked.
+    #[test]
+    fn no_question_is_asked_about_an_empty_pin() {
+        assert_eq!(on_head_question((None, ""), ("", RefState::Unchecked), &found()), None);
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
