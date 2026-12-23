@@ -363,7 +363,7 @@ fn tracks_the_head(clone: Clone<'_>, local: &LocalBranch, pr: &PullRequest) -> b
 /// pull requests, an older one may still have the branch as its head.
 fn no_pull_request_for(slug: &RepoSlug, branch: &str, capped: bool) -> Error {
     // Shown as typed, but masked when it surely holds a password.
-    let branch = gitea_core::types::echoed(branch);
+    let branch = gitea_core::types::shown(branch, gitea_core::types::echoed);
     let hint = if capped {
         format!(
             "none of the {BRANCH_SCAN} most recent pull requests in {slug} has {branch} as its \

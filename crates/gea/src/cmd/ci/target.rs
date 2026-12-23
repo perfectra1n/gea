@@ -259,7 +259,10 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
         Some(b) => format!(
             "PR #{} ({})",
             pr.number,
-            crate::output::table::defang_line(&gitea_core::types::echoed(&b))
+            crate::output::table::defang_line(&gitea_core::types::shown(
+                &b,
+                gitea_core::types::echoed
+            ))
         ),
         None => format!("PR #{}", pr.number),
     };
@@ -289,7 +292,7 @@ async fn resolve_branch(
     let sha = resolve::branch_tip(api, slug, branch).await?;
     // Looked up as typed; shown as typed too, so a hint pastes back, but masked when it surely
     // holds a password.
-    let shown = gitea_core::types::echoed(branch);
+    let shown = gitea_core::types::shown(branch, gitea_core::types::echoed);
     let label = format!("branch {shown}");
     // A hint pinned to the commit is said to be, beside it: it does not follow a push to the
     // branch.

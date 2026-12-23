@@ -214,7 +214,7 @@ pub(crate) fn validate(args: &Args) -> Result<Target> {
             usage(format!(
                 "{:?} is not a repository to import into; write OWNER/NAME, or a bare NAME in \
                  your account",
-                gitea_core::types::masked(arg)
+                gitea_core::types::shown(arg, gitea_core::types::masked)
             ))
         }),
         None => match (args.url.repo_name(), args.url.last_segment()) {

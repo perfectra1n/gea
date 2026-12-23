@@ -721,7 +721,7 @@ fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
         Some((repo_owner, name)) if repo_owner.is_empty() || name.is_empty() => {
             return Err(usage(format!(
                 "{:?} is not a repository; pass NAME or OWNER/NAME",
-                gitea_core::types::masked(given)
+                gitea_core::types::shown(given, gitea_core::types::masked)
             )));
         }
         None => given,
@@ -730,14 +730,14 @@ fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
             return Err(usage(format!(
                 "a package can only be linked to a repository of its own owner ({owner}), and \
                  {:?} is not one of its; pass the repository as NAME or {owner}/NAME",
-                gitea_core::types::masked(given)
+                gitea_core::types::shown(given, gitea_core::types::masked)
             )));
         }
     };
     if name.is_empty() || name.contains('/') {
         return Err(usage(format!(
             "{:?} is not a repository; pass NAME or OWNER/NAME",
-            gitea_core::types::masked(given)
+            gitea_core::types::shown(given, gitea_core::types::masked)
         )));
     }
     Ok(name)
@@ -1827,6 +1827,17 @@ fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a repository argument holding an address with an `@` after a `//`
+    /// quoted, masked as far as the masking could tell, in the refusal of a link target. Such a
+    /// value is not shown at all.
+    #[test]
+    fn a_link_target_holding_an_address_is_not_quoted() {
+        for given in ["x=//ada:my p/ss@h/o", "//ada:my p/ss@h/o/r/x"] {
+            let said = link_target("acme", given).unwrap_err().to_string();
+            assert!(!said.contains("my p") && !said.contains("ss@"), "{given}: {said}");
+        }
+    }
 
     /// Bug this prevents: an address given as the repository to link named back in the refusal,
     /// password and all.

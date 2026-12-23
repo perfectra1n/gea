@@ -992,7 +992,7 @@ pub(crate) async fn resolve_file(
             kind: Resource::Workflow,
             // As typed, masked only if it surely carries credentials: a display name may be
             // anything, and one that cannot be told from a name is shown as it is.
-            id: gitea_core::types::echoed(given),
+            id: gitea_core::types::shown(given, gitea_core::types::echoed),
             slug: Some(slug.clone()),
             org: None,
             // Discovered locally: there was no server reply to quote.
@@ -1038,7 +1038,7 @@ pub(crate) async fn resolve_file(
             _ => Err(support::usage(format!(
                 "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
                 hits.len(),
-                gitea_core::types::echoed(given),
+                gitea_core::types::shown(given, gitea_core::types::echoed),
                 hits.iter().map(|(_, e)| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
             ))),
         };
@@ -1049,7 +1049,7 @@ pub(crate) async fn resolve_file(
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
             "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
             hits.len(),
-            gitea_core::types::echoed(given),
+            gitea_core::types::shown(given, gitea_core::types::echoed),
             hits.iter()
                 .map(|(name, e)| format!("{} ({})", defang_line(name), defang_line(&e.name)))
                 .collect::<Vec<_>>()

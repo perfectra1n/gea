@@ -19,7 +19,7 @@ use gitea_core::{Error, ErrorKind};
 
 /// What a refusal shows in place of a typed value holding an address with an `@` after a `//`
 /// ([`gitea_core::types::holds_unreadable_url`]), which it does not quote.
-pub const WITHHELD: &str = "that value (not shown: an address in it may hide a password)";
+pub const WITHHELD: &str = gitea_core::types::WITHHELD_VALUE;
 
 /// Why a value parser refused a value: a usage error's message, naming what to write instead.
 ///

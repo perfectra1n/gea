@@ -135,6 +135,18 @@ pub fn written_as_address(raw: &str) -> bool {
     written_as_url(unwrapped(raw)) || holds_unreadable_url(raw)
 }
 
+/// What a message shows in place of a typed value holding an address with an `@` after a `//`
+/// ([`holds_unreadable_url`]).
+pub const WITHHELD_VALUE: &str = "that value (not shown: an address in it may hide a password)";
+
+/// What a message shows of `raw`, a value the user typed: `show(raw)` (one of the maskers,
+/// [`masked`] or [`echoed`]), or [`WITHHELD_VALUE`] when it holds an address with an `@` after
+/// a `//`, which no masking can be sure of. The maskers are best-effort, for display; this is
+/// the check every message quoting a typed value makes first.
+pub fn shown(raw: &str, show: impl FnOnce(&str) -> String) -> String {
+    if holds_unreadable_url(raw) { WITHHELD_VALUE.to_owned() } else { show(raw) }
+}
+
 /// Whether `raw` holds a `//` and, anywhere after the first, an `@`: an address that may hide a
 /// password, which every argument parser refuses and no refusal quotes. Blunt on purpose, and
 /// read off the whole value, with no scheme, start or query in it: such an address may hide a
@@ -280,7 +292,9 @@ pub fn masked(raw: &str) -> String {
 /// up to the last `@` before the value's first `/`, `?` or `#` that a host follows, spaces
 /// included
 /// (`https://ada:my long pass@host/…` is `https://<redacted>@host/…`). Every masker starts
-/// here, since one that reads word by word cannot tell where such a password ends.
+/// here, since one that reads word by word cannot tell where such a password ends. Best-effort,
+/// for display: no masking can be sure where every password ends, so the guarantee that none is
+/// printed is the check of the typed value itself ([`holds_unreadable_url`], [`shown`]).
 fn spanning_userinfo_masked(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
@@ -883,6 +897,15 @@ mod tests {
             masked_text("see https://forge.test/o/r/@x and a@b"),
             "see https://<redacted>@x and a@b"
         );
+    }
+
+    /// What a message shows of a typed value: the value as `show` makes it, or nothing of one
+    /// holding an address with an `@` after a `//`, which no masking can be sure of.
+    #[test]
+    fn a_value_holding_an_address_is_shown_as_nothing_of_it() {
+        assert_eq!(shown("x=//ada:my p/ss@h/o", masked), WITHHELD_VALUE);
+        assert_eq!(shown("acme/widget", masked), "acme/widget");
+        assert_eq!(shown("ada:s3cret@forge.test/o/r", masked), masked("ada:s3cret@forge.test/o/r"));
     }
 
     /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a

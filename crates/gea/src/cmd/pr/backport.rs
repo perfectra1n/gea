@@ -1704,7 +1704,7 @@ async fn recorded(
         usage(format!(
             "the backport branch records the repository {:?}, which is not owner/name; \
              finish the cherry-pick and open the pull request by hand",
-            gitea_core::types::masked(repo)
+            gitea_core::types::shown(repo, gitea_core::types::masked)
         ))
     })?;
     let here = rt.host().to_string();
