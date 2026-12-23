@@ -963,6 +963,9 @@ pub enum FastForward {
     /// Moved, but the uncommitted changes `merge.autoStash` put back clash with it: what
     /// [`support::refuse_conflicts_left`] says, naming them.
     Conflicts(String),
+    /// Moved, but whether the uncommitted changes `merge.autoStash` put back clash with it could
+    /// not be checked: why (git's error).
+    Unchecked(String),
 }
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
@@ -976,12 +979,12 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
         Ok(true) => match support::refuse_conflicts_left(git, base) {
             Ok(()) => FastForward::Done,
             // Conflicts only when that is what was found; git failing to say is a fast-forward
-            // that could not be checked.
+            // done that could not be checked.
             Err(e) => match e.kind() {
                 gitea_core::ErrorKind::StateConflict { server_message, .. } => {
                     FastForward::Conflicts(server_message.clone())
                 }
-                _ => FastForward::Failed,
+                _ => FastForward::Unchecked(e.to_string()),
             },
         },
         Ok(false) => FastForward::Failed,
