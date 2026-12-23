@@ -703,8 +703,16 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
         Read::Failed => None,
         Read::Found(found) => Some(found),
     };
+    // One entry a file: a file with two of gea's helpers is moved, or said, once.
     let Some(found) = found.map(|found| {
-        found.into_iter().map(|(scope, origin)| (scope, same_file(&origin))).collect::<Vec<_>>()
+        let mut files: Vec<(String, String)> = Vec::new();
+        for (scope, origin) in found {
+            let origin = same_file(&origin);
+            if !files.iter().any(|(_, o)| *o == origin) {
+                files.push((scope, origin));
+            }
+        }
+        files
     }) else {
         support::warn(&format!(
             "warning: git could not say where its credential helper for {shown_from} is set, so \
@@ -1776,5 +1784,21 @@ mod tests {
             move_helpers(&NoGit, &to, "http://git.example");
         });
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Bug this prevents: one warning a gea helper, where a file gea does not write holds two.
+    #[test]
+    fn a_file_with_two_gea_helpers_is_said_once() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let system = "file:/etc/gitconfig";
+        let lines = format!(
+            "system\t{system}\t{GEA_HELPER}\nsystem\t{system}\t!/opt/gea auth git-credential\n"
+        );
+        let git = FakeGit::repo()
+            .with_response(GitOutput::success().with_stdout(lines))
+            .with_response(GitOutput::failure(1, ""))
+            .with_response(GitOutput::failure(1, ""));
+        let (_, said) = moved_with(&git);
+        assert_eq!(said.iter().filter(|w| w.contains("/etc/gitconfig")).count(), 1, "{said:?}");
     }
 }
