@@ -197,6 +197,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // name it is saved under: a host already saved under another spelling keeps its name. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
     let saved = setup.hosts.keys().len();
+    // The address of the saved entry the input names, which `add_host` moves to https when the
+    // input names it over https.
+    let named_at = setup.hosts.naming(&host_input)?.map(|h| h.url.clone());
     let (mut key, mut url, mut settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
         (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
@@ -207,8 +210,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
     // An http:// address, new or saved: asked first, with no credential, whether the instance
     // moves to https, so the credential never crosses plain http and the https address is saved.
-    // A saved host's address before it moved to https, for git's helper entries.
-    let mut moved_from: Option<String> = None;
+    // A saved host's address before it moved to https, for git's helper entries: named so
+    // here, or found moved below.
+    let mut moved_from: Option<String> = named_at
+        .filter(|was| was.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")))
+        .filter(|_| url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")));
     if url.starts_with("http://") {
         let moved = crate::runtime::block_on_value(gitea_core::http::https_address(
             &url,

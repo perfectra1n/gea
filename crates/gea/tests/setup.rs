@@ -2030,3 +2030,54 @@ fn a_saved_host_is_not_moved_onto_another() {
         assert!(!head.contains("new-token"), "{head}");
     }
 }
+
+/// Bug this prevents: a saved `http://` host moved to https by naming it over https (`auth login
+/// --host https://NAME`, `config set --host https://NAME`) leaving git calling gea for the old
+/// address only: only a move found by asking the instance took git's entries along.
+#[test]
+fn a_host_moved_to_https_by_name_takes_its_git_entries_along() {
+    let (port, _) = moved_to_tls("me");
+    for how in ["login", "config"] {
+        let dir = tmp();
+        let pem = |f: &str| tls_fixture(f).to_str().unwrap().to_owned();
+        let (old, new) = (format!("http://localhost:{port}"), format!("https://localhost:{port}"));
+        write_hosts_toml(
+            dir.path(),
+            &format!(
+                "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"{old}\"\nca_file = \"{}\"\n\
+                 active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"t\"\n",
+                pem("ca.pem"),
+            ),
+        );
+        let gitconfig = dir.path().join("gitconfig");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["config", "--file"])
+                .arg(&gitconfig)
+                .args(args)
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&[
+            "--add",
+            &format!("credential.{old}.helper"),
+            "!/usr/local/bin/gea auth git-credential",
+        ]);
+        let mut c = cmd(dir.path());
+        c.env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        match how {
+            "login" => {
+                c.args(["auth", "login", "--host", &new, "--with-token"]).write_stdin("t2\n")
+            }
+            _ => c.args(["config", "set", "ca_file", &pem("ca.pem"), "--host", &new]),
+        };
+        let out = c.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{how}: {stderr}");
+        let moved = git(&["--get-all", &format!("credential.{new}.helper")]);
+        assert!(moved.contains("auth git-credential"), "{how}: {moved}\n{stderr}");
+    }
+}

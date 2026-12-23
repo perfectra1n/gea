@@ -412,6 +412,16 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
                     gitea_core::http::redact::url(&was),
                     gitea_core::http::redact::url(&now)
                 ));
+                // git's entries for the old address follow it, where `setup-git` wrote them.
+                if let Ok(saved) = Setup::load()
+                    && let Some(entry) = saved.hosts.get(&host)
+                {
+                    crate::cmd::auth::setup_git::move_helpers(
+                        crate::runtime::work_dir_git().as_ref(),
+                        entry,
+                        &was,
+                    );
+                }
             }
             support::note(&term, &format!("{k} set for {host}"));
             if k == InstanceKey::CaFile {
