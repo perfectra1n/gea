@@ -42,8 +42,21 @@ case "$GEA_BIN" in
     *) GEA_BIN="$(cd "$(dirname "$GEA_BIN")" && pwd)/$(basename "$GEA_BIN")" ;;
 esac
 
-# A hard limit, so a check that hangs fails instead of holding the shared itest lock.
-timeout --kill-after=10 "${PWSH_CHECK_TIMEOUT:-600}" docker run --rm --name "$name" --network none \
+set -- docker run --rm --name "$name" --network none \
     -v "$GEA_BIN:/usr/local/bin/gea:ro" \
     -v "$ROOT/scripts/powershell-completion.ps1:/opt/gea/powershell-completion.ps1:ro" \
     "$IMAGE" pwsh -NoProfile -NonInteractive -File /opt/gea/powershell-completion.ps1
+# A hard limit, so a check that hangs fails instead of holding the shared itest lock: GNU
+# timeout, as `gtimeout` where coreutils is installed under that name (macOS), else none.
+if command -v timeout >/dev/null 2>&1; then
+    limit=timeout
+elif command -v gtimeout >/dev/null 2>&1; then
+    limit=gtimeout
+else
+    limit=
+    echo "warning: no timeout or gtimeout on PATH; the PowerShell check runs without a limit" >&2
+fi
+if [ -n "$limit" ]; then
+    set -- "$limit" --kill-after=10 "${PWSH_CHECK_TIMEOUT:-600}" "$@"
+fi
+"$@"
