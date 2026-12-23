@@ -327,7 +327,8 @@ fn key_named(rest: &str) -> Option<&str> {
 /// The rename is what makes this safe: a crash or a full disk mid-write leaves the previous
 /// file intact rather than a truncated `hosts.toml`, which would look exactly like "you are
 /// logged out". The temporary file is created anew (`create_new`, so nothing already at its
-/// name, a planted symlink included, is opened) with `mode`, or 0600, *before* any bytes are
+/// name, a planted symlink included, is opened) with `mode` (or the file's own, or the umask's
+/// for a new one), *before* any bytes are
 /// written, so a 0600 file is never briefly world-readable.
 ///
 /// A `path` that is a symlink (a `hosts.toml` kept in a dotfiles checkout) is written through:
@@ -363,12 +364,16 @@ pub(crate) fn write_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Re
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("gea.tmp");
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
-    // The mode asked for, or the file's own (one written with no mode keeps it), or 0600.
+    // The mode asked for, or the file's own (one written with no mode keeps it); a new file
+    // with no mode asked for is made as any other, by the umask. `hosts.toml`, which holds
+    // tokens, always asks for 0600.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let own = std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode.or(own).unwrap_or(0o600));
+        if let Some(m) = mode.or(own) {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, m);
+        }
     }
     #[cfg(not(unix))]
     let _ = mode;
@@ -1198,6 +1203,23 @@ mod tests {
     fn the_environment_user_is_read_trimmed() {
         let env = MapEnv::new().with("GEA_USER", " bob \n");
         assert_eq!(env_user(&env).map(|v| v.value).as_deref(), Some("bob"));
+    }
+
+    /// Bug this prevents: a new `config.toml` (which holds no secret) made 0600 whatever the
+    /// umask said, so a tool reading it as another user, or a dotfiles repository, could not.
+    /// With no mode asked for and no file there, the file is made as any other is, by the umask.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_with_no_mode_asked_for_is_made_as_the_umask_says() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        std::fs::write(&reference, "").unwrap();
+        let mut config = Config::empty_at(dir.path());
+        config.set(None, "pager", "cat").unwrap();
+        config.save().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join(CONFIG_FILE)), mode(&reference));
     }
 
     /// Bug this prevents: the first test to ask for save notes keeping them for the whole test
