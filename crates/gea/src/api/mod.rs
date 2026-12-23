@@ -475,11 +475,13 @@ const NAMES_NOBODY: &[&str] = &[
 ];
 
 /// Whether `method path`, an API request (`/version`, as after `/api/v1`), is one of
-/// [`NAMES_NOBODY`]: a `GET` of exactly that path, in any case, with or without a trailing `/`.
+/// [`NAMES_NOBODY`]: a `GET` (or a `HEAD`, the `GET` without its body) of exactly that path, in
+/// any case, with or without a trailing `/`.
 pub(crate) fn names_nobody(method: &str, path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let path = format!("/{}", path.trim_matches('/'));
-    method.eq_ignore_ascii_case("GET") && NAMES_NOBODY.iter().any(|p| p.eq_ignore_ascii_case(&path))
+    (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+        && NAMES_NOBODY.iter().any(|p| p.eq_ignore_ascii_case(&path))
 }
 
 /// `endpoint` with every `\` in its path (in front of any `?`) read as the `/` a URL parser reads
@@ -956,6 +958,8 @@ mod tests {
         for path in ["/version", "version", "/VERSION/", "/settings/api", "/nodeinfo", "/user"] {
             assert!(names_nobody("GET", path), "{path}");
             assert!(names_nobody("get", path), "{path}");
+            // A `HEAD` is the `GET` without its body.
+            assert!(names_nobody("HEAD", path), "{path}");
         }
         for (method, path) in [
             ("PATCH", "/user"),
