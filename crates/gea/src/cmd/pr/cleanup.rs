@@ -854,14 +854,12 @@ fn from_here(other: &PullRequest, repo: &gitea_model::Repository) -> bool {
         return false;
     }
     let Some(head) = other.head.as_ref() else { return false };
-    if let Some(same) = other.base.as_ref().and_then(|base| common::same_repo(head, base)) {
-        return same;
-    }
-    if head.repo.is_some() {
-        return common::head_repo_is(other, repo);
-    }
-    let id = repo.id.get();
-    head.repo_id <= 0 || id <= 0 || head.repo_id == id
+    other
+        .base
+        .as_ref()
+        .and_then(|base| common::same_repo(head, base))
+        .or_else(|| common::head_from(other, repo))
+        .unwrap_or(true)
 }
 
 /// For a head in a fork: the other open pull requests of `slug` from the same fork branch,
@@ -1110,7 +1108,8 @@ mod tests {
 
     /// A fork `me/fork` (id 9) of `up/proj` (id 1), its open pull requests none, and the parent's
     /// `parent_open`: what `used_by` reads for `me/fork`'s branch `topic`.
-    async fn used_in_parent(parent_open: &'static str) -> Vec<UsedBy> {
+    async fn used_in_parent(parent_open: &str) -> Vec<UsedBy> {
+        let parent_open = parent_open.to_owned();
         use crate::cmd::support::testing;
         use gitea_core::http::transport::Canned;
         let fork =
@@ -1130,7 +1129,7 @@ mod tests {
         let f =
             testing::on_fn(f, "GET", "/api/v1/repos/me/fork/pulls", |c| testing::paged(c, "[]"));
         let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", move |c| {
-            testing::paged(c, parent_open)
+            testing::paged(c, &parent_open)
         });
         let api = testing::api(std::sync::Arc::new(f));
         let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
@@ -1405,6 +1404,26 @@ mod tests {
                 (false, Err(Unchecked::Here(_))) => {}
                 (_, other) => panic!("{found}: {other:?}"),
             }
+        }
+    }
+
+    /// Bug this prevents: the parent's open pull request from the fork's branch missed when its
+    /// head says only the fork's id (`repo_id`, no repository with it), so the branch could be
+    /// deleted under it. The id decides; with no id to compare, it counts as a user.
+    #[tokio::test]
+    async fn a_parent_pull_request_whose_head_says_only_an_id_keeps_the_branch() {
+        let from = |head: &str| {
+            format!(
+                r#"[{{"number":7,"state":"open","head":{head},"base":{{"ref":"main","sha":"def","repo_id":1,"repo":{{"id":1,"full_name":"up/proj"}}}}}}]"#
+            )
+        };
+        for (head, kept) in [
+            (r#"{"ref":"topic","sha":"abc","repo_id":9}"#, true),
+            (r#"{"ref":"topic","sha":"abc"}"#, true),
+            (r#"{"ref":"topic","sha":"abc","repo_id":1}"#, false),
+        ] {
+            let used = used_in_parent(&from(head)).await;
+            assert_eq!(!used.is_empty(), kept, "{head}");
         }
     }
 

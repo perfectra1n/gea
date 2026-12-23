@@ -1507,17 +1507,22 @@ pub fn head_is_base(slug: &RepoSlug, pr: &PullRequest) -> bool {
 
 /// Whether the pull request comes from `repo`, a repository other than (or not known to be) its
 /// own base: "does this pull request come from repository X?", as a parent's pull request from a
-/// fork's branch. By id where both are known, else by full name against `repo`'s canonical one.
-pub fn head_repo_is(pr: &PullRequest, repo: &gitea_model::Repository) -> bool {
+/// fork's branch. By id where both are known (the head's repository's, or its `repo_id` alone),
+/// else by full name against `repo`'s canonical one; `None` when the head says too little to
+/// tell: no repository and no id that can be compared. A check before deleting a branch counts
+/// `None` as a user: deleting it under an open pull request would close that pull request.
+pub fn head_from(pr: &PullRequest, repo: &gitea_model::Repository) -> Option<bool> {
     if is_agit(pr) {
-        return false;
+        return Some(false);
     }
-    let Some(head) = pr.head.as_ref().filter(|h| h.repo.is_some()) else { return false };
+    let Some(head) = pr.head.as_ref() else { return Some(false) };
     let (head_id, head_name) = repo_of(head);
     let id = Some(repo.id.get()).filter(|id| *id > 0);
     match (head_id, id) {
-        (Some(h), Some(r)) => h == r,
-        _ => head_name.is_some_and(|h| h.eq_ignore_ascii_case(&repo.full_name)),
+        (Some(h), Some(r)) => Some(h == r),
+        _ => head_name
+            .zip(Some(repo.full_name.as_str()).filter(|n| !n.is_empty()))
+            .map(|(h, r)| h.eq_ignore_ascii_case(r)),
     }
 }
 

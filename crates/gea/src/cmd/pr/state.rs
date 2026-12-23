@@ -521,8 +521,10 @@ async fn from_branch(
     Ok(open
         .iter()
         .filter(|pr| {
+            // A head that says too little to tell whose it is counts: deleting the branch under
+            // it would close it.
             pr.head.as_ref().is_some_and(|h| h.r#ref == branch)
-                && super::common::head_repo_is(pr, this)
+                && super::common::head_from(pr, this).unwrap_or(true)
         })
         .map(|pr| PullElsewhere { repo: place.clone(), number: pr.number, id: pr.id })
         .collect())

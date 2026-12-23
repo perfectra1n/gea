@@ -398,7 +398,7 @@ pub fn add_remote(pr: &PullRequest) -> String {
 }
 
 // Whose a pull request's sides are: shared with the branch scan in `support::resolve`.
-pub use crate::cmd::support::resolve::{head_is_base, head_repo_is, is_agit, same_repo};
+pub use crate::cmd::support::resolve::{head_from, head_is_base, is_agit, same_repo};
 
 // -------------------------------------------------------------------------------------- vocabulary
 
