@@ -582,7 +582,8 @@ fn classify(
 /// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`): every
 /// route but Gitea's own top-level ones, which no owner's name can take. Those are Gitea's
 /// reserved user names (`reservedUsernames` in `models/user/user.go`), less the two that are
-/// accounts (`ghost`, `gitea-actions`), whose pages are an owner's; with the routes Gitea serves
+/// accounts (`ghost`, `gitea-actions`), whose pages are an owner's, and less `org` and `repo`,
+/// whose pages act on an organization's or a new repository; with the routes Gitea serves
 /// at the top level outside it (`admin`, `-`, `healthz`, `devtest`, …) and the icons a browser
 /// asks for there.
 fn names_an_owner(path: &str) -> bool {
@@ -602,8 +603,9 @@ fn names_an_owner(path: &str) -> bool {
         "repo-avatars",
         "captcha",
         "login",
-        "org",
-        "repo",
+        // Not `org` (`org/NAME/…` is that organization's) nor `repo` (`repo/create`,
+        // `repo/migrate`, `repo/fork/ID` make a repository): both act on an instance's
+        // repositories, which a guessed instance is no place for.
         "user",
         "explore",
         "issues",
@@ -674,7 +676,18 @@ mod tests {
         ] {
             assert!(!names_an_owner(path), "{path}");
         }
-        for path in ["o/r/settings", "acme", "o/r/projects/3", "ghost"] {
+        // `org/NAME/…` is that organization's; `repo/create`, `repo/migrate`, `repo/fork/ID` make
+        // a repository on an instance: guessing it would act on the wrong one.
+        for path in [
+            "o/r/settings",
+            "acme",
+            "o/r/projects/3",
+            "ghost",
+            "org/acme/settings",
+            "repo/create",
+            "repo/migrate",
+            "repo/fork/12",
+        ] {
             assert!(names_an_owner(path), "{path}");
         }
     }
