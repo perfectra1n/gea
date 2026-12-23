@@ -688,3 +688,36 @@ fn an_older_git_honours_only_the_common_dir_it_is_given() {
         canonical(&main.join(".git"))
     );
 }
+
+/// Bug this prevents: every failure of a network git command taken for an unreachable remote
+/// (and gone past with a warning), an authentication refusal included. Only what says the
+/// remote could not be reached, or that no credentials could be had, counts.
+#[test]
+fn a_remote_that_could_not_be_reached_is_told_from_one_that_refused() {
+    let failed = |stderr: &str| {
+        Error::new(ErrorKind::GitFailed {
+            command: "git ls-remote".into(),
+            stderr: stderr.into(),
+            status: Some(128),
+        })
+    };
+    for unreachable in [
+        "fatal: unable to access 'https://h/o/r.git/': Could not resolve host: h",
+        "fatal: unable to access 'https://h/o/r.git/': Failed to connect to h port 443: Connection refused",
+        "fatal: unable to access 'https://h/o/r.git/': Connection timed out after 300000 milliseconds",
+        "ssh: Could not resolve hostname h: Name or service not known\nfatal: Could not read from remote repository.",
+        "ssh: connect to host h port 22: Connection refused\nfatal: Could not read from remote repository.",
+        "fatal: could not read Username for 'https://h': terminal prompts disabled",
+    ] {
+        assert!(could_not_reach(&failed(unreachable)), "{unreachable}");
+    }
+    for refused in [
+        "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403",
+        "remote: Unauthorized\nfatal: Authentication failed for 'https://h/o/r.git/'",
+        "git@h: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+        "fatal: 'nope' does not appear to be a git repository",
+    ] {
+        assert!(!could_not_reach(&failed(refused)), "{refused}");
+    }
+    assert!(!could_not_reach(&Error::new(ErrorKind::Cancelled)));
+}

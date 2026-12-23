@@ -32,7 +32,7 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::context::git::refname::{branch_name_problem, is_object_id};
-use gitea_core::context::git::{GitCtx, PushSpec};
+use gitea_core::context::git::{GitCtx, PushSpec, could_not_reach};
 use gitea_core::error::render::{self, Command};
 use gitea_core::error::{StepFailure, TargetsPhase};
 use gitea_core::types::RepoSlug;
@@ -814,40 +814,46 @@ impl Job<'_> {
         // Asked of each URL the push goes to: `ls-remote <name>` would ask the fetch URL.
         let refname = format!("refs/heads/{branch}");
         let urls = push_urls(git, self.push_to)?;
-        // `ls-remote <name>` asks the fetch URL: a fallback only where that is where pushes go.
+        // `ls-remote <name>` asks the fetch URL: a fallback only where that is where pushes go,
+        // and its answer then the push target's.
         let by_name = fetch_url(git, self.push_to).is_some_and(|f| urls == [f]);
+        let stops = |e: &Error| gitea_core::dry_run::withheld(e) || !could_not_reach(e);
         for url in urls.iter() {
             // A URL `ls-remote` cannot reach by itself (an `insteadOf`, a credential helper keyed
             // on the remote) is asked through the remote's name, where that asks the same URL.
-            // That answer, or none, is only a warning: the push says what is wrong, so the
-            // backport goes on.
+            // Unreachable either way, the push says what is wrong, so the backport goes on; a
+            // remote that answers and refuses (HTTP 403) stops it here.
             let shown = gitea_core::http::redact::url(url);
+            let unknown = |e: &Error| {
+                support::warn(&defang_line(&format!(
+                    "warning: could not tell whether {shown} already has a branch {branch} \
+                     ({e}); the push will say"
+                )));
+            };
             let there = match git.ls_remote_ref(url, &refname) {
                 Ok(there) => there,
-                Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-                Err(e) => {
-                    let fallback = if by_name {
-                        git.ls_remote_ref(self.push_to, &refname).map_err(|e| e.to_string())
-                    } else {
-                        Err(e.to_string())
-                    };
-                    let unknown = match fallback {
-                        Ok(None) => None,
-                        Ok(Some(_)) => Some(format!(
-                            "asked through the remote {} instead, it says so; the push will say \
-                             for certain",
-                            self.push_to
-                        )),
-                        Err(e) => Some(format!("{e}; the push will say")),
-                    };
-                    if let Some(why) = unknown {
-                        support::warn(&defang_line(&format!(
-                            "warning: could not tell whether {shown} already has a branch \
-                             {branch} ({why})"
-                        )));
-                    }
+                Err(e) if stops(&e) => return Err(e),
+                Err(e) if !by_name => {
+                    unknown(&e);
                     None
                 }
+                Err(_) => match git.ls_remote_ref(self.push_to, &refname) {
+                    Ok(None) => None,
+                    Ok(Some(_)) => {
+                        support::warn(&defang_line(&format!(
+                            "warning: could not tell whether {shown} already has a branch \
+                             {branch} (asked through the remote {} instead, it says so); the \
+                             push will say for certain",
+                            self.push_to
+                        )));
+                        None
+                    }
+                    Err(e) if stops(&e) => return Err(e),
+                    Err(e) => {
+                        unknown(&e);
+                        None
+                    }
+                },
             };
             if there.is_some() {
                 // The URL redacted (it may carry a credential); the hint by the remote's name,
@@ -2410,32 +2416,42 @@ mod tests {
 
     /// Bug this prevents: a backport stopped by a push URL `ls-remote` could not reach directly
     /// (an `insteadOf` only the remote's name carries, a credential helper keyed on it), though
-    /// the push itself would go. It asks through the remote's name instead, and takes the answer
-    /// only as a warning; when that fails too, the push will say, so the backport goes on.
+    /// the push itself would go. It asks through the remote's name instead, which, for a remote
+    /// that fetches from where it pushes, is the push target's answer; when that fails too, the
+    /// push will say, so the backport goes on.
     #[test]
     fn a_push_url_ls_remote_cannot_reach_is_asked_through_the_remote() {
         let picks = vec!["c1".to_owned()];
         let url = "https://forge.test/o/r.git";
-        let git = FakeGit::repo()
-            .with_remote("pushes", url)
-            .with_unreachable(url)
-            .with_advertised("refs/heads/release/1", "onto")
-            .with_rev("onto^{commit}")
-            .with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let base = || {
+            FakeGit::repo()
+                .with_remote("pushes", url)
+                .with_unreachable(url)
+                .with_advertised("refs/heads/release/1", "onto")
+                .with_rev("onto^{commit}")
+        };
+        let git = base();
         let first = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
-        // Bug this prevents: a refusal on an answer from somewhere the push may not go.
         assert!(matches!(first.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("ls-remote pushes refs/heads/backport-42-release-1"), "{lines}");
         // Neither reachable: on to the push, which says what is wrong.
-        let git = FakeGit::repo()
-            .with_remote("pushes", url)
-            .with_unreachable(url)
-            .with_unreachable("pushes")
-            .with_advertised("refs/heads/release/1", "onto")
-            .with_rev("onto^{commit}");
+        let git = base().with_unreachable("pushes");
         let second = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
         assert!(matches!(second.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
+        // Bug this prevents: a remote that answered and refused the credentials (HTTP 403)
+        // gone past as unreachable. That is its answer, and the backport stops on it.
+        let git = base().with_refusing("pushes");
+        let refused = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let said = refused.start().expect_err("refused").to_string();
+        assert!(!said.contains("already has a branch"), "{said}");
+        let git = FakeGit::repo()
+            .with_remote("pushes", url)
+            .with_refusing(url)
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}");
+        let refused = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        assert!(refused.start().is_err(), "{:?}", git.command_lines());
     }
 
     /// Bug this prevents: the by-name fallback asking a remote with its own `pushurl`, whose

@@ -853,6 +853,36 @@ pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
     }
 }
 
+/// Whether `err` is a network git command (`ls-remote`, `fetch`, `push`) that could not reach
+/// the remote at all, or could not get credentials for it: a host that does not resolve, a
+/// connection refused or timed out, no username to be had where nothing may prompt. Not a
+/// remote that answered and refused (an HTTP 401 or 403, `Authentication failed`, ssh's
+/// `Permission denied`), nor one that is not a repository: those are answers.
+pub fn could_not_reach(err: &Error) -> bool {
+    let ErrorKind::GitFailed { stderr, .. } = err.kind() else { return false };
+    let said = stderr.to_ascii_lowercase();
+    const ANSWERED: [&str; 5] = [
+        "the requested url returned error",
+        "authentication failed",
+        "permission denied",
+        "does not appear to be a git repository",
+        "repository not found",
+    ];
+    const UNREACHED: [&str; 10] = [
+        "could not resolve host",
+        "could not resolve hostname",
+        "couldn't resolve host",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "failed to connect to",
+        "network is unreachable",
+        "could not read username",
+        "could not read password",
+    ];
+    !ANSWERED.iter().any(|a| said.contains(a)) && UNREACHED.iter().any(|u| said.contains(u))
+}
+
 /// [`refname::refuse_option`] for each `(what, value)`.
 fn refuse_options(operands: &[(&str, &str)]) -> Result<()> {
     operands.iter().try_for_each(|(what, value)| refname::refuse_option(what, value))
