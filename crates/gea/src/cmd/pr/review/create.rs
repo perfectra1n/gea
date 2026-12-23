@@ -543,12 +543,12 @@ async fn send(
     Ok(())
 }
 
-/// Say whether `review`, an approval Gitea filed as stale (pinned with `--commit` to a commit
-/// older than the head), counts toward the required approvals. Gitea 28.4 counts an approval
-/// that is official (its author on the approvals whitelist, which `official` already reflects),
-/// not dismissed, and, only when the base branch's protection sets `ignore_stale_approvals`, not
-/// stale (`GetGrantedApprovalsCount`). Read from the branch's effective protection when it can
-/// be; said either way.
+/// Say what being stale does to whether `review`, an approval Gitea filed as stale (pinned with
+/// `--commit` to a commit older than the head), counts toward the required approvals. Gitea 28.4
+/// counts an approval that is official (its author on the approvals whitelist, which `official`
+/// already reflects), not dismissed, and, only when the base branch's protection sets
+/// `ignore_stale_approvals`, not stale (`GetGrantedApprovalsCount`). Read from the branch's
+/// effective protection when it can be; said either way.
 async fn stale_note(api: &Api, found: &common::Found, review: &PullReview) {
     let n = found.pr.number;
     let base = found.pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
@@ -575,9 +575,11 @@ async fn stale_note(api: &Api, found: &common::Found, review: &PullReview) {
                     "{base}'s protection ({rule}) sets ignore_stale_approvals, so it does not \
                      count toward the required approvals"
                 ),
+                // Whether it counts is more than that (the approvals whitelist, how many are
+                // required): only what being stale does is said.
                 Ok(_) => format!(
-                    "{base}'s protection ({rule}) leaves ignore_stale_approvals off, so it \
-                     counts toward the required approvals"
+                    "{base}'s protection ({rule}) leaves ignore_stale_approvals off, so being \
+                     stale alone does not keep it from counting toward the required approvals"
                 ),
                 Err(_) => unreadable(&base),
             }
@@ -1769,7 +1771,9 @@ mod tests {
     fn a_stale_approval_says_whether_it_counts() {
         for (ignore, official, protected, says) in [
             (true, true, true, "does not count"),
-            (false, true, true, "counts toward"),
+            // Bug this prevents: said to count, though whether it does is also the whitelist
+            // and how many approvals are required; only staleness is spoken for.
+            (false, true, true, "stale alone does not keep it from counting"),
             // Bug this prevents: an approval that is not official (the reviewer is not on the
             // approvals whitelist) said to count; Gitea counts only official approvals.
             (false, false, true, "not an official approval"),
