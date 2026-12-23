@@ -735,14 +735,50 @@ pub async fn patch_milestone(
     patch: &MilestonePatch,
 ) -> Result<Milestone> {
     let path = milestone_path(cx, existing)?;
+    // The due date as it is right before the `PATCH`, read only when the patch leaves one the
+    // listing showed alone: what an answer without it is weighed against.
+    let had = match (existing.due_on.filter(|at| !at.is_unset()), &patch.due_on) {
+        (Some(_), None) => due_on_now(cx, existing, &path).await?,
+        _ => None,
+    };
     let answered: Milestone =
         cx.api.client().json(Request::patch(path.clone()).json_body(patch)?).await?;
-    let had = existing.due_on.filter(|at| !at.is_unset());
-    let (Some(had), None, None) = (had, patch.due_on.as_ref(), answered.due_on) else {
+    let (Some(had), None) = (had, answered.due_on) else {
         return Ok(answered);
     };
     let restore = MilestonePatch { due_on: Some(had.as_written()), ..MilestonePatch::default() };
     cx.api.client().json(Request::patch(path).json_body(&restore)?).await
+}
+
+/// `existing`'s due date as the server has it now, by id: what tells a due date this `PATCH`
+/// cleared (a server up to 1.26, which sets it from every `PATCH`) from one somebody else
+/// cleared since it was listed, which is left cleared. Gitea 28's route reads `{id}` as a title
+/// when no milestone has that id: an answer for another milestone is refused.
+///
+/// Why a read and not a version: `gitea_core::capabilities` forbids gating on version strings
+/// (forks, `+dev` builds and proxies all report misleading ones), and no capability says how
+/// `EditMilestone` treats a missing `due_on`. The read narrows the race with another user's
+/// clear to the moment between it and the `PATCH`.
+async fn due_on_now(
+    cx: &Cx,
+    existing: &Milestone,
+    path: &str,
+) -> Result<Option<gitea_core::types::Timestamp>> {
+    let now: Milestone = cx.api.client().json(Request::get(path.to_owned())).await?;
+    if now.id != existing.id {
+        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+            resource: Some(format!(
+                "milestone {}",
+                crate::output::table::defang_quoted_prose(&existing.title)
+            )),
+            state: Some("gone".to_owned()),
+            server_message: format!(
+                "milestone {} is no longer there; its id answered with another milestone",
+                existing.id
+            ),
+        }));
+    }
+    Ok(now.due_on.filter(|at| !at.is_unset()))
 }
 
 /// `existing`'s due date as the server wrote it, in its own zone with its offset, or `None`

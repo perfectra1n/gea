@@ -926,11 +926,20 @@ mod tests {
                 ],
             ),
         ] {
-            let fake = Arc::new(with_milestones().on_fn(
-                method!("PATCH"),
-                "/api/v1/repos/perf3ct/gea/milestones/7",
-                echoing(keeps),
-            ));
+            let now = r#"{"id":7,"title":"1.0","state":"open","due_on":"2026-12-31T00:00:00Z"}"#;
+            let fake = Arc::new(
+                with_milestones()
+                    .on(
+                        method!("GET"),
+                        "/api/v1/repos/perf3ct/gea/milestones/7",
+                        Canned::json(200, now),
+                    )
+                    .on_fn(
+                        method!("PATCH"),
+                        "/api/v1/repos/perf3ct/gea/milestones/7",
+                        echoing(keeps),
+                    ),
+            );
             let buf = Buffer::default();
             let globals = GlobalOpts::default();
             let mut cx = cx(
@@ -950,11 +959,37 @@ mod tests {
                 .collect();
             assert_eq!(sent, bodies, "keeps: {keeps}");
             assert!(text(&buf).contains("due 2026-12-31"), "{}", text(&buf));
-            // Nothing is read by id: the route would fall back to a title.
-            assert!(
-                fake.calls_to(&method!("GET"), "/api/v1/repos/perf3ct/gea/milestones/7").is_empty()
-            );
         }
+    }
+
+    /// Bug this prevents: `milestone close` putting back a due date somebody else cleared since
+    /// it was listed, on a server that keeps what a `PATCH` leaves out. The due date is read by
+    /// id right before the `PATCH`; one gone already is not restored.
+    #[tokio::test]
+    async fn a_due_date_cleared_by_somebody_else_is_not_put_back() {
+        let cleared = r#"{"id":7,"title":"1.0","state":"open","due_on":null}"#;
+        let fake = Arc::new(
+            with_milestones()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/milestones/7",
+                    Canned::json(200, cleared),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/milestones/7",
+                    Canned::json(200, r#"{"id":7,"title":"1.0","state":"closed","due_on":null}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx =
+            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap();
+        let patches = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7");
+        assert_eq!(patches.len(), 1, "nothing put back");
     }
 
     /// Bug this prevents: `create 1.0 --update-existing -e` opening a blank buffer, so saving it
