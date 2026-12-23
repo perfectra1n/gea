@@ -32,6 +32,17 @@ pub struct Context {
     ended_flags: bool,
 }
 
+/// Whether `arg` is the long flag `--long`, by its name or any alias, as clap matches it.
+fn named_long(arg: &clap::Arg, long: &str) -> bool {
+    arg.get_long() == Some(long) || arg.get_all_aliases().is_some_and(|all| all.contains(&long))
+}
+
+/// Whether `arg` is the short flag `-short`, by its letter or any alias.
+fn named_short(arg: &clap::Arg, short: char) -> bool {
+    arg.get_short() == Some(short)
+        || arg.get_all_short_aliases().is_some_and(|all| all.contains(&short))
+}
+
 /// Whether a `--` in `before` (program name first) ends the flags, read as clap reads the line:
 /// walking into each subcommand named. A `--` right after a flag that takes a value ends the
 /// flags all the same, unless that flag allows hyphen values, when it is the flag's value.
@@ -65,7 +76,7 @@ fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
             if !long.contains('=') {
                 pending = cmd
                     .get_arguments()
-                    .find(|a| a.get_long() == Some(long) && takes_value(a))
+                    .find(|a| named_long(a, long) && takes_value(a))
                     .map(clap::Arg::is_allow_hyphen_values_set);
             }
         } else if let Some(shorts) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
@@ -74,7 +85,7 @@ fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
             pending = None;
             let count = shorts.chars().count();
             for (i, short) in shorts.chars().enumerate() {
-                let Some(arg) = cmd.get_arguments().find(|a| a.get_short() == Some(short)) else {
+                let Some(arg) = cmd.get_arguments().find(|a| named_short(a, short)) else {
                     break;
                 };
                 if takes_value(arg) {
@@ -357,6 +368,33 @@ mod tests {
         };
         for line in [["gea", "x", "--jq", "-H", "--", "-w"], ["gea", "x", "--jq", ".", "--", "-w"]]
         {
+            assert_eq!(ends_flags(&tree, &words(&line)), clap_ends(&line), "{line:?}");
+        }
+    }
+
+    /// Bug this prevents: a flag that takes a value, typed by one of its aliases (`--query`
+    /// for `--jq`, `-J` for `-j`), read as no flag at all, so the `--` that is its value was
+    /// taken for the end of the flags.
+    #[test]
+    fn a_flag_typed_by_its_alias_takes_the_next_word() {
+        let tree = clap::Command::new("gea").subcommand(
+            clap::Command::new("x")
+                .arg(
+                    clap::Arg::new("jq")
+                        .long("jq")
+                        .short('j')
+                        .visible_alias("query")
+                        .short_alias('J')
+                        .allow_hyphen_values(true),
+                )
+                .arg(clap::Arg::new("rest").index(1).num_args(0..)),
+        );
+        let clap_ends = |line: &[&str]| {
+            let m = tree.clone().ignore_errors(true).try_get_matches_from(words(line)).unwrap();
+            let (_, sub) = m.subcommand().unwrap();
+            sub.get_many::<String>("rest").is_some_and(|mut r| r.any(|v| v == "-w"))
+        };
+        for line in [["gea", "x", "--query", "--", "-w"], ["gea", "x", "-J", "--", "-w"]] {
             assert_eq!(ends_flags(&tree, &words(&line)), clap_ends(&line), "{line:?}");
         }
     }
