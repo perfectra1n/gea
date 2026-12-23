@@ -121,17 +121,16 @@ impl Status {
     }
 }
 
-/// A remedy a reader can run: command lines, each quoted for a shell when it was built, and
-/// advice, said as a shell comment (`# …`). Never bare prose, so a script can hand `fix` to a
-/// shell and a person can paste it, and what is pasted either does what it says or nothing.
-///
-/// The parts are kept apart, by kind, so the line is always built the same way: the commands
-/// first, run in turn (`a; b`), and all the advice after them in one comment, which can then
-/// comment out nothing but itself.
+/// A remedy: command lines a reader can run, each quoted for a shell when it was built, and
+/// advice, said rather than run (a remedy with a blank to fill in, one that would do more than
+/// fix). The two are kept apart by kind, and stay apart in the report: `fix` holds only the
+/// commands, run in turn (`a; b`), so a script can hand it to a shell and a person can paste it;
+/// the advice goes with the check's detail ([`Check::shown_detail`]). Never a comment in `fix`:
+/// an interactive zsh does not take `#` for one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fix {
     steps: Vec<Step>,
-    /// The line, as [`Fix::line`] builds it from `steps`.
+    /// The commands, as [`Fix::line`] joins them.
     text: String,
 }
 
@@ -140,7 +139,7 @@ pub struct Fix {
 enum Step {
     /// A command line, run as it is.
     Command(String),
-    /// What to do, said rather than run: one line, without its `#`.
+    /// What to do, said rather than run: one line.
     Advice(String),
 }
 
@@ -155,7 +154,7 @@ impl Fix {
     }
 
     /// The commands joined with `;`, which separates commands in every shell gea writes for
-    /// (PowerShell 5.1, which has no `&&`, included), then the advice in one trailing comment.
+    /// (PowerShell 5.1, which has no `&&`, included). Advice is not in it.
     fn line(steps: &[Step]) -> String {
         let commands: Vec<&str> = steps
             .iter()
@@ -164,18 +163,25 @@ impl Fix {
                 Step::Advice(_) => None,
             })
             .collect();
-        let advice: Vec<&str> = steps
+        commands.join("; ")
+    }
+
+    /// The advice, joined with `; `, or `None` when there is none.
+    pub fn advice_text(&self) -> Option<String> {
+        let advice: Vec<&str> = self
+            .steps
             .iter()
             .filter_map(|s| match s {
                 Step::Advice(a) => Some(a.as_str()),
                 Step::Command(_) => None,
             })
             .collect();
-        match (commands.is_empty(), advice.is_empty()) {
-            (_, true) => commands.join("; "),
-            (true, false) => format!("# {}", advice.join("; ")),
-            (false, false) => format!("{} # {}", commands.join("; "), advice.join("; ")),
-        }
+        (!advice.is_empty()).then(|| advice.join("; "))
+    }
+
+    /// The commands, or `None` when the fix is advice alone.
+    pub fn command_text(&self) -> Option<&str> {
+        (!self.text.is_empty()).then_some(self.text.as_str())
     }
 
     /// Each command step changed by `f`; advice is left as it is.
@@ -263,8 +269,8 @@ impl Fix {
         render::first_remedy(err).map(Self::rendered)
     }
 
-    /// What to do, said rather than a command: a shell comment (`# …`), which does nothing if
-    /// pasted, so a `fix` is never something that runs other than as meant.
+    /// What to do, said rather than a command: it goes with the check's detail, never in `fix`,
+    /// so a `fix` is never something that runs other than as meant.
     pub fn advice(text: &str) -> Self {
         let text = text.replace(['\n', '\r'], " ");
         Self::of(vec![Step::Advice(text.trim().to_owned())])
@@ -316,6 +322,15 @@ pub struct Check {
 }
 
 impl Check {
+    /// The detail as the report shows it: with the fix's advice after it (`… ; to do: …`), since
+    /// advice is never in `fix`.
+    pub fn shown_detail(&self) -> String {
+        match self.fix.as_ref().and_then(Fix::advice_text) {
+            Some(advice) => format!("{}; to do: {advice}", self.detail),
+            None => self.detail.clone(),
+        }
+    }
+
     pub fn ok(name: CheckName, detail: impl Into<String>) -> Self {
         Self { name, status: Status::Ok, detail: detail.into(), fix: None }
     }
@@ -349,8 +364,8 @@ impl Serialize for Check {
         let mut st = s.serialize_struct("Check", 4)?;
         st.serialize_field("name", self.name.as_str())?;
         st.serialize_field("status", self.status.as_str())?;
-        st.serialize_field("detail", &self.detail)?;
-        st.serialize_field("fix", &self.fix.as_ref().map(Fix::as_str))?;
+        st.serialize_field("detail", &self.shown_detail())?;
+        st.serialize_field("fix", &self.fix.as_ref().and_then(Fix::command_text))?;
         st.end()
     }
 }
@@ -367,7 +382,8 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "fix",
         kind: FieldKind::Str,
-        doc: "a command that fixes it, for a check that is not ok; else null",
+        doc: "commands that fix it, run as they are, for a check that is not ok; else null \
+              (advice to fill in is in the detail)",
     },
 ];
 
@@ -384,22 +400,28 @@ pub fn show(emit: &mut Emit, checks: &[Check]) -> Result<()> {
 fn draw(table: &mut Table, checks: &[Check], term: &Term) {
     for check in checks {
         if !term.tty {
-            let fix = check.fix.as_ref().map(Fix::as_str).unwrap_or_default();
-            table.name_row([check.status.as_str(), check.name.as_str(), &check.detail, fix]);
+            let fix = check.fix.as_ref().and_then(Fix::command_text).unwrap_or_default();
+            table.name_row([
+                check.status.as_str(),
+                check.name.as_str(),
+                &check.shown_detail(),
+                fix,
+            ]);
             continue;
         }
         let (mark, style) = check.status.mark();
-        let detail = crate::output::table::defang_line(&check.detail);
+        let detail = crate::output::table::defang_line(&check.shown_detail());
         table.row([
             Cell::drawn(paint(term, style, mark)),
             Cell::name(check.name.as_str()),
             Cell::prose(detail),
         ]);
-        if let Some(fix) = check.fix.as_ref().filter(|_| check.status != Status::Ok) {
+        let commands = check.fix.as_ref().and_then(Fix::command_text);
+        if let Some(fix) = commands.filter(|_| check.status != Status::Ok) {
             table.row([
                 Cell::name(String::new()),
                 Cell::name(String::new()),
-                Cell::name(format!("→ {}", defang(fix.as_str()))),
+                Cell::name(format!("→ {}", defang(fix))),
             ]);
         }
     }
@@ -499,7 +521,8 @@ mod tests {
             "ssh-add <key file>",
         ] {
             let fix = Fix::rendered(Remedy::Template(template.to_owned()));
-            assert_eq!(fix.as_str(), format!("# {template}"));
+            assert_eq!(fix.command_text(), None);
+            assert_eq!(fix.advice_text().as_deref(), Some(template));
         }
         // Bug this prevents: a real host that happens to read like an example, or a word that
         // happens to read like a blank, turned into advice by guessing from the text. A command
@@ -515,14 +538,15 @@ mod tests {
         // What the error renderer marks as a template reaches doctor as advice.
         let e = Error::new(gitea_core::error::ErrorKind::NotAGitRepo);
         let fix = Fix::from_error(&e).expect("a remedy");
-        assert!(fix.as_str().starts_with("# "), "{fix}");
+        assert!(fix.command_text().is_none() && fix.advice_text().is_some(), "{fix:?}");
     }
 
     /// Bug this prevents: several fixes joined with `;` where one is advice (`# …`), so every
-    /// command after it was commented out with it and did nothing when pasted. Commands come
-    /// first, and the advice after them all, so it comments out only itself.
+    /// command after it was commented out with it and did nothing when pasted; and advice as a
+    /// trailing `# …`, which an interactive zsh does not read as a comment. `fix` holds the
+    /// commands alone; the advice goes with the detail.
     #[test]
-    fn advice_never_comments_out_a_command() {
+    fn advice_is_never_in_the_fix() {
         let fix = Fix::all([
             Fix::advice("gea config set pager VALUE"),
             Fix::shell(&["chmod", "600", "/h/hosts.toml"]),
@@ -530,12 +554,16 @@ mod tests {
             Fix::shell(&["unset", "GEA_TOKEN"]),
         ])
         .unwrap();
-        assert_eq!(
-            fix.as_str(),
-            "chmod 600 /h/hosts.toml; unset GEA_TOKEN # gea config set pager VALUE; set ca_file"
-        );
-        let only = Fix::all([Fix::advice("a"), Fix::advice("b")]).unwrap();
-        assert_eq!(only.as_str(), "# a; b");
+        assert_eq!(fix.command_text(), Some("chmod 600 /h/hosts.toml; unset GEA_TOKEN"));
+        assert_eq!(fix.advice_text().as_deref(), Some("gea config set pager VALUE; set ca_file"));
+        let check = Check::warning(CheckName::Config, "found", Some(fix));
+        let json = serde_json::to_value(&check).unwrap();
+        assert_eq!(json["fix"], "chmod 600 /h/hosts.toml; unset GEA_TOKEN");
+        assert_eq!(json["detail"], "found; to do: gea config set pager VALUE; set ca_file");
+        let only = Check::warning(CheckName::Config, "found", Fix::all([Fix::advice("a")]));
+        let json = serde_json::to_value(&only).unwrap();
+        assert!(json["fix"].is_null(), "{json}");
+        assert_eq!(json["detail"], "found; to do: a");
     }
 
     #[test]

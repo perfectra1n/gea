@@ -357,12 +357,15 @@ fn doctor_offline_sends_nothing() {
 #[test]
 fn doctor_with_no_host_says_how_to_log_in() {
     let dir = tempfile::tempdir().unwrap();
-    let out = cmd(dir.path()).args(["doctor", "--json", "name,status,fix"]).output().unwrap();
+    let out =
+        cmd(dir.path()).args(["doctor", "--json", "name,status,detail,fix"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let host = v.as_array().unwrap().iter().find(|c| c["name"] == "host").unwrap();
     assert_eq!(host["status"], "failed");
-    assert!(host["fix"].as_str().unwrap().contains("gea auth login"), "{v}");
+    // The login command names an example host to fill in: advice, with the detail, not a fix.
+    assert!(host["detail"].as_str().unwrap().contains("gea auth login"), "{v}");
+    assert!(host["fix"].is_null(), "{v}");
     let git = v.as_array().unwrap().iter().find(|c| c["name"] == "git").unwrap();
     assert_ne!(git["status"], "skipped", "{v}");
 }

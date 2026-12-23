@@ -827,7 +827,7 @@ mod tests {
         let l = local(&env, hosts, git, &GlobalOpts::default());
         let h = host(&l);
         assert_eq!(h.status, super::super::check::Status::Failed);
-        assert!(h.fix.unwrap().to_string().contains("gea auth login"));
+        assert!(h.shown_detail().contains("gea auth login"), "{}", h.shown_detail());
         assert_eq!(
             connection(&GlobalOpts::default(), &l).status,
             super::super::check::Status::Skipped
