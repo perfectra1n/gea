@@ -231,17 +231,47 @@ fn kept_name(branch: &str, n: usize) -> String {
     if n == 1 { format!("{KEPT}/{leaf}") } else { format!("{KEPT}/{leaf}@{n}") }
 }
 
+/// A tip [`set_aside`] kept before a reset, settled by the reset's outcome ([`Kept::settle`]).
+#[must_use = "settle it with the reset's outcome"]
+pub struct Kept(Option<KeptTip>);
+
+struct KeptTip {
+    name: String,
+    old: String,
+    note: String,
+}
+
+impl Kept {
+    /// After the reset: done, the note that the tip was set aside, and where; failed, the kept
+    /// ref deleted (only where it was put), since the branch still holds its commits, and the
+    /// failure returned.
+    pub fn settle<T>(self, git: &dyn GitCtx, reset: Result<T>) -> Result<T> {
+        let Some(kept) = self.0 else { return reset };
+        match reset {
+            Ok(done) => {
+                super::warn(&kept.note);
+                Ok(done)
+            }
+            Err(e) => {
+                let _ = git.try_run(&["update-ref", "-d", &kept.name, &kept.old]);
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Before `-f` moves `branch` to `tip`: when it has commits nothing else holds ([`unpushed`]),
 /// a pull request's author rebased and force-pushed, say, keep its old tip under [`KEPT`]
-/// ([`kept_name`]: the first free name, never over one there), and say so on stderr: how many,
-/// the old tip, and the `git branch` that has them back. `-f` keeps its meaning, a reset, and
-/// nothing is lost: when no name will take it, the reset is refused. Shared by `repo sync -f`
-/// and `pr checkout -f`.
-pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<()> {
+/// ([`kept_name`]: the first free name, never over one there). The reset's outcome settles it
+/// ([`Kept::settle`]): done, it is said on stderr (how many, the old tip, and the `git branch`
+/// that has them back); failed, it is dropped. `-f` keeps its meaning, a reset, and nothing is
+/// lost: when no name will take it, the reset is refused. Shared by `repo sync -f` and `pr
+/// checkout -f`.
+pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Kept> {
     let only_here = unpushed(git, branch, tip)?;
     let Some(old) = git.ref_id(&format!("refs/heads/{branch}"))?.filter(|_| !only_here.is_empty())
     else {
-        return Ok(());
+        return Ok(Kept(None));
     };
     let mut last = None;
     for n in 1..=KEEP_ATTEMPTS {
@@ -253,14 +283,14 @@ pub fn set_aside(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<()> {
         }
         match git.update_ref(&name, &old, None) {
             Ok(()) => {
-                super::warn(&defang_line(&format!(
+                let note = defang_line(&format!(
                     "set aside {} commit(s) only {branch} had ({}), its old tip {old}, as \
                      {name}; get them back with `{}`",
                     only_here.len(),
                     name_commits(&only_here),
                     git_hint(&["branch", "NAME", &old])
-                )));
-                return Ok(());
+                ));
+                return Ok(Kept(Some(KeptTip { name, old, note })));
             }
             Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
             Err(e) => last = Some(e),
@@ -432,15 +462,15 @@ mod tests {
         };
         let kept = || sh(&["for-each-ref", "--format=%(refname) %(objectname)", KEPT]);
         let first = commit_on("feature", "feature's");
-        set_aside(&git, "feature", &main).unwrap();
+        set_aside(&git, "feature", &main).unwrap().settle(&git, Ok(())).unwrap();
         sh(&["branch", "-q", "-D", "feature"]);
         let slashed = commit_on("feature/x", "feature/x's");
-        set_aside(&git, "feature/x", &main).expect("beside refs/gea/kept/feature");
+        set_aside(&git, "feature/x", &main).unwrap().settle(&git, Ok(())).unwrap();
         sh(&["branch", "-q", "-D", "feature/x"]);
         let other = commit_on("feature-2", "another branch's");
-        set_aside(&git, "feature-2", &main).unwrap();
+        set_aside(&git, "feature-2", &main).unwrap().settle(&git, Ok(())).unwrap();
         let second = commit_on("feature", "feature's, again");
-        set_aside(&git, "feature", &main).unwrap();
+        set_aside(&git, "feature", &main).unwrap().settle(&git, Ok(())).unwrap();
         assert_eq!(
             kept(),
             format!(
@@ -452,7 +482,7 @@ mod tests {
         // name, at every forced reset. Held there, they are not lost.
         let before = kept();
         sh(&["update-ref", "refs/heads/feature", &second]);
-        set_aside(&git, "feature", &main).unwrap();
+        set_aside(&git, "feature", &main).unwrap().settle(&git, Ok(())).unwrap();
         assert_eq!(kept(), before);
         // And `pr clean` says how many there are, and how to drop them.
         let said = kept_refs_note(&git).expect("four kept");

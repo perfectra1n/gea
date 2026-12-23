@@ -521,11 +521,11 @@ fn update_branch(
                 )));
             }
             // What only this branch has (an old pull request, rebased since) is kept aside.
-            support::set_aside(git, branch, &head)?;
+            let kept = support::set_aside(git, branch, &head)?;
             // `reset --hard` would replace an ignored file the head tracks without a word;
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
             let reset = Checkout::new_branch(branch).from_point(head).forced(true);
-            return support::in_the_way(git.checkout(&reset), "checkout");
+            return kept.settle(git, support::in_the_way(git.checkout(&reset), "checkout"));
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !lags {
@@ -549,7 +549,8 @@ fn update_branch(
         guard_existing_branch(git, branch, &head, index)?;
     }
     if old.is_some() && force {
-        support::set_aside(git, branch, &head)?;
+        let kept = support::set_aside(git, branch, &head)?;
+        return kept.settle(git, git.update_ref(&full, &head, old.as_deref()));
     }
     git.update_ref(&full, &head, old.as_deref())
 }
@@ -1120,6 +1121,23 @@ mod tests {
         update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect("-f resets");
         assert_eq!(kept("feature"), old, "the first set-aside stays");
         assert_eq!(kept("feature@2"), mine, "the second beside it");
+        // Bug this prevents: a tip said to be set aside, and kept, by a reset that then failed
+        // (an ignored file the head tracks in the way), so the branch had moved nowhere. The
+        // kept ref goes with the failure, and nothing is said of it.
+        let all_kept = || sh(&clone, &["for-each-ref", "--format=%(refname)", "refs/gea/kept/"]);
+        let before = all_kept();
+        sh(&server, &["checkout", "-q", "rebased"]);
+        std::fs::write(server.join("local.toml"), "theirs\n").unwrap();
+        sh(&server, &["add", "local.toml"]);
+        sh(&server, &["commit", "-q", "-m", "tracks local.toml"]);
+        sh(&server, &["update-ref", "refs/pull/42/head", "rebased"]);
+        sh(&server, &["checkout", "-q", "main"]);
+        sh(&clone, &["checkout", "-q", "feature"]);
+        sh(&clone, &["commit", "-q", "--allow-empty", "-m", "mine again"]);
+        std::fs::write(clone.join(".git/info/exclude"), "local.toml\n").unwrap();
+        std::fs::write(clone.join("local.toml"), "mine\n").unwrap();
+        update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect_err("in the way");
+        assert_eq!(all_kept(), before, "nothing kept for a reset that did not happen");
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its

@@ -195,8 +195,8 @@ fn update_elsewhere(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -
         }
         let tip = support::fetch_remote_tip(git, remote, branch, false)?
             .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
-        support::set_aside(git, branch, &tip)?;
-        return git.update_ref(&full, &tip, Some(&old));
+        let kept = support::set_aside(git, branch, &tip)?;
+        return kept.settle(git, git.update_ref(&full, &tip, Some(&old)));
     }
     git.fetch(
         &FetchSpec::new(remote)
@@ -261,11 +261,11 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
         )));
     }
     // What only this branch has is kept aside before the reset.
-    support::set_aside(git, branch, &tip)?;
+    let kept = support::set_aside(git, branch, &tip)?;
     // `--no-track`: a fork clone's branch tracks the fork; `-B` from `upstream/main` would make
     // it track the parent, and the next `git push` go there.
     let reset = Checkout::new_branch(branch).from_point(&tip).forced(true).no_track();
-    support::in_the_way(git.checkout(&reset), "checkout")?;
+    kept.settle(git, support::in_the_way(git.checkout(&reset), "checkout"))?;
     Ok(format!("Reset {branch} to {target}"))
 }
 
