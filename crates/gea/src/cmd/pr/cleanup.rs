@@ -1069,6 +1069,12 @@ mod tests {
             "/api/v1/repos/me/fork",
             Canned::json(200, fork),
         );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/up/proj",
+            Canned::json(200, r#"{"id":1,"full_name":"up/proj"}"#),
+        );
         let f =
             testing::on_fn(f, "GET", "/api/v1/repos/me/fork/pulls", |c| testing::paged(c, "[]"));
         let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", move |c| {
