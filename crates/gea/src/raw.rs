@@ -100,7 +100,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         // An operation on one repository, on a host that is only a guess, goes nowhere.
-        if crate::api::template_names_repository(op.path) {
+        if crate::api::op_names_repository(op) {
             rt.refuse_a_guessed_host(globals)?;
         }
 

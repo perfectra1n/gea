@@ -146,7 +146,7 @@ async fn execute(
     // is the only reading that does not silently discard them.
     let fields_to_query = args.input.is_some() || method == "GET" || method == "HEAD";
 
-    let (path, endpoint_query) = endpoint_path(&args.endpoint, rt, globals).await?;
+    let (path, endpoint_query) = endpoint_path(method, &args.endpoint, rt, globals).await?;
     let mut req = Request::get(path).accept(Accept::Json);
     set_method(&mut req, method)?;
 
@@ -424,6 +424,7 @@ pub(crate) fn set_method(req: &mut Request, name: &str) -> Result<()> {
 /// contribute a `?` of their own — puts the pairs where `set_query`, `has_query`, and
 /// [`encode::query_string`] all read the same one list.
 async fn endpoint_path(
+    method: &str,
     endpoint: &str,
     rt: &Runtime,
     globals: &GlobalOpts,
@@ -452,18 +453,18 @@ async fn endpoint_path(
     };
     let path = strip_api_prefix(&as_sent(path)?);
     // A repository's route on a host that is only a guess goes nowhere.
-    if names_repository(&path) {
+    if names_repository(method, &path) {
         rt.refuse_a_guessed_host(globals)?;
     }
     Ok((path, query))
 }
 
-/// Whether `path`, an API path (`/repos/o/r/issues`, `/user/starred/o/r`), is about one
-/// repository: the operation it is, matched as Gitea routes it (a literal word where the
-/// operation has one, any segment for a parameter, the most literal operation winning), has a
-/// `{repo}` parameter. A path under `/repos/OWNER/NAME` that matches no operation (a route newer
-/// than this build) is taken for one as well.
-pub(crate) fn names_repository(path: &str) -> bool {
+/// Whether `method path`, an API request (`GET /repos/o/r/issues`, `POST /orgs/acme/repos`), is
+/// about one repository: the operation it is, matched as Gitea routes it (the method, a literal
+/// word where the operation has one, any segment for a parameter, the most literal operation
+/// winning), names or makes one ([`op_names_repository`]). A path under `/repos/OWNER/NAME`
+/// that matches no operation (a route newer than this build) is taken for one as well.
+pub(crate) fn names_repository(method: &str, path: &str) -> bool {
     let segments: Vec<&str> = path
         .split(['?', '#'])
         .next()
@@ -488,13 +489,26 @@ pub(crate) fn names_repository(path: &str) -> bool {
                 }
                 literal += 1;
             }
-            Some((literal, op.path))
+            // The operation of this method first; another of the path's, where none is.
+            Some((op.method.eq_ignore_ascii_case(method), literal, op))
         })
-        .max_by_key(|(literal, _)| *literal);
+        .max_by_key(|(same, literal, _)| (*same, *literal));
     match best {
-        Some((_, template)) => template_names_repository(template),
+        Some((_, _, op)) => op_names_repository(op),
         None => segments.first() == Some(&"repos") && segments.len() >= 3,
     }
+}
+
+/// Whether the operation `op` is about one repository: its path names one
+/// ([`template_names_repository`]), or it is a write that makes one, by the body the
+/// specification gives it (`POST /orgs/{org}/repos`, `/user/repos`, `/repos/migrate`, a fork, a
+/// repository from a template): made on a guessed instance, it would be made on the wrong one.
+pub(crate) fn op_names_repository(op: &gitea_client::meta_types::OpMeta) -> bool {
+    const MAKES_A_REPOSITORY: &[&str] =
+        &["CreateRepoOption", "MigrateRepoOptions", "CreateForkOption", "GenerateRepoOption"];
+    template_names_repository(op.path)
+        || (!op.method.eq_ignore_ascii_case("GET")
+            && op.body.is_some_and(|b| MAKES_A_REPOSITORY.contains(&b.type_name)))
 }
 
 /// Whether an operation's path `template` is about one repository, by its shape: a parameter
@@ -996,12 +1010,24 @@ mod tests {
             "/user/starred/o/r",
             "/repos/o/r/a-route-newer-than-this-build",
         ] {
-            assert!(names_repository(path), "{path}");
+            assert!(names_repository("GET", path), "{path}");
         }
         for path in
             ["/user", "/repos/search", "/repos/issues/search", "/orgs/acme/repos", "/version"]
         {
-            assert!(!names_repository(path), "{path}");
+            assert!(!names_repository("GET", path), "{path}");
+        }
+        // A write that makes a repository is about it too, by the operation's body: on a guessed
+        // instance it would make it on the wrong one.
+        for path in [
+            "/orgs/acme/repos",
+            "/user/repos",
+            "/repos/migrate",
+            "/admin/users/ann/repos",
+            "/repos/o/r/forks",
+            "/repos/o/t/generate",
+        ] {
+            assert!(names_repository("POST", path), "{path}");
         }
     }
 

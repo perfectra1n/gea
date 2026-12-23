@@ -31,6 +31,9 @@ const PATHS: &[&[&str]] = &[
     &["api", "-X", "PUT", "user/starred/o/r"],
     &["api", "-X", "PUT", "teams/3/repos/o/r"],
     &["api", "repos/{owner}/{repo}/issues"],
+    // A write that makes a repository, on the instance it is sent to.
+    &["api", "-X", "POST", "orgs/acme/repos", "-f", "name=new"],
+    &["api", "-X", "POST", "repos/migrate", "-f", "clone_addr=https://x.example/o/r.git"],
     // Reads that take a typed `-R` as it is, rather than resolving it.
     &["search", "issues", "bug", "-R", "o/r"],
     &["notification", "list", "-R", "o/r"],
@@ -46,9 +49,9 @@ const PATHS: &[&[&str]] = &[
 
 /// Whether `call` (`METHOD /path`) is about one repository.
 fn names_a_repository(call: &str) -> bool {
-    let (_, path) = call.split_once(' ').expect("METHOD PATH");
+    let (method, path) = call.split_once(' ').expect("METHOD PATH");
     match path.strip_prefix("/api/v1") {
-        Some(path) => crate::api::names_repository(path),
+        Some(path) => crate::api::names_repository(method, path),
         None => path.starts_with("/o/r"),
     }
 }
