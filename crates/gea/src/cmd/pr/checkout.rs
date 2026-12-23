@@ -141,10 +141,11 @@ fn checkout(
     refuse_checked_out_elsewhere(git, &branch, index)?;
     let before = git.ref_id(&format!("refs/heads/{branch}"))?;
     update_branch(git, remote, pr, &branch, args.force, &again)?;
-    place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
+    place(rt.term(), git, (remote, slug, pr), (&branch, before.as_deref()), || {
+        say_left_behind(git, &left);
+        prune_detached(git, &stood_on, None);
+    })?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
-    say_left_behind(git, &left);
-    prune_detached(git, &stood_on, None);
     post(rt, git, args)
 }
 
@@ -257,17 +258,17 @@ fn left_behind(left: &[(String, String)]) -> Option<String> {
 
 /// Check out `branch` ([`switch_to`]), then give it its upstream and record ([`track`]): only
 /// once it is checked out, so a refused switch leaves the branch as it was configured, with
-/// only its move to undo.
+/// only its move to undo. `switched` runs as soon as the switch is done, before anything that
+/// may fail after it: what the move left behind is said whatever follows.
 fn place(
     term: &crate::output::Term,
     git: &dyn GitCtx,
-    remote: &str,
-    slug: &RepoSlug,
-    pr: &PullRequest,
-    branch: &str,
-    before: Option<&str>,
+    (remote, slug, pr): (&str, &RepoSlug, &PullRequest),
+    (branch, before): (&str, Option<&str>),
+    switched: impl FnOnce(),
 ) -> Result<()> {
     switch_to(git, branch, before)?;
+    switched();
     track(term, git, remote, slug, pr, branch)
 }
 
@@ -1242,16 +1243,40 @@ mod tests {
         let git = gitea_core::context::git::FakeGit::repo().with_in_the_way(&["local.toml"]);
         let slug = RepoSlug::new("them", "proj");
         let pr = pr("tabs", Some("them/proj"), 0);
-        let e = place(&testing_term(), &git, "origin", &slug, &pr, "tabs", Some("0ld"))
+        let e = place(&testing_term(), &git, ("origin", &slug, &pr), ("tabs", Some("0ld")), || {})
             .expect_err("refused");
         assert!(e.to_string().contains("local.toml"), "{e}");
         assert!(git.config_snapshot().is_empty(), "{:?}", git.config_snapshot());
         let fine = gitea_core::context::git::FakeGit::repo();
-        place(&testing_term(), &fine, "origin", &slug, &pr, "tabs", Some("0ld")).unwrap();
+        place(&testing_term(), &fine, ("origin", &slug, &pr), ("tabs", Some("0ld")), || {})
+            .unwrap();
         assert_eq!(
             fine.config_snapshot().get("branch.tabs.merge").map(String::as_str),
             Some("refs/heads/tabs")
         );
+    }
+
+    /// Bug this prevents: a switch that went through, whose upstream or record then failed to be
+    /// written, never saying what it left behind on the detached HEAD it moved off (nor forgetting
+    /// the record it stood on). Once the switch is done, that is said first, whatever follows.
+    #[test]
+    fn what_a_done_switch_left_behind_is_said_though_tracking_fails() {
+        let git = gitea_core::context::git::FakeGit::repo().with_refused_config("gea-pr");
+        let slug = RepoSlug::new("them", "proj");
+        let pr = pr("tabs", Some("them/proj"), 0);
+        let said = std::cell::Cell::new(false);
+        let e = place(&testing_term(), &git, ("origin", &slug, &pr), ("tabs", None), || {
+            said.set(true);
+        })
+        .expect_err("the record could not be written");
+        assert!(e.to_string().contains("could not lock config file"), "{e}");
+        assert!(said.get(), "the switch was done: what it left is said");
+        // A refused switch says nothing of the kind: nothing moved.
+        let refused = gitea_core::context::git::FakeGit::repo().with_in_the_way(&["x"]);
+        let said = std::cell::Cell::new(false);
+        place(&testing_term(), &refused, ("origin", &slug, &pr), ("tabs", None), || said.set(true))
+            .expect_err("refused");
+        assert!(!said.get());
     }
 
     fn testing_term() -> crate::output::Term {
