@@ -192,6 +192,12 @@ pub struct BodyNames {
 /// `-b/--body` and `-F/--body-file`, for an issue or a comment.
 pub const BODY: BodyNames = BodyNames { text: "-b/--body", file: "-F/--body-file", what: "body" };
 
+/// Both flags of `names` given at once.
+fn both(names: BodyNames) -> gitea_core::Error {
+    let BodyNames { text, file, what } = names;
+    usage(format!("{text} and {file} both set the {what}; use one of them"))
+}
+
 /// Text given inline or in a file (`-` reads stdin), for the commands whose flags are not
 /// [`BodyOpts`]' (`issue`'s own `-b`/`-F`, `release`'s `--notes`/`--notes-file`). The editor is
 /// the caller's, because what it is seeded with differs per command.
@@ -203,18 +209,33 @@ pub struct BodySource<'a> {
 }
 
 impl BodySource<'_> {
-    /// Refuse both flags at once, as [`BodySource::read`] does, and a file that cannot be
-    /// opened, without reading anything: for a command that reads the text only once what it is
-    /// for is checked. Standard input (`-`) is left for the read.
+    /// Refuse both flags at once, as [`BodySource::read`] does, and a file that is plainly not
+    /// readable, without opening it: for a command that reads the text only once what it is for
+    /// is checked. Standard input (`-`), a FIFO (`-F <(…)`) and a character device are left for
+    /// the read, as opening one waits for a writer or takes what it gives.
     pub fn check(&self) -> Result<()> {
-        let BodyNames { text, file, what } = self.names;
+        let file = self.names.file;
         match (self.text, self.file) {
-            (Some(_), Some(_)) => {
-                Err(usage(format!("{text} and {file} both set the {what}; use one of them")))
+            (Some(_), Some(_)) => Err(both(self.names)),
+            (None, Some(path)) if path != "-" => {
+                let refused = |why: String| usage(format!("{file} {path}: {why}"));
+                let meta = std::fs::metadata(path).map_err(|e| refused(e.to_string()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+                    let kind = meta.file_type();
+                    if kind.is_fifo() || kind.is_char_device() {
+                        return Ok(());
+                    }
+                    if meta.is_file() && meta.permissions().mode() & 0o444 == 0 {
+                        return Err(refused("it is readable by no one".to_owned()));
+                    }
+                }
+                if !meta.is_file() {
+                    return Err(refused("not a file".to_owned()));
+                }
+                Ok(())
             }
-            (None, Some(path)) if path != "-" => std::fs::File::open(path)
-                .map(drop)
-                .map_err(|e| usage(format!("{file} {path}: {e}"))),
             _ => Ok(()),
         }
     }
@@ -222,10 +243,9 @@ impl BodySource<'_> {
     /// The text, or `None` when neither flag was given. Both at once is a usage error: one of
     /// them would silently lose. The reader is a parameter so a test needs no real stdin.
     pub fn read(&self, stdin: &mut dyn Read) -> Result<Option<String>> {
-        self.check()?;
         let file = self.names.file;
         match (self.text, self.file) {
-            (Some(_), Some(_)) => Ok(None),
+            (Some(_), Some(_)) => Err(both(self.names)),
             (Some(t), None) => Ok(Some(t.to_owned())),
             (None, Some(path)) => read_flagged(file, path, stdin).map(Some),
             (None, None) => Ok(None),
@@ -241,6 +261,33 @@ impl BodySource<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `-F` naming a FIFO (`-F <(make-notes)`) opened by the check before any
+    /// request, which blocks until a writer comes, and then read nothing, the writer's text
+    /// lost to the open. The check never opens the file.
+    #[cfg(unix)]
+    #[test]
+    fn checking_a_notes_file_never_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("notes");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let path = fifo.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let names = BodyNames { text: "-n/--notes", file: "-F/--notes-file", what: "notes" };
+            let _ = tx.send(BodySource { text: None, file: Some(&path), names }.check().is_ok());
+        });
+        let checked = rx.recv_timeout(std::time::Duration::from_secs(3));
+        assert_eq!(checked, Ok(true), "the check opened the FIFO");
+        // What cannot be read is still refused, without opening it.
+        let names = BodyNames { text: "-n/--notes", file: "-F/--notes-file", what: "notes" };
+        let dir_path = dir.path().to_str().unwrap();
+        for bad in ["/nonexistent/notes.md", dir_path] {
+            let e = BodySource { text: None, file: Some(bad), names }.check().expect_err(bad);
+            assert!(e.to_string().starts_with(&format!("-F/--notes-file {bad}: ")), "{e}");
+        }
+    }
 
     /// Bug this prevents: treating the whole editor buffer as the title, or as the body. The
     /// convention is fixed — first line is the title — and it is silent when broken.
