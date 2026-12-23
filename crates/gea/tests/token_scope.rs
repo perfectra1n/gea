@@ -1911,9 +1911,11 @@ fn gea_user_on_a_host_with_no_saved_login_uses_the_jobs_token() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("password=job-token\n"));
 }
 
-/// Bug this prevents: git asking for one user's credential while `--login` or `GEA_USER` selects
-/// another answered with nothing and no word why, so git asked for a password with no hint of
-/// the conflict. It is said, where git shows a helper's stderr.
+/// Bug this prevents: git asking for one user's credential while `--login` selects another
+/// answered with nothing and no word why, so git asked for a password with no hint of the
+/// conflict: it is said, where git shows a helper's stderr. And `GEA_USER` (a preference set in
+/// a shell for every command) refusing the saved login git names in the URL: the name git sends
+/// wins over it; only `--login` is a hard choice.
 #[test]
 fn the_credential_helper_says_when_git_names_another_user_than_the_one_selected() {
     let dir = tmp();
@@ -1921,7 +1923,6 @@ fn the_credential_helper_says_when_git_names_another_user_than_the_one_selected(
                  active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
                  [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
     write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
-    // Named as the variable that answered.
     for var in ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"] {
         let out = cmd(dir.path())
             .env(var, "me")
@@ -1929,10 +1930,17 @@ fn the_credential_helper_says_when_git_names_another_user_than_the_one_selected(
             .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=bob\n\n")
             .output()
             .expect("runs");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-        let why = String::from_utf8_lossy(&out.stderr);
-        assert!(why.contains("bob") && why.contains(&format!("{var} selects me")), "{var}: {why}");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("password=bob-token\n"), "{var}: {said}");
     }
+    let out = cmd(dir.path())
+        .args(["--login", "me", "auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=bob\n\n")
+        .output()
+        .expect("runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("bob") && why.contains("--login selects me"), "{why}");
 }
 
 /// Bug this prevents: `repo set-default HOST/o/r` recording `base` on the first remote naming o/r

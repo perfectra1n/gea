@@ -582,15 +582,16 @@ fn wanted_login(
     match (named, choice.login.as_deref()) {
         // `git` is a login saved here ([`named_user`] refuses any other name unsaid), so naming
         // it shows nothing git was handed in the URL that hosts.toml does not hold already.
-        (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => {
-            // `--login`, or the variable that answered.
-            let by = choice.by.as_deref().unwrap_or("--login");
+        // Only `--login` is a hard choice; the environment's user (`GEA_USER`, a preference set
+        // in a shell for every command) gives way to the saved login git names.
+        (Some(git), Some(flag))
+            if !git.eq_ignore_ascii_case(flag) && choice.by.as_deref() == Some("--login") =>
+        {
             say(
                 format!(
-                    "git asks for {}'s credential on {key}, but {} selects {}; gea answers nothing \
-                     rather than push as another user",
+                    "git asks for {}'s credential on {key}, but --login selects {}; gea answers \
+                     nothing rather than push as another user",
                     crate::output::table::defang_line(git),
-                    by,
                     crate::output::table::defang_line(flag),
                 ),
                 Remedy::None,
