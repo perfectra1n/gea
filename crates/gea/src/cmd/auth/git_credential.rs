@@ -381,6 +381,9 @@ fn lookup(
         _ => return None,
     };
     let credential = common::Credential::new(token);
+    // Said only now, the host's own login answering where the environment's user was passed
+    // over; not when git named the user itself.
+    say_passed_over(choice.note.as_deref().filter(|_| named.is_none()), say);
     if mode == Mode::Dry {
         return Some((login, Some(credential)));
     }
@@ -560,8 +563,15 @@ fn unnamed_among_several(
     false
 }
 
-/// The login to answer with: the one git names (`named`), else the one `choice` selects, saying
-/// `choice`'s note. `Err` when the two disagree, said in either mode: a conflict the user set up,
+/// `note`, that the environment's user was passed over, said as the helper says everything.
+fn say_passed_over(note: Option<&str>, say: &mut dyn FnMut(String, Remedy)) {
+    if let Some(note) = note {
+        say(note.trim_start_matches("note: ").to_owned(), Remedy::None);
+    }
+}
+
+/// The login to answer with: the one git names (`named`), else the one `choice` selects. `Err`
+/// when the two disagree, said in either mode: a conflict the user set up,
 /// which git, asking for a password next, would leave unexplained.
 fn wanted_login(
     named: Option<&str>,
@@ -569,9 +579,6 @@ fn wanted_login(
     key: &gitea_core::config::HostKey,
     say: &mut dyn FnMut(String, Remedy),
 ) -> Result<Option<String>, ()> {
-    if let Some(note) = &choice.note {
-        say(note.trim_start_matches("note: ").to_owned(), Remedy::None);
-    }
     match (named, choice.login.as_deref()) {
         (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => {
             // `--login`, or the variable that answered.

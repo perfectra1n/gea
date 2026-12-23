@@ -2024,3 +2024,34 @@ fn a_pin_with_a_host_agrees_with_host_and_its_scheme() {
     let (ok, said) = pin(&["repo", "set-default", &format!("https://{b}/o/r")]);
     assert!(!ok && said.contains("plain http"), "{said}");
 }
+
+/// Bug this prevents: the credential helper saying `GEA_USER` was passed over when it played no
+/// part: git named the user itself, whose token answered. The note is said only when the host's
+/// own login answers in its place.
+#[test]
+fn the_helper_says_gea_user_was_passed_over_only_when_it_was() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[host_entry("127.0.0.1:9", "http://127.0.0.1:9", "me-token")],
+    );
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .env("GEA_USER", "bob")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (said, why) = get("username=me\n");
+    assert!(said.contains("password=me-token\n"), "{said}");
+    assert!(!why.contains("GEA_USER"), "{why}");
+    let (said, why) = get("");
+    assert!(said.contains("password=me-token\n"), "{said}");
+    assert!(why.contains("GEA_USER"), "{why}");
+}
