@@ -1964,6 +1964,11 @@ fn a_saved_host_that_moved_to_https_takes_its_git_entries_along() {
     assert_eq!(git(&["--get-all", &format!("credential.http://localhost:{port}.helper")]), "");
     let moved = git(&["--get-all", &format!("credential.https://localhost:{port}.helper")]);
     assert!(moved.contains("auth git-credential"), "{moved}\n{stderr}");
+    // Bug this prevents: git given gea's helper for the https address, but not the CA and
+    // client certificate it needs to reach it at all.
+    let ssl = git(&["--get-regexp", r"^http\..*\.ssl"]);
+    assert!(ssl.contains(&format!("https://localhost:{port}/.sslcainfo")), "{ssl}\n{stderr}");
+    assert!(ssl.contains("ca.pem") && ssl.contains("both.pem"), "{ssl}");
 }
 
 /// Bug this prevents: gea's helper for a saved host that moved to https set in a file

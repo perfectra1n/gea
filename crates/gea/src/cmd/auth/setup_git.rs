@@ -679,7 +679,9 @@ pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
 /// Move git's entries for the saved instance `entry` from `from`, the address it moved from
 /// (`auth login` finding it moved to https), to its address now: in each of the files
 /// `setup-git` writes (the global one, this checkout's) where gea's helper is set for `from`,
-/// the `credential.<from>` section is renamed (`useHttpPath` included). gea's helper for `from` set anywhere else (the system's file, a file
+/// the `credential.<from>` section is renamed (`useHttpPath` included), and the TLS settings
+/// git needs for the new address (`http.<root>.sslCAInfo`, `sslCert`, `sslKey`) are set, as
+/// `setup-git` sets them. gea's helper for `from` set anywhere else (the system's file, a file
 /// one of them includes, git's command line) is left, with the command that sets the new
 /// address up. Everything is said on stderr.
 pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
@@ -735,7 +737,22 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
             continue;
         }
         moved.extend(here);
-        support::warn(&format!("note: moved {what}"));
+        // The CA and client certificate git needs to reach the new address, as `plan` sets them.
+        let tls = GitTls::for_settings(&entry.settings, Insecure::Verify);
+        let set: Vec<(String, String)> = InstanceRoot::from_instance_url(to)
+            .map(|root| tls.settings_for(&root, true))
+            .unwrap_or_default();
+        let mut written = Vec::new();
+        for (k, v) in &set {
+            if git.try_run(&["config", flag, k, v]).is_ok_and(|out| out.ok) {
+                written.push(k.clone());
+            }
+        }
+        let tls_said = match written.is_empty() {
+            true => String::new(),
+            false => format!(", and set {} for it", written.join(", ")),
+        };
+        support::warn(&format!("note: moved {what}{tls_said}"));
     }
     for (scope, origin) in found.iter().filter(|f| !moved.contains(f)) {
         support::warn(&format!(
