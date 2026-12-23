@@ -109,9 +109,11 @@ pub async fn list_from(
 }
 
 /// Where the checkout is, when it is the repository's checkout at all; `None` outside one, or
-/// when `-R`/`$GEA_REPO` named a repository the checkout's branch says nothing about.
+/// when `-R`/`$GEA_REPO` named a repository the checkout's branch says nothing about. Whether
+/// the checkout matters is decided first, so git that cannot find a repository here fails only
+/// a command that would read it.
 async fn here(rt: &Runtime, ctx: &gitea_core::context::RepoContext) -> Result<Option<Here>> {
-    if rt.git().git_dir()?.is_none() || !resolve::checkout_is_of(rt, ctx).await {
+    if !resolve::checkout_is_of(rt, ctx).await || rt.git().git_dir()?.is_none() {
         return Ok(None);
     }
     resolve::here(rt.git(), INSTEAD).map(Some)
@@ -288,6 +290,26 @@ mod tests {
 
     fn rev(s: &str) -> LocalRev {
         s.parse().unwrap()
+    }
+
+    /// Bug this prevents: `commit list --host H -R o/r` failing where git cannot even find the
+    /// repository here (a directory git refuses as another user's), though the checkout was
+    /// never going to be read for a repository named with `-R`. Whether the checkout matters is
+    /// decided first; git is asked only then.
+    #[test]
+    fn a_named_repository_needs_no_git_here() {
+        let fake = Arc::new(on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/commits",
+            Canned::json(200, "[]"),
+        ));
+        let (result, _) = testing::run_captured(
+            &["commit", "list", "--host", "forge.test", "-R", "o/r", "--json", "sha"],
+            Arc::clone(&fake),
+            || FakeGit::repo().with_failing_git_dir(),
+        );
+        result.expect("listed without asking git");
     }
 
     /// `run list --commit HEAD` in a checkout: the commit on screen, asked of git, no request.
