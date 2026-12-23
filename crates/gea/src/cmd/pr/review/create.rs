@@ -377,7 +377,10 @@ async fn send(
                     draft.id, found.pr.number
                 )));
             }
-            let pinned = named.as_deref().unwrap_or(&draft.commit_id);
+            // The commit actually sent: --commit's, the draft's own, or the head read at the
+            // start (or an editor review's).
+            let pinned =
+                named.as_deref().or(kept.as_deref()).or(head.as_deref()).unwrap_or_default();
             if let Some(named) = &named {
                 asks.extend(moved_commit_question(draft, named, found));
             }
@@ -772,10 +775,12 @@ async fn head_now((api, found): (&Api, &common::Found), state: RefState) -> Resu
         RefState::Follows => reported_head_now(api, found).await,
         RefState::Unchecked => return Ok(None),
     };
+    // Only a read that may succeed another time, or a ref gone meanwhile, leaves the head
+    // unknown; any other failure (authentication, a refusal) is the error it is.
     let why = match read {
         Ok(Some(now)) => return Ok(Some(now)),
-        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-        Err(e) => e.to_string(),
+        Err(e) if e.kind().is_transient() || e.answered_not_found() => e.to_string(),
+        Err(e) => return Err(e),
         Ok(None) => "it is no longer there".to_owned(),
     };
     support::aside(&defang_line(&format!(
@@ -3700,6 +3705,61 @@ mod tests {
             testing::calls(&fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head").len(),
             2
         );
+    }
+
+    /// Bug this prevents: a draft with no commit of its own (pinned to the head the review sends)
+    /// went unchecked, its pin taken as the draft's empty commit: the commit actually sent is
+    /// what the comments are compared with.
+    #[test]
+    fn a_draft_without_a_commit_is_compared_by_the_commit_sent() {
+        let mine =
+            r#"[{"id":7,"state":"PENDING","body":"b","comments_count":1,"user":{"login":"me"}}]"#;
+        let fake = ref_moving_fake(
+            |i| pull_ref(if i < 1 { "abc" } else { "n3w" }),
+            Canned::json(200, r#"{"login":"me"}"#),
+            mine,
+        );
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("n3w"), "{e}");
+    }
+
+    /// Bug this prevents: a re-read of the head refused for authentication (401) turned into a
+    /// question about an unknown head, hiding the real failure. Only a transient or not-found
+    /// read becomes the question; this one is the error it is.
+    #[test]
+    fn an_auth_failure_reading_the_head_again_is_an_error() {
+        let mine = r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"abc","comments_count":1,"user":{"login":"me"}}]"#;
+        let denied = |i: usize| match i {
+            0 => pull_ref("abc"),
+            _ => Canned::json(401, r#"{"message":"token is required"}"#),
+        };
+        let fake = ref_moving_fake(denied, Canned::json(200, r#"{"login":"me"}"#), mine);
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_ne!(e.exit_code(), 2, "{e}");
+        assert!(!e.to_string().contains("could not be read again"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
