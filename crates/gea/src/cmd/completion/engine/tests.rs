@@ -1007,6 +1007,10 @@ fn fish_is_not_offered_a_leading_tilde() {
         assert_eq!(for_shell(shell, "~", true).as_deref(), Some("~"), "{shell:?}");
     }
     // A non-ASCII name needs no quoting in PowerShell, so a path from home with one stays bare.
+    // PowerShell globs `*?[]` in a bare word: such a path is left out, like one with a space.
+    for glob in ["~/a*b/", "~/a?b/", "~/a[1]/"] {
+        assert_eq!(for_shell(Shell::PowerShell, glob, true), None, "{glob}");
+    }
     let umlaut = "~/Dokumente/größe/";
     assert_eq!(for_shell(Shell::PowerShell, umlaut, true).as_deref(), Some(umlaut));
     // PowerShell expands a bare `~/…` for a native command, never a quoted one: the `~` and

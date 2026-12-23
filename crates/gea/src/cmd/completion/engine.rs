@@ -360,11 +360,12 @@ fn splits_or_expands(value: &str) -> bool {
 
 /// Whether PowerShell reads `c` in a bare word as anything but itself: whitespace, a quote of
 /// any kind it takes for one, a variable or splat, an array's `,`, a subexpression, a statement's
-/// end, a pipe or redirect, a comment, or its escape. Letters of any script are themselves.
+/// end, a pipe or redirect, a comment, its escape, or a wildcard (`*?[]`, which it globs in a
+/// bare argument). Letters of any script are themselves.
 fn powershell_special(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
-        || "'\"`$@,;(){}|&<>#".contains(c)
+        || "'\"`$@,;(){}|&<>#*?[]".contains(c)
         || ('\u{2018}'..='\u{201E}').contains(&c)
 }
 
