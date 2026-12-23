@@ -1047,6 +1047,11 @@ impl Hosts {
             if let toml::Value::Array(hosts) = hosts {
                 hosts.push(toml::Value::Table(host));
             }
+            // This run's active host, when it is the one brought back: a login racing a logout
+            // leaves an active host, as the login meant to.
+            if self.data.active.as_ref() == Some(key) {
+                merged.insert("active".to_owned(), toml::Value::String(key.to_string()));
+            }
         }
     }
 
@@ -3148,12 +3153,15 @@ kind = "pat"
         let mut h = Hosts::load_at(&path).unwrap();
         // Another gea logs the host out entirely.
         std::fs::write(&path, "").unwrap();
+        h.set_active(&a).unwrap();
         h.logged_in(&a, "ada");
         h.add_login(&a, "ada", Some("new".into()), vec![], None).unwrap();
         h.save().unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("a.example") && saved.contains("new"), "{saved}");
         assert!(!saved.contains("bob"), "a removed login came back:\n{saved}");
+        // The host it is active on is active again: a login racing a logout leaves one.
+        assert!(saved.contains("active = \"a.example\""), "{saved}");
     }
 
     /// Bug this prevents: a login made while another gea saved something under the same login
