@@ -15,7 +15,7 @@ use gitea_core::context::git::FakeGit;
 use gitea_core::error::ErrorKind;
 
 use super::{all_cases, transport};
-use crate::cmd::support::testing::run_argv;
+use crate::cmd::support::testing::run_argv_withholding;
 use crate::runtime::testing as seam;
 
 /// A checkout that is on either instance.
@@ -57,13 +57,24 @@ fn names_a_repository(call: &str) -> bool {
 }
 
 /// What `argv` asked for in a tied checkout, and how it ended: as a dry run, which asks what it
-/// would read and withholds every write, so nothing here writes.
+/// would read and withholds every write, so nothing here writes. The writes it withheld are
+/// among what it asked for: one sent to a guessed instance is as wrong as a read.
 fn asked(argv: &[&str], reads: &[(&str, &str)]) -> (Vec<String>, gitea_core::Result<()>) {
     seam::tie();
     let fake = Arc::new(transport(reads));
     let argv = [argv, &["--dry-run"]].concat();
-    let result = run_argv(&argv, fake.clone(), tied);
-    let calls = fake.calls().into_iter().map(|c| format!("{} {}", c.method, c.path)).collect();
+    let (result, withheld) = run_argv_withholding(&argv, fake.clone(), tied);
+    let mut calls: Vec<String> =
+        fake.calls().into_iter().map(|c| format!("{} {}", c.method, c.path)).collect();
+    for entry in withheld {
+        if let gitea_core::dry_run::Withheld::Request(r) = entry {
+            // The path of `https://forge.test/api/v1/…`, its query left out.
+            let path = r.url.split_once("://").map_or(r.url.as_str(), |(_, rest)| rest);
+            let path = path.find('/').map_or("/", |i| &path[i..]);
+            let path = path.split(['?', '#']).next().unwrap_or_default();
+            calls.push(format!("{} {path}", r.method));
+        }
+    }
     (calls, result)
 }
 
@@ -72,9 +83,15 @@ fn asked(argv: &[&str], reads: &[(&str, &str)]) -> (Vec<String>, gitea_core::Res
 /// the repository is: `repo delete o/r` deleted the other instance's namesake.
 #[test]
 fn no_command_asks_a_guessed_instance_for_a_repository() {
+    // These act on a repository the active instance's own answer names (a stopwatch it is
+    // running), which is that instance's, not a guess.
+    const ITS_OWN: &[&str] = &["stopwatch stop", "stopwatch cancel --yes"];
     let mut wrong = Vec::new();
     for case in all_cases() {
         let said = case.argv.join(" ");
+        if ITS_OWN.contains(&said.as_str()) {
+            continue;
+        }
         let (calls, _) = asked(case.argv, case.reads);
         if calls.iter().any(|c| names_a_repository(c)) {
             wrong.push(format!("{said}: {calls:?}"));

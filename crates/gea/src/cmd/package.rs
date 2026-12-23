@@ -604,6 +604,9 @@ pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
 }
 
 async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) -> Result<()> {
+    // The repository linked to is named without a host: in a checkout whose remote could be on
+    // either of two saved instances, the active one is a guess.
+    rt.certain_host(globals, None)?;
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let repo = link_target(&owner, &args.repo)?;
     let reach = support::Reach::of(globals);

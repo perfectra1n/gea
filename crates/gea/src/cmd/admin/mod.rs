@@ -78,6 +78,16 @@ pub enum Cmd {
 }
 
 impl Cmd {
+    /// Whether this writes a repository it names by owner and name alone: `repo create`, and
+    /// `adopt` / `adopt delete`.
+    fn names_a_repository(&self) -> bool {
+        matches!(
+            self,
+            Self::Repo(repo::Cmd::Create(_))
+                | Self::Adopt(adopt::Cmd::Adopt(_) | adopt::Cmd::Delete(_))
+        )
+    }
+
     /// What this command's `--json` selects from.
     fn fields(&self) -> FieldTable {
         match self {
@@ -120,6 +130,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         // Deliberately never `rt.repo(globals)`: administering an instance is not something you
         // do from inside one of its clones.
         let rt = Runtime::new(globals)?;
+        // A repository made, adopted or deleted by its name alone, in a checkout whose remote
+        // could be on either of two saved instances, would be made on whichever is active:
+        // refused until `--host` says which.
+        if args.command.names_a_repository() {
+            rt.refuse_a_guessed_host(globals)?;
+        }
         let api = crate::cmd::support::api(&rt);
         let host = rt.client().host().to_owned();
         let settings = rt.client().settings_url();

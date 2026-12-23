@@ -148,7 +148,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         Cmd::Migrate(a) => {
             let target = migrate::validate(a)?;
-            in_runtime(globals, emit, async |rt, out| migrate::run(rt, a, &target, out).await)
+            in_runtime(globals, emit, async |rt, out| {
+                migrate::run(rt, globals, a, &target, out).await
+            })
         }
         Cmd::View(a) => {
             in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)
