@@ -1093,8 +1093,9 @@ mod tests {
         use crate::cmd::run_ref::RunRef;
         use crate::cmd::support::testing;
 
+        // `:pass` and `pass@`, the secret's own edges: a refusal may say "password".
         let quiet = |shown: &str, what: &str| {
-            assert!(!shown.contains("pass"), "{what}: {shown}");
+            assert!(!shown.contains(":pass") && !shown.contains("pass@"), "{what}: {shown}");
         };
         let check = |e: &gitea_core::Error, what: &str| {
             quiet(&e.to_string(), what);
@@ -1104,21 +1105,28 @@ mod tests {
             );
             quiet(&crate::exit::error_json(e).to_string(), what);
         };
+        // A selector with a userinfo is refused as it is parsed, unquoted.
         for argv in [
             &["pr", "view", "https://user:pass@other.test/o/r/pulls/1"][..],
             &["pr", "view", "//user:pass@other.test/o/r/pulls/1"][..],
-            &["pr", "view", "1", "-R", "https://user:pass@other.test/o/r"][..],
             &["ci", "status", "https://user:pass@other.test/o/r/pulls/1"][..],
         ] {
-            let fake = Arc::new(testing::transport());
-            let e = testing::run_argv(argv, fake, testing::checkout).expect_err("another instance");
+            let words: Vec<std::ffi::OsString> =
+                std::iter::once("gea").chain(argv.iter().copied()).map(Into::into).collect();
+            let Err(crate::exit::Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{argv:?} was not refused as it was parsed");
+            };
             check(&e, &argv.join(" "));
         }
+        // A repository URL's credentials are dropped, and its instance checked.
+        let argv = &["pr", "view", "1", "-R", "https://user:pass@other.test/o/r"][..];
+        let fake = Arc::new(testing::transport());
+        let e = testing::run_argv(argv, fake, testing::checkout).expect_err("another instance");
+        check(&e, &argv.join(" "));
 
         let url = "https://user:pass@forge.test/o/r/pulls/1";
-        let selector: PrSelector = url.parse().expect("a URL selector");
-        quiet(&selector.to_string(), url);
-        quiet(&format!("{selector:?}"), url);
+        let refused = url.parse::<PrSelector>().expect_err("a URL with a userinfo");
+        quiet(&refused.to_string(), url);
         let repo: RepoArg = "https://user:pass@h/o/r".parse().expect("a repository");
         quiet(&repo.to_string(), "repo");
         quiet(&format!("{repo:?}"), "repo");

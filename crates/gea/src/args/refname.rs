@@ -122,6 +122,13 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     }
     // The branch after an OWNER/REPO: is held to a plain head's checks: an address there is
     // refused, and named masked.
+    if gitea_core::types::holds_unreadable_url(name) {
+        return Err(Refusal::new(
+            "that value is not a branch: what follows the first `:` holds an address with an \
+             '@', which may hide a password; --head takes BRANCH, OWNER:BRANCH or \
+             OWNER/REPO:BRANCH",
+        ));
+    }
     if gitea_core::types::written_as_address(name)
         || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(name))
     {
@@ -163,12 +170,12 @@ mod tests {
     use super::*;
 
     /// The branch after OWNER/REPO: quoted in the punctuation a URL was pasted with is an
-    /// address, refused with its password masked.
+    /// address with an `@`, refused unquoted.
     #[test]
     fn a_wrapped_url_after_the_repository_is_refused_masked() {
         for raw in ["o/r:<https://a:s3cret@h.example/x>", "o/r:(//a:s3cret@h/x)"] {
             let e = head_branch(raw).unwrap_err().to_string();
-            assert!(e.contains("is an address") && !e.contains("s3cret"), "{raw}: {e}");
+            assert!(e.contains("holds an address") && !e.contains("s3cret"), "{raw}: {e}");
         }
     }
 

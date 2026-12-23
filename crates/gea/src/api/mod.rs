@@ -493,6 +493,13 @@ fn refuse_a_url(endpoint: &str) -> Result<()> {
     if !gitea_core::types::written_as_address(path) {
         return Ok(());
     }
+    // An address with an `@` after its `://` is refused unquoted: what it hides cannot be told.
+    if gitea_core::types::holds_unreadable_url(path) {
+        return Err(usage(
+            "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
+             takes a path on the instance, such as `gea api user`; pick the instance with --host",
+        ));
+    }
     Err(usage(format!(
         "{:?} is a URL, and `gea api` takes a path on the instance, such as `gea api user` or \
          `gea api repos/{{owner}}/{{repo}}`; pick the instance with --host",
@@ -757,10 +764,14 @@ mod tests {
             "<https://user:pass@forge.test/api/v1/user>",
             "(https://user:pass@h/user)",
             "\"//user:pass@h/user\"",
+            "https://user:my p/ss@forge.test/api/v1/user",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");
-            assert!(!e.to_string().contains("pass@"), "{url}: {e}");
+            assert!(
+                !e.to_string().contains("pass@") && !e.to_string().contains("user:"),
+                "{url}: {e}"
+            );
             assert!(e.to_string().contains("--host"), "{url}: {e}");
         }
         // A query may carry a URL as a value; the path is what must not be one.

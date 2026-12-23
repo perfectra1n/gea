@@ -128,17 +128,27 @@ fn credentials(raw: &str, how: Sureness) -> bool {
     })
 }
 
-/// Whether `raw`, read without the punctuation around it, is written as a URL, or holds a URL
-/// with a userinfo anywhere (`x=https://a:b@h/o`), or one that cannot be read
-/// ([`url_readings`]): what an argument parser refuses rather than keep as a name and send.
+/// Whether `raw`, read without the punctuation around it, is written as a URL, or holds an
+/// address with an `@` after its `://` anywhere ([`holds_unreadable_url`]): what an argument
+/// parser refuses rather than keep as a name and send.
 pub fn written_as_address(raw: &str) -> bool {
-    written_as_url(unwrapped(raw)) || url_readings(raw).iter().any(|r| *r != UrlReading::Plain)
+    written_as_url(unwrapped(raw)) || holds_unreadable_url(raw)
 }
 
-/// Whether `raw` holds a URL that cannot be read safely ([`UrlReading::Unreadable`]): one a
-/// refusal does not quote, since no masking can tell where what it hides ends.
+/// Whether `raw` holds an address with an `@` after its `://` (or after a leading `//`),
+/// anywhere: one an argument parser refuses, and does not quote. Blunt on purpose: such an
+/// address may hide a password in more shapes than any reading tells apart (a space, a `/`, a
+/// `#` in it; a port-like start), so no reading decides, and no masking need be sure.
 pub fn holds_unreadable_url(raw: &str) -> bool {
-    url_readings(raw).contains(&UrlReading::Unreadable)
+    let inner = unwrapped(raw);
+    let after = match raw.find("://") {
+        Some(i) => &raw[i + 3..],
+        None => match inner.strip_prefix("//") {
+            Some(rest) => rest,
+            None => return false,
+        },
+    };
+    after.contains('@')
 }
 
 /// How one `scheme://…` URL in some text reads, as a browser or a server reads it.
@@ -816,13 +826,14 @@ mod tests {
         }
         assert!(!written_as_address("Mirror to https://github.com/acme/x"));
         assert!(written_as_address("https://forge.test/o/r"));
-        // A password holding a `/`, `?` or `#` makes a URL no parser reads, which is refused.
-        for slashed in ["x=https://a:p/ss@h.example/o", "x=https://a:p?ss@h.example/o"] {
-            assert!(written_as_address(slashed), "{slashed}");
+        // Any `@` after a `://` is refused, bluntly, an `@` in a path included.
+        for at in [
+            "x=https://a:p/ss@h.example/o",
+            "x=https://a:p?ss@h.example/o",
+            "Mirror to https://h.example:3000/o/@x",
+        ] {
+            assert!(written_as_address(at), "{at}");
         }
-        // An `@` in a path is no userinfo, a dotted name after it (a scoped package) included.
-        assert!(!written_as_address("Mirror to https://h.example:3000/o/@x"));
-        assert!(!written_as_address("Publish to https://npm.example:4873/@acme.io/widgets"));
     }
 
     /// A URL in a value is read as a browser or a server reads it (WHATWG, the `url` crate):
@@ -882,9 +893,32 @@ mod tests {
             ("Check http:// links/docs and ping @ops", vec![Plain]),
         ] {
             assert_eq!(url_readings(text), want, "{text}");
-            let address = written_as_url(unwrapped(text)) || want.iter().any(|r| *r != Plain);
-            assert_eq!(written_as_address(text), address, "{text}");
         }
+    }
+
+    /// The refusal of every argument parser is blunt: a `://` (or a leading `//`) and an `@`
+    /// anywhere after it, whatever a reading makes of it, is an address that may hide a
+    /// password.
+    #[test]
+    fn an_at_anywhere_after_a_scheme_is_an_address() {
+        for unsafe_ in [
+            "https://ada:my p/ss@forge.test/o/r",
+            "x=https://ada:2024#Winter@forge.test/o/r",
+            "Publish to https://npm.example:4873/@acme.io/widgets",
+            "Check http:// links and ping @ops",
+            "//ada:s3cret@forge.test/o/r",
+            "(//a:b@h/o)",
+            "https://git@github.com/acme/x",
+        ] {
+            assert!(holds_unreadable_url(unsafe_), "{unsafe_}");
+            assert!(written_as_address(unsafe_), "{unsafe_}");
+        }
+        for fine in
+            ["Mirror to https://github.com/acme/x", "Publish: @acme/widgets", "a:b@c/d", "x@y"]
+        {
+            assert!(!holds_unreadable_url(fine), "{fine}");
+        }
+        assert!(written_as_address("https://forge.test/o/r"));
     }
 
     /// Text around and inside an address, with multi-byte characters at every boundary, for

@@ -124,6 +124,41 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: an address with an `@` after its `://` that a finer reading took for
+    /// no userinfo (`https://ada:2024#Winter@…`, a fragment to a parser) or quoted in part. Any
+    /// value with a `://` (or starting `//`) and an `@` after it is refused by every argument
+    /// parser, unquoted, a pull request URL with a userinfo included.
+    #[test]
+    fn every_parser_refuses_an_address_with_an_at_unquoted() {
+        for text in [
+            "https://ada:my p/ss@forge.test/o/r",
+            "x=https://ada:2024#Winter@forge.test/o/r",
+            "https://ada:s3cret@forge.test/o/r/pulls/1",
+            "//ada:s3cret@forge.test/o/r/pulls/1",
+            "https://forge.test/o/r/pulls/1#issuecomment-2@x",
+        ] {
+            let said = [
+                ("pr", text.parse::<super::PrSelector>().err().map(|e| e.to_string())),
+                ("ci", text.parse::<crate::cmd::ci::target::Target>().err().map(|e| e.to_string())),
+                ("browse", text.parse::<crate::cmd::browse::Target>().err().map(|e| e.to_string())),
+                ("--head", super::refname::head_branch(text).err().map(|e| e.to_string())),
+                (
+                    "workflow file",
+                    crate::cmd::workflow::workflow_file_arg(text).err().map(|e| e.to_string()),
+                ),
+                (
+                    "comment",
+                    crate::cmd::pr::threads::CommentRef::parse(text).err().map(|e| e.to_string()),
+                ),
+            ];
+            for (parser, e) in said {
+                let e = e.unwrap_or_else(|| panic!("{parser} took {text:?}"));
+                assert!(e.contains("it holds an address with an '@'"), "{parser} {text}: {e}");
+                assert!(!e.contains("forge.test"), "{parser} {text}: {e}");
+            }
+        }
+    }
+
     /// Bug this prevents: a multi-byte character just before a `://` in an argument
     /// (`\u{201c}https://…`) panicking the parser that read it. Every parser that reads an
     /// argument as a possible address takes every text without a panic.

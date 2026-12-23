@@ -415,6 +415,14 @@ impl CommentRef {
     /// `123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative, `//host/…`).
     /// Not `#123`: `#` marks a pull request number, and a comment is named by its id.
     pub fn parse(raw: &str) -> Result<Self> {
+        // An address with an `@` after its `://` is refused unquoted: what it hides cannot be
+        // told.
+        if gitea_core::types::holds_unreadable_url(raw) {
+            return Err(support::usage(
+                "that value is not a comment: it holds an address with an '@', which may hide a \
+                 password; pass the comment's id, or its URL without one",
+            ));
+        }
         // Read without the punctuation it may be quoted in (`<https://…>`).
         if written_as_address(raw) {
             let url = unwrapped(raw);
@@ -838,8 +846,12 @@ mod tests {
         ] {
             let e = CommentRef::parse(bad).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{bad}: {e}");
-            assert!(!e.to_string().contains("pass"), "{bad}: {e}");
-            assert!(e.to_string().contains("<redacted>@h/o/r"), "{bad}: {e}");
+            assert!(!e.to_string().contains(":pass"), "{bad}: {e}");
+            // A URL with an `@` after its `://` is not quoted at all; one without a scheme,
+            // masked.
+            let said = e.to_string();
+            let unquoted = said.contains("holds an address with an '@'") && !said.contains("h/o/r");
+            assert!(unquoted || said.contains("<redacted>@h/o/r"), "{bad}: {e}");
         }
     }
 

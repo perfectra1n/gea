@@ -1731,6 +1731,9 @@ mod tests {
         // A display name with an `@` and a `//` in it is compared with the repository's names
         // first (see below): the parser takes it.
         assert!(workflow_arg("Lint //forge.test/o?code=style@acme.io").is_ok());
+        // One written as a URL is refused as it is parsed, unquoted when it holds an `@`.
+        let e = workflow_arg("https://ada:my p/ss@forge.test/o/r").unwrap_err().to_string();
+        assert!(e.contains("holds an address with an '@'") && !e.contains("forge.test"), "{e}");
         let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
         for argv in [
             &["workflow", "view", url][..],
@@ -1833,6 +1836,7 @@ mod tests {
         assert_eq!(workflow_arg(named).unwrap(), named);
         assert_eq!(resolve_file(&api, &slug, named, None).await.unwrap().name, "mirror.yml");
         for blunt in [
+            "x=https://ada:2024#Winter@forge.test/o/r",
             "Mirror to https://ada:2024#Winter@forge.test/o/r",
             "Mirror to https://ada:2024 Winter@forge.test/o/r",
             "Mirror to ssh://ghp_s3cret0123@github.com/acme/x",

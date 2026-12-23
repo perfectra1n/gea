@@ -104,6 +104,15 @@ impl FromStr for Target {
         // them: a number that is none, or an address naming no pull request, is refused there.
         // A pull request's path without its host (`/o/r/pulls/42`) too, as `gea pr` takes it.
         // A URL that is no pull request's (a commit's, a run's) is none of the forms gea ci takes.
+        // An address with an `@` after its `://` is refused unquoted: what it hides cannot be
+        // told.
+        if gitea_core::types::holds_unreadable_url(s) {
+            return Err(Refusal::new(
+                "that value is not a target gea ci takes: it holds an address with an '@', which \
+                 may hide a password; pass a pull request (its number or URL), a branch, or a \
+                 commit SHA",
+            ));
+        }
         // A URL quoted in the punctuation it was pasted with is read as the URL inside.
         let pr_url = PrSelector::parse_url(s)
             .or_else(|| PrSelector::parse_url(gitea_core::types::unwrapped(s)))

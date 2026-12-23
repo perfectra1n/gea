@@ -209,6 +209,15 @@ impl FromStr for Target {
                 "an empty target names nothing; pass a number, a commit id or a path, or none",
             ));
         }
+        // An address with an `@` after its `://` is refused unquoted: what it hides cannot be
+        // told.
+        if gitea_core::types::holds_unreadable_url(s) {
+            return Err(Refusal::new(
+                "that value is not a page of this repository: it holds an address with an '@', \
+                 which may hide a password; open it as it is, or name a number, a commit id or a \
+                 path",
+            ));
+        }
         // An address is already a page: read as a path in the repository, it would be printed
         // inside another one, password and all. Named masked.
         if gitea_core::types::written_as_address(s) {
