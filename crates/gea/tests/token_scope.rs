@@ -1915,6 +1915,25 @@ fn a_pin_set_outside_the_checkout_is_said_to_still_apply() {
     assert!(said.contains("remote.upstream.gea-resolved"), "{said}");
 }
 
+/// Bug this prevents: `auth status` with `GEA_USER` naming no login on several hosts saying
+/// the same note once per host. It is said once, naming every host where it is no login.
+#[test]
+fn auth_status_says_the_environment_users_note_once() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[
+            host_entry("127.0.0.1:9", "http://127.0.0.1:9", "t"),
+            host_entry("127.0.0.1:8", "http://127.0.0.1:8", "t"),
+        ],
+    );
+    let out = cmd(dir.path()).env("GEA_USER", "nobody").args(["auth", "status"]).output().unwrap();
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(why.matches("GEA_USER names nobody").count(), 1, "{why}");
+    assert!(why.contains("127.0.0.1:9") && why.contains("127.0.0.1:8"), "{why}");
+}
+
 /// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the
 /// environment (no saved login at all) failing every command as an unknown login, where the
 /// job's token was the answer. The variable selects among saved logins; with none, the

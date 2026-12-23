@@ -233,8 +233,23 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // it records which store actually answered, and `take_warnings` drains onto stderr — both are
     // order-sensitive, and neither touches the network, so there is nothing here to overlap.
     let mut pending: Vec<Pending> = Vec::new();
+    let mut passed_over: Vec<String> = Vec::new();
     for key in &selected {
+        // `GEA_USER` naming no login on the host: gathered, and said once for every such host.
+        if globals.login_for(common::env(), &setup.hosts, key).note.is_some() {
+            passed_over.push(key.to_string());
+        }
         pending.extend(plan_host(&mut setup, key, globals));
+    }
+    if let Some((user, var)) =
+        gitea_core::config::env_user(common::env()).map(|v| (v.value, v.name))
+        && !passed_over.is_empty()
+    {
+        crate::cmd::support::warn(&format!(
+            "note: {var} names {}, which is no login on {}; using each host's own login",
+            defang_line(&user),
+            passed_over.join(", ")
+        ));
     }
 
     // Phase 2, concurrent. This is the only part that talks to a server, and it is the one loop in
@@ -407,10 +422,6 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
     let only = globals.login.as_deref();
     // The login the environment selects for every command (`GEA_USER`), said on its row.
     let choice = globals.login_for(common::env(), &setup.hosts, key);
-    // `GEA_USER` naming no login there: passed over, and said, as every command says it.
-    if let Some(note) = &choice.note {
-        crate::cmd::support::warn(note);
-    }
     let env_pick = choice.by.filter(|b| b != "--login").zip(choice.login);
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
     // An error here — a CA file that went missing — fails this host's rows, not the others'.
