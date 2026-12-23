@@ -648,14 +648,28 @@ fn leads_to_the_routes_own_page(path: &str, at: &str) -> bool {
         .collect();
     let page: Vec<&str> = at.split('/').filter(|s| !s.is_empty()).collect();
     let owner_and_repo = route.len().min(2);
+    // The owner alone (`/o`), or the owner and the repository; compared as far as the page goes.
     owner_and_repo > 0
-        && page.len() >= owner_and_repo
+        && !page.is_empty()
         && route[..owner_and_repo].iter().zip(&page).all(|(r, p)| r.eq_ignore_ascii_case(p))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a write Gitea answered with a redirect to the owner's own page (a
+    /// repository deleted, the org's page next), behind a proxy that strips the web root, taken
+    /// for a failure: the doc says the owner alone counts, and now it does. Another owner, or a
+    /// sign-in page, still does not.
+    #[test]
+    fn a_redirect_to_the_routes_owner_alone_is_its_own_page() {
+        assert!(leads_to_the_routes_own_page("o/r/settings", "/o"));
+        assert!(leads_to_the_routes_own_page("o/r/projects/new", "/O/r/projects/3"));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/p"));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/sso/login"));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/"));
+    }
 
     /// Bug this prevents: a page of Gitea's own outside an owner's namespace (`.well-known/…`,
     /// `avatar/…`, the container registry's `v2/…`) refused in a checkout that could be on two
