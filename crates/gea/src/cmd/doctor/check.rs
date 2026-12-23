@@ -203,6 +203,13 @@ impl Fix {
         Self::command(quoted.join(" "))
     }
 
+    /// A program's command for PowerShell: a program named by a path is run with `&`, since
+    /// PowerShell reads a quoted word first on a line as a string, and every word is in
+    /// PowerShell's own single quotes where it needs quoting.
+    pub fn powershell(words: &[&str]) -> Self {
+        Self::command(powershell_line(words))
+    }
+
     /// Clear the environment variable `var` in the shell the user runs gea from: `unset VAR`,
     /// or on Windows, where that shell is PowerShell, `Remove-Item Env:VAR`.
     pub fn unset(var: &str) -> Self {
@@ -266,6 +273,29 @@ impl Fix {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+}
+
+/// `words` as one PowerShell command line; see [`Fix::powershell`].
+pub fn powershell_line(words: &[&str]) -> String {
+    let word = |w: &str| {
+        let plain =
+            !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:\\".contains(c));
+        if plain {
+            w.to_owned()
+        } else {
+            crate::cmd::completion::engine::powershell_single_quoted(w)
+        }
+    };
+    let Some((program, args)) = words.split_first() else { return String::new() };
+    let mut line = match word(program) {
+        bare if bare == *program && !program.contains(['/', '\\']) => bare,
+        quoted => format!("& {quoted}"),
+    };
+    for arg in args {
+        line.push(' ');
+        line.push_str(&word(arg));
+    }
+    line
 }
 
 impl std::fmt::Display for Fix {

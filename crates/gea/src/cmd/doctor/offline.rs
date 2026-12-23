@@ -609,18 +609,14 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
                     "{} was changed after gea wrote it; write it again with `{}` and add your \
                      lines back to bring it up to date",
                     path.display(),
-                    regenerate(program, shell, Some(t))
-                        .iter()
-                        .map(|w| gitea_core::dry_run::shell_word(w))
-                        .collect::<Vec<_>>()
-                        .join(" ")
+                    regenerate_fix(program, shell, Some(t))
                 ));
                 continue;
             }
             Some(_) => format!("{} was written by another version of gea", path.display()),
         };
         problems.push(problem);
-        let command = Fix::shell(&regenerate(program, shell, text.as_deref()));
+        let command = regenerate_fix(program, shell, text.as_deref());
         fixes.push(match shell.as_str() {
             "powershell" => command.to_file_powershell(path),
             _ => command.to_file(path),
@@ -631,6 +627,16 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
     }
     let listed: Vec<String> = files.iter().map(|(_, p, _)| p.display().to_string()).collect();
     Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
+}
+
+/// [`regenerate`] as a command for the shell the script is for: PowerShell's own quoting, with
+/// `&` for a program named by a path, for a PowerShell script; a POSIX shell's otherwise.
+fn regenerate_fix(program: &str, shell: &str, installed: Option<&str>) -> Fix {
+    let words = regenerate(program, shell, installed);
+    match shell {
+        "powershell" => Fix::powershell(&words),
+        _ => Fix::shell(&words),
+    }
 }
 
 /// `<program> completion <shell>`, with `--static` when the installed script is a static one (or
@@ -1014,6 +1020,25 @@ mod tests {
         assert_eq!(
             ps.fix.unwrap().to_string(),
             "gea completion powershell | Set-Content -Encoding utf8 'C:/gea/gea.completion.ps1'"
+        );
+        // Bug this prevents: a gea on a path with a space named in POSIX quoting, which
+        // PowerShell reads as a string, not a command to run: it is run with `&`, in
+        // PowerShell's own quoting, in the fix and in the advice for an edited script.
+        let exe = r"C:\Program Files\gea's\gea.exe";
+        let ps = completion(
+            &[("powershell".to_owned(), PathBuf::from("C:/gea/gea.completion.ps1"), old())],
+            exe,
+        );
+        assert_eq!(
+            ps.fix.unwrap().to_string(),
+            r"& 'C:\Program Files\gea''s\gea.exe' completion powershell | Set-Content -Encoding utf8 'C:/gea/gea.completion.ps1'"
+        );
+        let edited = Some("x\n# gea 0.0.1 dynamic completion\nmine\n".to_owned());
+        let ps = completion(&[("powershell".to_owned(), PathBuf::from("C:/p.ps1"), edited)], exe);
+        assert!(
+            ps.detail.contains(r"`& 'C:\Program Files\gea''s\gea.exe' completion powershell`"),
+            "{}",
+            ps.detail
         );
         // No marker: written by a gea that wrote only static scripts, regenerated as one.
         let unmarked = completion(
