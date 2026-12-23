@@ -487,14 +487,16 @@ fn as_sent(path: &str) -> Result<String> {
 /// `/api/v1`, its host and any credentials in it quoted back in the failure. It is refused
 /// before anything is sent, and quoted with its credentials masked.
 fn refuse_a_url(endpoint: &str) -> Result<()> {
-    // The whole endpoint first, its query included: a password may hold a `?`.
-    if gitea_core::types::holds_unreadable_url(endpoint) {
+    let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
+    // An endpoint written as a URL (a `//` before any `?`) is read whole, its query included,
+    // for an `@` after that `//`: a password may hold a `?`. An ordinary route's query is sent
+    // as typed and never quoted, so it is not read.
+    if path.contains("//") && gitea_core::types::holds_unreadable_url(endpoint) {
         return Err(usage(
             "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
              takes a path on the instance, such as `gea api user`; pick the instance with --host",
         ));
     }
-    let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
     // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
     // anywhere after a `://`, as every argument parser reads an address.
     if !gitea_core::types::written_as_address(path) {
@@ -778,7 +780,14 @@ mod tests {
             assert!(e.to_string().contains("--host"), "{url}: {e}");
         }
         // A query may carry a URL as a value; the path is what must not be one.
-        for path in ["user", "/user", "repos/o/r/issues?next=https://h/x"] {
+        for path in [
+            "user",
+            "/user",
+            "repos/o/r/issues?next=https://h/x",
+            // A query is sent as typed, never quoted, whatever it holds: an ordinary route's is
+            // not read for an address.
+            "repos/o/r/hooks?url=https://ci.example/x&email=ops@corp.org",
+        ] {
             refuse_a_url(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         }
     }
