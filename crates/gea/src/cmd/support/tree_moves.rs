@@ -310,7 +310,8 @@ impl Kept {
     /// After the reset: done, the note that the tip was set aside, and where. Failed, the kept
     /// ref is dropped (only where it was put) while the branch is still at the old tip, which
     /// holds the commits itself; a reset git reported as failed after the branch moved (a
-    /// `post-checkout` hook that exits 1) keeps it, and says so beside the failure.
+    /// `post-checkout` hook that exits 1) keeps it, and says so beside the failure. A dry run's
+    /// withheld reset is its own answer.
     pub fn settle<T>(self, git: &dyn GitCtx, reset: Result<T>) -> Result<T> {
         let Some(kept) = self.0 else { return reset };
         match reset {
@@ -318,6 +319,7 @@ impl Kept {
                 super::warn(&kept.note);
                 Ok(done)
             }
+            Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
             Err(e) => {
                 let full = format!("refs/heads/{}", kept.branch);
                 if git.ref_id(&full).ok().flatten().as_deref() == Some(kept.old.as_str()) {
@@ -356,7 +358,8 @@ pub fn reset_checked_out(
 /// name, never over one there). The reset's outcome settles it ([`Kept::settle`]): done, it is
 /// said on stderr (how many, the old tip, and the `git branch` that has them back); failed, it
 /// is dropped. `-f` keeps its meaning, a reset, and nothing is lost: when no name will take it,
-/// the reset is refused. Shared by `repo sync -f` and `pr checkout -f`.
+/// the reset is refused. In a dry run, the set-aside is described and the reset goes on to be
+/// previewed. Shared by `repo sync -f` and `pr checkout -f`.
 pub fn set_aside(git: &dyn GitCtx, branch: &str, old: &str, tip: &str) -> Result<Kept> {
     let only_here = unpushed(git, branch, old, tip)?;
     if only_here.is_empty() {
@@ -387,6 +390,15 @@ pub fn set_aside(git: &dyn GitCtx, branch: &str, old: &str, tip: &str) -> Result
                     git_hint(&["branch", "NAME", &old])
                 ));
                 return Ok(Kept(Some(KeptTip { branch: branch.to_owned(), name, old, note })));
+            }
+            // A dry run: described, and the reset previewed next.
+            Err(e) if gitea_core::dry_run::withheld(&e) => {
+                super::warn(&defang_line(&format!(
+                    "would set aside {} commit(s) only {branch} has ({}), its tip {old}, as {name}",
+                    only_here.len(),
+                    name_commits(&only_here)
+                )));
+                return Ok(Kept(None));
             }
             // Taken meanwhile (another gea, refused by the create-only update): the next.
             Err(e) if taken(&e) => {}
@@ -603,6 +615,27 @@ mod tests {
         let e = reset_checked_out(&git, "topic", &topic, &to).expect_err("moved");
         assert!(e.to_string().contains("moved"), "{e}");
         assert_eq!(sh_in(repo.path(), &["rev-parse", "refs/heads/topic"]), now);
+    }
+
+    /// Bug this prevents: a dry run's preview ending at the kept ref's `update-ref`, never
+    /// showing the reset it is for. The set-aside is described, and the reset previewed.
+    #[test]
+    fn a_dry_run_previews_the_reset_after_the_set_aside() {
+        use gitea_core::context::git::{Checkout, GitCli};
+        use gitea_core::dry_run::{DryRunGit, DryRunLog};
+        let (repo, main, topic) = topic_ahead();
+        let log = DryRunLog::new();
+        let git = DryRunGit::new(GitCli::in_dir(repo.path()), log.clone(), None);
+        let kept = set_aside(&git, "topic", &topic, &main).expect("described, not written");
+        let to = Checkout::new_branch("topic").from_point(&main).forced(true);
+        let e = kept.settle(&git, reset_checked_out(&git, "topic", &topic, &to)).unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e), "{e:?}");
+        let previewed: Vec<String> = log.entries().iter().map(ToString::to_string).collect();
+        assert_eq!(previewed.len(), 2, "{previewed:?}");
+        assert!(previewed[0].contains("update-ref refs/gea/kept/topic"), "{previewed:?}");
+        assert!(previewed[1].contains("checkout"), "{previewed:?}");
+        let kept = sh_in(repo.path(), &["for-each-ref", "refs/gea/kept/"]);
+        assert_eq!(kept, "", "nothing written");
     }
 
     /// Bug this prevents: a long nested branch escaped into one leaf past the 255-byte limit on
