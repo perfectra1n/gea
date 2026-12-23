@@ -1859,50 +1859,61 @@ fn refuse_merges_of_their_own(git: &dyn GitCtx, range: &str) -> Result<()> {
     let old_git =
         git.git_version().is_some_and(|v| v < gitea_core::context::git::GitVersion(2, 38));
     let mut own: Vec<(String, String)> = Vec::new();
-    let mut unchecked: Vec<(String, String)> = Vec::new();
+    // Each with why it could not be checked, which says whether it ever can be.
+    let mut unchecked: Vec<((String, String), &str)> = Vec::new();
     for line in merges.lines() {
         let ids: Vec<&str> = line.split_whitespace().collect();
         let Some((merge, parents)) = ids.split_first() else { continue };
         let verdict = match parents {
-            [first, second] if !old_git => clean_merge(git, merge, first, second)?,
-            // An octopus, or a git that cannot merge two trees here: not checked.
-            _ => None,
+            [first, second] if !old_git => clean_merge(git, merge, first, second)?.ok_or(
+                "git could not merge its parents; in a shallow clone, fetch them with \
+                        `git fetch --unshallow`",
+            ),
+            [_, _] => Err("needs git 2.38 or later, for `merge-tree --write-tree`"),
+            _ => Err("an octopus merge, which git cannot check"),
         };
-        let list = match verdict {
-            Some(true) => continue,
-            Some(false) => &mut own,
-            None => &mut unchecked,
-        };
+        if verdict == Ok(true) {
+            continue;
+        }
         let subject = git.stdout_of(&["log", "--max-count=1", "--format=%s", merge, "--"])?;
-        list.push(((*merge).to_owned(), subject));
+        let commit = ((*merge).to_owned(), subject);
+        match verdict {
+            Ok(_) => own.push(commit),
+            Err(why) => unchecked.push((commit, why)),
+        }
     }
     let by_hand = "backport it by hand (`git cherry-pick -x -m 1 <merge>` takes a merge's \
                    changes along with its side's)";
+    let unchecked_said = (!unchecked.is_empty()).then(|| {
+        let listed: Vec<String> = unchecked
+            .iter()
+            .take(10)
+            .map(|(commit, why)| {
+                format!("{} ({why})", support::name_commits(std::slice::from_ref(commit)))
+            })
+            .collect();
+        let more = unchecked.len().saturating_sub(listed.len());
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!(
+            "{} merge commit(s) that could not be checked for changes of their own: {}{more}",
+            unchecked.len(),
+            listed.join("; ")
+        )
+    });
     if !own.is_empty() {
+        let also = unchecked_said.map(|u| format!(" They also include {u}.")).unwrap_or_default();
         return Err(usage(format!(
             "the pull request's commits include {} merge commit(s) with changes of their own (a \
              resolved conflict, or an edit made in the merge): {}; picking the commits around \
-             them would leave those changes out of the backport. Instead, {by_hand}",
+             them would leave those changes out of the backport.{also} Instead, {by_hand}",
             own.len(),
             support::name_commits(&own)
         )));
     }
-    if unchecked.is_empty() {
-        return Ok(());
-    }
-    let why = if old_git {
-        "which takes git 2.38 or later (`merge-tree --write-tree`)".to_owned()
-    } else {
-        "an octopus merge, or one whose parents this clone lacks (in a shallow clone, fetch them \
-         with `git fetch --unshallow`)"
-            .to_owned()
-    };
+    let Some(unchecked_said) = unchecked_said else { return Ok(()) };
     Err(usage(format!(
-        "the pull request's commits include {} merge commit(s) that could not be checked for \
-         changes of their own: {}; {why}. Picking the commits around them could leave such a \
-         change out, so {by_hand}, or make them checkable and run this again",
-        unchecked.len(),
-        support::name_commits(&unchecked)
+        "the pull request's commits include {unchecked_said}. Picking the commits around them \
+         could leave such a change out, so {by_hand}, or make them checkable and run this again"
     )))
 }
 
@@ -2276,6 +2287,37 @@ mod tests {
             .with_response(out("merge main"));
         let said = refuse_merges_of_their_own(&conflicted, "a..b").expect_err("own").to_string();
         assert!(said.contains("with changes of their own"), "{said}");
+    }
+
+    /// Bug this prevents: one reason given for every unchecked merge (an octopus told to fetch
+    /// with `--unshallow`), and the unchecked ones left unsaid beside a merge with changes of its
+    /// own, so the next run stopped on them. Each has its own reason, and both are said.
+    #[test]
+    fn each_unchecked_merge_says_why() {
+        let both = FakeGit::repo()
+            .with_response(out("M1 P1 P2 P3\nM2 P4 P5")) // rev-list --merges --parents
+            .with_response(out("octopus")) // M1's subject
+            .with_response(GitOutput::failure(128, "fatal: unknown commit P5")) // M2's merge-tree
+            .with_response(out("shallow merge")); // M2's subject
+        let said = refuse_merges_of_their_own(&both, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("octopus (an octopus merge, which git cannot check)"), "{said}");
+        assert!(said.contains("shallow merge (git could not merge its parents"), "{said}");
+        let old = FakeGit::repo()
+            .with_version("git version 2.34.1")
+            .with_response(out("M1 P1 P2 P3\nM2 P4 P5"))
+            .with_response(out("octopus"))
+            .with_response(out("two parents"));
+        let said = refuse_merges_of_their_own(&old, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("octopus (an octopus merge, which git cannot check)"), "{said}");
+        assert!(said.contains("two parents (needs git 2.38 or later"), "{said}");
+        let mixed = FakeGit::repo()
+            .with_response(out("M1 P1 P2\nM2 P1 P2 P3"))
+            .with_response(GitOutput::failure(1, "").with_stdout("tree1\n")) // M1: conflicts
+            .with_response(out("resolved"))
+            .with_response(out("octopus"));
+        let said = refuse_merges_of_their_own(&mixed, "a..b").expect_err("own").to_string();
+        assert!(said.contains("with changes of their own") && said.contains("resolved"), "{said}");
+        assert!(said.contains("could not be checked") && said.contains("octopus"), "{said}");
     }
 
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
