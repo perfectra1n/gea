@@ -268,7 +268,8 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     // `--no-track`: a fork clone's branch tracks the fork; `-B` from `upstream/main` would make
     // it track the parent, and the next `git push` go there.
     let reset = Checkout::new_branch(branch).from_point(&tip).forced(true).no_track();
-    kept.settle(git, support::reset_checked_out(git, branch, &old, &reset))?;
+    let done = support::reset_checked_out(git, branch, &old, &reset);
+    kept.settle_checked_out(git, branch, &old, &tip, done)?;
     Ok(format!("Reset {branch} to {target}"))
 }
 

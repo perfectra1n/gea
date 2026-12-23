@@ -522,8 +522,9 @@ fn update_branch(
             let kept = support::set_aside(git, branch, &old, &head)?;
             // `reset --hard` would replace an ignored file the head tracks without a word;
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
-            let reset = Checkout::new_branch(branch).from_point(head).forced(true);
-            return kept.settle(git, support::reset_checked_out(git, branch, &old, &reset));
+            let reset = Checkout::new_branch(branch).from_point(&head).forced(true);
+            let done = support::reset_checked_out(git, branch, &old, &reset);
+            return kept.settle_checked_out(git, branch, &old, &head, done);
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !lags {
