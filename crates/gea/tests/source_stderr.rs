@@ -19,6 +19,21 @@ use std::path::{Path, PathBuf};
 /// `(file, function)`: the body of the function may name the raw handle.
 const ALLOWED_FUNCTIONS: &[(&str, &str, &str)] = &[
     (
+        "gea/src/output/pager.rs",
+        "fn spawn(cmd: &mut Command)",
+        "the pager's own messages, on the terminal it pages to; it is handed only gea's stdout",
+    ),
+    (
+        "gea/src/cmd/support/interact.rs",
+        "fn edit_on(",
+        "the editor, which owns the terminal while it runs and is handed only the text to edit",
+    ),
+    (
+        "gea/src/cmd/support/targets.rs",
+        "fn settle_or_fail(",
+        "gea's own held output (`Holding::print`), which goes through the output facade",
+    ),
+    (
         "gea/src/cmd/support/transfer.rs",
         "pub fn for_transfer(",
         "the one progress bar, labelled through `bar_label`, which masks what was typed",
@@ -31,11 +46,17 @@ const ALLOWED_FUNCTIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// What may follow `io::stderr()` and still only ask about it.
-const ASKS_AFTER: &[&str] = &[".is_terminal()", ".as_fd()"];
+/// `(before, after)`: what may stand around `io::stderr()` (or `std::io::stderr()`) and still
+/// only ask about it: whether it is a terminal, its size, its file's kind, anstream's colours.
+const ASKS: &[(&str, &str)] = &[
+    ("", ".is_terminal()"),
+    ("fstat(", ".as_fd()"),
+    ("terminal_size_of(", ")"),
+    ("AutoStream::choice(&", ")"),
+];
 
-/// What may come before `io::stderr()` (or `std::io::stderr()`) and still only ask about it.
-const ASKS_BEFORE: &[&str] = &["terminal_size_of(", "AutoStream::choice(&"];
+/// What starts a child process that shares gea's stderr unless it is told otherwise.
+const SPAWNS: &[&str] = &[".spawn()", ".status()"];
 
 /// `source` with comments removed and the text of every string and character literal blanked,
 /// newlines kept, so a line of the result is the code of that line.
@@ -145,14 +166,16 @@ fn reaches(code: &str, aliases: &[String]) -> Vec<(usize, String)> {
     for (at, _) in code.match_indices("io::stderr") {
         let after = &code[at + "io::stderr".len()..];
         let call = after.starts_with("()");
-        let asks_after = call && ASKS_AFTER.iter().any(|a| after[2..].starts_with(a));
         let before = code[..at].trim_end_matches("std::");
-        let asks_before = call && ASKS_BEFORE.iter().any(|b| before.ends_with(b));
-        if !(asks_after || asks_before) {
+        let asks =
+            call && ASKS.iter().any(|(b, a)| before.ends_with(b) && after[2..].starts_with(a));
+        if !asks {
             found.push((at, "io::stderr".to_owned()));
         }
     }
-    let fixed = ["io::Stderr", "eprint", "anstream::stderr", "Stdio::inherit"];
+    // clap's own printing writes to the process's streams itself.
+    let fixed =
+        ["io::Stderr", "eprint", "anstream::stderr", "Stdio::inherit", ".print()", ".exit()"];
     for pattern in fixed.iter().chain(INDICATIF) {
         found.extend(code.match_indices(pattern).map(|(at, _)| (at, (*pattern).to_owned())));
     }
@@ -227,6 +250,22 @@ fn reads_use(item: &str) -> (bool, Vec<String>) {
     (imports, aliases)
 }
 
+/// Whether line `n` starts a process (`.spawn()`, `.status()`) whose command was not told where
+/// its stderr goes: no `.stderr(` in the statement, read back to where the command is made.
+fn spawns_sharing_stderr(lines: &[&str], n: usize) -> Option<&'static str> {
+    let spawn = SPAWNS.iter().find(|s| lines[n].contains(*s))?;
+    for back in (n.saturating_sub(15)..=n).rev() {
+        let line = lines[back];
+        if line.contains(".stderr(") {
+            return None;
+        }
+        if line.contains("Command::new(") || (back < n && line.trim_end().ends_with(';')) {
+            break;
+        }
+    }
+    Some(spawn)
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("a source directory").flatten() {
         let path = entry.path();
@@ -249,6 +288,9 @@ fn offenders_in(rel: &str, source: &str) -> Vec<String> {
     let mut offenders = Vec::new();
     let mut aliases = Vec::new();
     let mut importing = Vec::new();
+    // A file that can start a process: its spawns are read for where their stderr goes.
+    let shipping = code.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+    let spawns_a_process = shipping.contains("process::Command") || shipping.contains("process::{");
     for (line, item) in use_items(&code) {
         let (imports, named) = reads_use(&item);
         if imports {
@@ -279,6 +321,9 @@ fn offenders_in(rel: &str, source: &str) -> Vec<String> {
             continue;
         }
         allowed_until = None;
+        if spawns_a_process && let Some(how) = spawns_sharing_stderr(&lines, n) {
+            offenders.push(format!("{rel}:{}: {how}: {}", n + 1, line.trim()));
+        }
         if importing.contains(&n) {
             offenders.push(format!("{rel}:{}: a use of std::io's stderr: {}", n + 1, line.trim()));
         }
@@ -360,6 +405,29 @@ fn the_scan_reads_every_use_of_std_io() {
     assert!(caught("use std::io::*;\n"));
     assert!(!caught("use std::io::{self, Write};\nfn f() { let _ = crate::output::stderr(); }\n"));
     assert!(!caught("use crate::output::stderr;\n"));
+}
+
+/// Bug this prevents: a child process, or clap, writing to gea's stderr past the masking: a spawn
+/// whose stderr is not set, `Error::print`, and an `.as_fd()` that is no question about a file.
+#[test]
+fn the_scan_knows_who_else_writes_to_stderr() {
+    let caught = |source: &str| !offenders_in("gea/src/x.rs", source).is_empty();
+    // Written in two parts, so the helper's own scan of tests takes it for no spawn.
+    let new = concat!("Comm", "and::new");
+    let spawn = format!(
+        "use std::process::Command;\nfn f() {{\n    let s = {new}(\"x\")\n        .arg(\"y\")\n        .status();\n}}\n"
+    );
+    assert!(caught(&spawn));
+    let quiet = format!(
+        "use std::process::Command;\nfn f() {{\n    let s = {new}(\"x\")\n        .stderr(Stdio::piped())\n        .status();\n}}\n"
+    );
+    assert!(!caught(&quiet));
+    assert!(caught("fn f(e: clap::Error) { let _ = e.print(); }\n"));
+    assert!(caught("fn f(e: clap::Error) { e.exit() }\n"));
+    assert!(caught("let fd = std::io::stderr().as_fd();\n"));
+    assert!(!caught("let k = rustix::fs::fstat(std::io::stderr().as_fd());\n"));
+    // A response's status is no process's.
+    assert!(!caught("fn f(r: Response) -> u16 { r.status().as_u16() }\n"));
 }
 
 /// Bug this prevents: a progress bar, which draws to the terminal itself, labelled past the

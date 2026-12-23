@@ -347,9 +347,9 @@ fn a_token_without_read_user_is_not_checked_and_not_failed() {
 fn what_a_check_says_is_masked_where_it_is_shown_and_said_once() {
     use super::check::{Check, CheckName};
     use crate::runtime::{About, Warned};
-    let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t z9tail@h.example/o/r"]);
+    let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t,z9tail@h.example/o/r"]);
     crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
-    let headline = "cannot reach u:s3cr3t z9tail@h.example/o/r".to_owned();
+    let headline = "cannot reach u:s3cr3t,z9tail@h.example/o/r".to_owned();
     let mut checks = vec![Check::ok(CheckName::Account, format!("fine; {headline}"))];
     let warned = Warned { about: About::Credential, headline: headline.clone(), remedy: None };
     super::online::absorb(&mut checks, &[warned]);

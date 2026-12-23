@@ -1588,6 +1588,7 @@ dependencies = [
 name = "gitea-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anstyle",
  "bytes",
  "etcetera",
@@ -1600,7 +1601,6 @@ dependencies = [
  "insta",
  "jiff",
  "keyring",
- "memchr",
  "reqwest",
  "rustix",
  "secrecy",

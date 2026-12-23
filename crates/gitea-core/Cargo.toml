@@ -52,9 +52,9 @@ thiserror.workspace = true
 anstyle.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
-# Looking for a typed credential in what gea prints (`http::redact::Typed`), as bytes; already in
-# the tree through serde_json.
-memchr = "2"
+# Looking for a typed credential in what gea prints (`http::redact::Typed`), every spelling of
+# it in one pass; already in the tree through jaq-std.
+aho-corasick = "1"
 
 [dev-dependencies]
 gea-testenv.workspace = true

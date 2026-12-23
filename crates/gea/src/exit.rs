@@ -85,7 +85,8 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
     let code = match settled {
         Settled::Quiet(code) => code,
         Settled::Help(e) => {
-            let _ = e.print();
+            // `--help` and `--version`, on stdout, coloured as clap colours them.
+            let _ = write!(crate::output::styled_process_stdout(), "{}", e.render().ansi());
             0
         }
         // Only a failure that is about to be printed reads `GEA_ERROR_FORMAT`, so a bad value
@@ -154,12 +155,9 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
 fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -> u8 {
     match (failure, format) {
         (Printed::Clap(e), ErrorFormat::Text) => {
-            if !crate::output::hides_typed() && clap_text(e) == e.render().to_string() {
-                let _ = e.print();
-            } else {
-                // Masked, its styling kept; anstream drops the colours where stderr has none.
-                let _ = write!(crate::output::styled_stderr(), "{}", clap_styled(e));
-            }
+            // Masked, its styling kept; anstream drops the colours where stderr has none, as
+            // clap's own printing would.
+            let _ = write!(crate::output::styled_stderr(), "{}", clap_styled(e));
             2
         }
         (Printed::Clap(e), ErrorFormat::Json) => {

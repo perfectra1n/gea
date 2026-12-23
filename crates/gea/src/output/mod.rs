@@ -427,7 +427,7 @@ pub fn open_dest_as(dest: &Dest, secrecy: Secrecy) -> io::Result<Box<dyn Write>>
         Dest::Stdout => Ok(stdout()),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
-        Dest::File(path) if crate::session::report_owns_output(path) => Ok(stderr()),
+        Dest::File(path) if crate::session::report_owns_output(path) => Ok(redirected_stdout()),
         Dest::File(path) => match secrecy {
             Secrecy::Plain => Ok(Box::new(create_file(path)?)),
             Secrecy::Secret => secret_dest(path),
@@ -453,7 +453,7 @@ pub fn stdout() -> Box<dyn Write> {
     }
     match Stream::current() {
         Stream::Stdout => Box::new(io::stdout()),
-        Stream::Stderr => stderr(),
+        Stream::Stderr => redirected_stdout(),
     }
 }
 
@@ -490,7 +490,7 @@ pub fn hide_typed<S: AsRef<str>>(values: impl IntoIterator<Item = S>) {
 /// one: for standard output, where `doctor` quotes a refusal and a template or a jq filter its own
 /// text, and where a word is the output a program asked for, not a password.
 pub fn without_typed(text: String) -> String {
-    with_typed(|typed| match typed {
+    with_typed(|typed| match typed.filter(|typed| typed.masks_whole()) {
         Some(typed) => typed.masked_whole(&text).into_owned(),
         None => text,
     })
@@ -513,7 +513,7 @@ fn with_typed<R>(f: impl FnOnce(Option<&Typed>) -> R) -> R {
 /// one.
 pub fn without_typed_value(value: &mut Value) {
     with_typed(|typed| {
-        if let Some(typed) = typed {
+        if let Some(typed) = typed.filter(|typed| typed.masks_whole()) {
             typed_value(typed, value);
         }
     });
@@ -535,8 +535,9 @@ fn typed_value(typed: &Typed, value: &mut Value) {
     }
 }
 
-/// The keys of `map` masked, in their order. A key whose mask another key already is, or would
-/// be, is left as it is: two entries are never made one. Nothing is rebuilt when no key changes.
+/// The keys of `map` masked, in their order. A mask that another key already is, or that an
+/// earlier key was masked to, is numbered (`<redacted>#2`): no entry is lost, and no key that is
+/// a credential is left as it is. Nothing is rebuilt when no key changes.
 fn typed_keys(typed: &Typed, map: &mut serde_json::Map<String, Value>) {
     let renamed: Vec<(String, String)> = map
         .keys()
@@ -548,22 +549,23 @@ fn typed_keys(typed: &Typed, map: &mut serde_json::Map<String, Value>) {
     if renamed.is_empty() {
         return;
     }
-    let mut named = std::collections::BTreeMap::<&str, usize>::new();
-    for key in map.keys().filter(|key| !renamed.iter().any(|(from, _)| from == *key)) {
-        *named.entry(key.as_str()).or_default() += 1;
-    }
-    for (_, to) in &renamed {
-        *named.entry(to.as_str()).or_default() += 1;
-    }
-    let safe: Vec<(String, String)> =
-        renamed.iter().filter(|(_, to)| named.get(to.as_str()) == Some(&1)).cloned().collect();
-    if safe.is_empty() {
-        return;
+    let mut taken: std::collections::BTreeSet<String> =
+        map.keys().filter(|key| !renamed.iter().any(|(from, _)| from == *key)).cloned().collect();
+    let mut names = std::collections::BTreeMap::new();
+    for (from, to) in renamed {
+        let mut name = to.clone();
+        let mut n = 2;
+        while taken.contains(&name) {
+            name = format!("{to}#{n}");
+            n += 1;
+        }
+        taken.insert(name.clone());
+        names.insert(from, name);
     }
     *map = std::mem::take(map)
         .into_iter()
-        .map(|(key, item)| match safe.iter().find(|(from, _)| *from == key) {
-            Some((_, to)) => (to.clone(), item),
+        .map(|(key, item)| match names.remove(&key) {
+            Some(name) => (name, item),
             None => (key, item),
         })
         .collect();
@@ -591,8 +593,15 @@ thread_local! {
 /// What is written is held a line at a time, since a credential is never split across lines but
 /// may be across writes, and the rest is passed on when the writer is flushed or dropped.
 pub fn stderr() -> Box<dyn Write> {
-    match TYPED.get() {
-        Some(typed) => Box::new(Hiding::new(typed, Box::new(raw_stderr()))),
+    Box::new(Hiding::new(TYPED.get(), Box::new(raw_stderr())))
+}
+
+/// Where a command's own output goes when it is moved to standard error (a dry run's JSON report
+/// owns stdout, or `--output` names the report's file): masked as stdout is, whole credentials
+/// only, streamed rather than held, and a binary one passed through as it is ([`Redirected`]).
+pub fn redirected_stdout() -> Box<dyn Write> {
+    match TYPED.get().filter(|typed| typed.masks_whole()) {
+        Some(typed) => Box::new(Redirected::new(typed, Box::new(raw_stderr()))),
         None => Box::new(raw_stderr()),
     }
 }
@@ -606,6 +615,12 @@ fn raw_stderr() -> io::Stderr {
 /// that shows them, as anstream decides for the process's stderr.
 pub fn styled_stderr() -> anstream::AutoStream<Box<dyn Write>> {
     anstream::AutoStream::new(stderr(), anstream::AutoStream::choice(&io::stderr()))
+}
+
+/// The process's standard output for text styled with ANSI escapes (clap's `--help`), dropped
+/// where stdout shows none, as anstream decides.
+pub fn styled_process_stdout() -> anstream::AutoStream<io::StdoutLock<'static>> {
+    anstream::AutoStream::new(process_stdout(), anstream::AutoStream::choice(&io::stdout()))
 }
 
 /// Whether [`stderr`] masks anything, and so has to be handed all of what is said.
@@ -645,33 +660,44 @@ fn panic_text(
     text
 }
 
-/// Passes what is written on to `to` a line at a time, without the credentials of `typed`.
+/// Holds what is written and passes it on to `to` in one write when it is flushed or dropped,
+/// without the credentials of `typed`: a block of lines is never interleaved with another
+/// thread's, and a credential is never split across writes. Past [`Hiding::HOLD`], the whole
+/// lines held are passed on, so a long run of messages is not held whole.
 struct Hiding<'a> {
-    typed: &'a Typed,
+    typed: Option<&'a Typed>,
     held: Vec<u8>,
     to: Box<dyn Write>,
 }
 
 impl<'a> Hiding<'a> {
-    fn new(typed: &'a Typed, to: Box<dyn Write>) -> Self {
+    const HOLD: usize = 1 << 20;
+
+    fn new(typed: Option<&'a Typed>, to: Box<dyn Write>) -> Self {
         Self { typed, held: Vec::new(), to }
     }
 
     /// The first `upto` bytes held, masked as bytes: what is not UTF-8 passes unchanged.
     fn pass(&mut self, upto: usize) -> io::Result<()> {
-        let said = self.typed.masked_bytes(&self.held[..upto]);
+        if upto == 0 {
+            return Ok(());
+        }
+        let result = match self.typed {
+            Some(typed) => self.to.write_all(&typed.masked_bytes(&self.held[..upto])),
+            None => self.to.write_all(&self.held[..upto]),
+        };
         self.held.drain(..upto);
-        self.to.write_all(&said)
+        result
     }
 }
 
 impl Write for Hiding<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let before = self.held.len();
         self.held.extend_from_slice(buf);
-        // Only what came now can hold a newline: what was held had none.
-        if let Some(last) = buf.iter().rposition(|&b| b == b'\n') {
-            self.pass(before + last + 1)?;
+        if self.held.len() > Self::HOLD {
+            let lines =
+                self.held.iter().rposition(|&b| b == b'\n').map_or(self.held.len(), |l| l + 1);
+            self.pass(lines)?;
         }
         Ok(buf.len())
     }
@@ -683,6 +709,75 @@ impl Write for Hiding<'_> {
 }
 
 impl Drop for Hiding<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+/// A command's output, moved to standard error, as standard output masks it: whole credentials
+/// only. Passed on a line at a time, and past [`Redirected::HOLD`] in parts cut where no
+/// credential is cut in two ([`Typed::whole_cut`]), so a download is never held whole. Output
+/// with a NUL byte in it is binary, and from there on passed through unchanged.
+struct Redirected<'a> {
+    typed: &'a Typed,
+    held: Vec<u8>,
+    binary: bool,
+    to: Box<dyn Write>,
+}
+
+impl<'a> Redirected<'a> {
+    const HOLD: usize = 64 * 1024;
+
+    fn new(typed: &'a Typed, to: Box<dyn Write>) -> Self {
+        Self { typed, held: Vec::new(), binary: false, to }
+    }
+
+    fn pass(&mut self, upto: usize) -> io::Result<()> {
+        if upto == 0 {
+            return Ok(());
+        }
+        let said = self.typed.masked_whole_bytes(&self.held[..upto]);
+        self.held.drain(..upto);
+        self.to.write_all(&said)
+    }
+}
+
+impl Write for Redirected<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.binary || buf.contains(&0) {
+            // What came before was text, and is masked as text was going to be.
+            if !self.binary {
+                self.binary = true;
+                let held = std::mem::take(&mut self.held);
+                let text = held.iter().rposition(|&b| b == b'\n').map_or(0, |l| l + 1);
+                self.to.write_all(&self.typed.masked_whole_bytes(&held[..text]))?;
+                self.to.write_all(&held[text..])?;
+            }
+            self.to.write_all(buf)?;
+            return Ok(buf.len());
+        }
+        let before = self.held.len();
+        self.held.extend_from_slice(buf);
+        if let Some(last) = buf.iter().rposition(|&b| b == b'\n') {
+            self.pass(before + last + 1)?;
+        }
+        if self.held.len() > Self::HOLD {
+            // What is kept back is as long as a credential can be, less one: one that starts
+            // before the cut is then whole in what is held, and the cut moves before it.
+            let keep = self.typed.longest_whole().saturating_sub(1);
+            let cut = self.typed.whole_cut(&self.held, self.held.len() - keep);
+            self.pass(cut)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pass(self.held.len())?;
+        self.to.flush()
+    }
+}
+
+impl Drop for Redirected<'_> {
     fn drop(&mut self) {
         let _ = self.flush();
     }
@@ -1469,7 +1564,7 @@ mod tests {
     fn stderr_masks_a_typed_password_split_across_writes() {
         let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
         let (mut reader, writer) = std::io::pipe().unwrap();
-        let mut hiding = Hiding::new(&typed, Box::new(writer));
+        let mut hiding = Hiding::new(Some(&typed), Box::new(writer));
         write!(hiding, "no repository u%3As3cr").unwrap();
         write!(hiding, "3t%20z9tail%40h.example\nnothing here\npartial s3cr3t").unwrap();
         drop(hiding);
@@ -1485,7 +1580,7 @@ mod tests {
     fn stderr_passes_bytes_that_are_not_text_unchanged() {
         let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
         let (mut reader, writer) = std::io::pipe().unwrap();
-        let mut hiding = Hiding::new(&typed, Box::new(writer));
+        let mut hiding = Hiding::new(Some(&typed), Box::new(writer));
         hiding.write_all(b"\xff name \xfe\ns3cr3t z9tail \xff\n").unwrap();
         drop(hiding);
         let mut said = Vec::new();
@@ -1510,9 +1605,11 @@ mod tests {
         assert_eq!(back["<redacted>"][3]["k"], "z9tail alone");
     }
 
-    /// Bug this prevents: two keys of a document made one by masking them, so an entry was lost.
+    /// **Security.** Bug this prevents: a key that is a password left as it is because masking
+    /// it would make it another key, and two keys made one, so an entry was lost. Masks that
+    /// would collide are numbered.
     #[test]
-    fn masking_keys_never_makes_two_entries_one() {
+    fn masking_keys_never_makes_two_entries_one_nor_leaves_one_unmasked() {
         let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
         let mut value = serde_json::json!({
             "s3cr3t z9tail": 1,
@@ -1521,11 +1618,95 @@ mod tests {
             "b": {"s3cr3t z9tail": 5, "c": 6},
         });
         typed_value(&typed, &mut value);
-        assert_eq!(value.as_object().unwrap().len(), 4, "{value}");
-        assert_eq!(value["a"].as_object().unwrap().len(), 2, "{value}");
-        assert_eq!(value["b"]["<redacted>"], 5, "{value}");
+        let text = value.to_string();
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert_eq!(value["<redacted>"], 1, "{text}");
+        assert_eq!(value["<redacted>#2"], 2, "{text}");
+        assert_eq!(value["a"]["<redacted>"], 4, "{text}");
+        assert_eq!(value["a"]["<redacted>#2"], 3, "{text}");
         let keys: Vec<&String> = value["b"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["<redacted>", "c"], "{value}");
+        assert_eq!(keys, ["<redacted>", "c"], "{text}");
+    }
+
+    /// A writer that counts the writes it is handed.
+    #[derive(Clone, Default)]
+    struct Counting(std::rc::Rc<std::cell::RefCell<(usize, Vec<u8>)>>);
+
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut said = self.0.borrow_mut();
+            said.0 += 1;
+            said.1.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Bug this prevents: a block of several lines (the compatibility notes, an error and its
+    /// advice) written a line at a time, so another thread's line could land inside it. What a
+    /// writer is handed goes out in one write, masked whole, when it is flushed or dropped.
+    #[test]
+    fn stderr_writes_a_block_once() {
+        let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
+        for typed in [None, Some(&typed)] {
+            let counted = Counting::default();
+            let mut hiding = Hiding::new(typed, Box::new(counted.clone()));
+            for line in ["note: one\n", "      two s3cr3t z9tail\n", "      three\n"] {
+                hiding.write_all(line.as_bytes()).unwrap();
+            }
+            drop(hiding);
+            let said = counted.0.borrow();
+            assert_eq!(said.0, 1, "{:?}", String::from_utf8_lossy(&said.1));
+            let masked = !String::from_utf8_lossy(&said.1).contains("s3cr3t");
+            assert_eq!(masked, typed.is_some());
+        }
+    }
+
+    /// Bug this prevents: a command's output moved to stderr under a dry run's JSON report held
+    /// whole in memory until the end, a download included, masked as a message is (a piece of a
+    /// password out of a document), and a binary file changed by it.
+    #[test]
+    fn redirected_output_streams_masks_whole_passwords_and_passes_binary() {
+        let typed = Typed::of(["https://u:s3cr3t,z9tail@h.example/o/r"]);
+        let counted = Counting::default();
+        let mut out = Redirected::new(&typed, Box::new(counted.clone()));
+        let long = "x".repeat(200 * 1024);
+        out.write_all(long.as_bytes()).unwrap();
+        assert!(counted.0.borrow().1.len() >= 100 * 1024, "nothing passed before the end");
+        out.write_all(b" s3cr3t,z9tail and z9tail\n").unwrap();
+        drop(out);
+        let said = String::from_utf8(counted.0.borrow().1.clone()).unwrap();
+        assert!(said.ends_with(" <redacted> and z9tail\n"), "{}", &said[said.len() - 40..]);
+        assert_eq!(said.len(), long.len() + " <redacted> and z9tail\n".len());
+
+        let counted = Counting::default();
+        let mut out = Redirected::new(&typed, Box::new(counted.clone()));
+        let binary = b"PK\x03\x04\x00 s3cr3t,z9tail \xff\n".to_vec();
+        out.write_all(&binary).unwrap();
+        drop(out);
+        assert_eq!(counted.0.borrow().1, binary);
+    }
+
+    /// Bug this prevents: a long line cut where a password stood, so neither half was masked.
+    #[test]
+    fn redirected_output_never_cuts_a_password_in_two() {
+        let typed = Typed::of(["https://u:s3cr3t,z9tail@h.example/o/r"]);
+        for pad in 0..40 {
+            let counted = Counting::default();
+            let mut out = Redirected::new(&typed, Box::new(counted.clone()));
+            let mut text = "y".repeat(Redirected::HOLD - pad);
+            text.push_str(" s3cr3t,z9tail ");
+            text.push_str(&"y".repeat(Redirected::HOLD));
+            for chunk in text.as_bytes().chunks(4093) {
+                out.write_all(chunk).unwrap();
+            }
+            drop(out);
+            let said = String::from_utf8(counted.0.borrow().1.clone()).unwrap();
+            assert!(!said.contains("s3cr3t") && said.contains("<redacted>"), "pad {pad}");
+        }
     }
 
     /// Bug this prevents: a panic printed past [`stderr`], by the standard hook, with a password

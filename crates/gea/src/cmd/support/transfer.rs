@@ -679,9 +679,9 @@ mod tests {
     /// stderr, labelled with a file name holding a password typed on the command line.
     #[test]
     fn a_bar_label_masks_what_was_typed() {
-        let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t z9tail@h.example/o/r"]);
+        let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t,z9tail@h.example/o/r"]);
         crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
-        let bar = ProgressBar::for_transfer(&Term::tty(80), "u:s3cr3t z9tail@h.example/o/r", None);
+        let bar = ProgressBar::for_transfer(&Term::tty(80), "u:s3cr3t,z9tail@h.example/o/r", None);
         crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = None);
         let label = bar.0.as_ref().map(indicatif::ProgressBar::message).unwrap_or_default();
         assert!(label.contains("<redacted>") && !label.contains("s3cr3t"), "{label}");

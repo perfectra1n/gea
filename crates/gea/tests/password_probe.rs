@@ -60,10 +60,21 @@ fn shapes() -> Vec<String> {
     let mut out = vec![format!("https://{TOKEN}@h.example/o/r")];
     for between in BETWEEN {
         for shape in SHAPES {
-            out.push(shape.replace("PW", &format!("{HEAD}{between}{TAIL}")));
+            if counts(shape, between) {
+                out.push(shape.replace("PW", &format!("{HEAD}{between}{TAIL}")));
+            }
         }
     }
     out
+}
+
+/// Whether `shape` with `between` in its password is one gea reads a password from: after a
+/// `//`, any; with none, `user:pass@host/path` as a whole value with no space in it. A password
+/// with a space in it is one only after a `//`, and an address with no `//` in a sentence is
+/// prose (`gitea_core::http::redact::Typed`).
+fn counts(shape: &str, between: &str) -> bool {
+    let slashed = shape.find("u:PW").is_some_and(|at| shape[..at].ends_with('/'));
+    slashed || (!between.contains(char::is_whitespace) && !shape.contains(' '))
 }
 
 /// How many shapes each argument gets: `(porcelain, layer 2, global flag on each of a few leaves,
@@ -276,6 +287,7 @@ fn runs() -> Vec<Run> {
         &["wiki", "view", "{}"],
         &["wiki", "delete", "--yes", "{}"],
         &["api", "{}"],
+        // Inside a path, only an address with a `//` is read for a password.
         &["api", "repos/o/r/{}"],
         &["doctor", "--host", "{}"],
         &["doctor", "--repo", "{}"],
@@ -290,6 +302,10 @@ fn runs() -> Vec<Run> {
                 "https://u:PW@h.example/My Page",
                 "https:/u:PW@h.example/o/r",
             ] {
+                let inside = argv.iter().any(|w| w.contains("{}") && w != &"{}");
+                if !counts(shape, between) || (inside && !shape.contains("//")) {
+                    continue;
+                }
                 let value = shape.replace("PW", &format!("{HEAD}{between}{TAIL}"));
                 let argv = argv.iter().map(|w| w.replace("{}", &value)).collect();
                 runs.push(Run { argv, env: Vec::new() });

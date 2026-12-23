@@ -1181,7 +1181,7 @@ fn the_callers_repository_is_left_alone() {
 fn a_dry_run_report_masks_what_was_typed_and_stays_json() {
     let dir = tmp();
     for body in [
-        "body=u:s3cr3t z9tail@h.example/o/r",
+        "body=u:s3cr3t,z9tail@h.example/o/r",
         "body=see //u:s3cr3t,z9tail@h.example/o/r ok",
         "body=x https:/u:s3cr3t\"z9tail@h.example/o/r",
     ] {

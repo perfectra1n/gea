@@ -1072,10 +1072,10 @@ mod tests {
     /// quoting a password typed on the command line in its question, its help or its choices.
     #[test]
     fn a_prompt_masks_what_was_typed() {
-        let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t z9tail@h.example/o/r"]);
+        let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t,z9tail@h.example/o/r"]);
         crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
-        let question = shown("Use u:s3cr3t z9tail@h.example/o/r as the head?");
-        let choices = shown_choices(&[Cell::Prose("u:s3cr3t z9tail@h.example/o/r".into())]);
+        let question = shown("Use u:s3cr3t,z9tail@h.example/o/r as the head?");
+        let choices = shown_choices(&[Cell::Prose("u:s3cr3t,z9tail@h.example/o/r".into())]);
         crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = None);
         assert_eq!(question, "Use u:<redacted>@h.example/o/r as the head?");
         assert!(choices.iter().all(|c| !c.contains("s3cr3t")), "{choices:?}");
