@@ -1540,7 +1540,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("   ")
-                    .and_cmd(command("auth login", Some(&format!("{scheme}://{host}:3000")), None)),
+                    .and_blank(command("auth login", Some(&format!("{scheme}://{host}:3000")), None)),
             )
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
@@ -5054,10 +5054,19 @@ mod tests {
             for credential in kinds_of {
                 let mut c = ctx();
                 c.credential_kind = Some(credential);
-                for line in advise(&kind, &c).todo {
+                let todo = advise(&kind, &c).todo;
+                for (i, line) in todo.iter().enumerate() {
+                    // A command under a line that gives it as an example (`(example: 3000)`) is one
+                    // to fill in, whatever it looks like.
+                    let example = |l: &Line| {
+                        l.frags
+                            .iter()
+                            .any(|f| matches!(f, Frag::Plain(p) if p.contains("(example:")))
+                    };
+                    let under_example = example(line) || i > 0 && example(&todo[i - 1]);
                     for frag in &line.frags {
                         if let Frag::Cmd(cmd) = frag
-                            && looks_like_a_blank(cmd)
+                            && (looks_like_a_blank(cmd) || under_example)
                         {
                             offenders.insert(format!("{}: {cmd}", variant_name(&kind)));
                         }
