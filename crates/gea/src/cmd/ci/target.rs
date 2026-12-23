@@ -297,17 +297,22 @@ async fn resolve_branch(
         base_repo_only: fork.is_none(),
         scan: OPEN_PR_SCAN,
     };
-    // A pull request with the branch whose head repository is gone (a deleted fork) cannot be
-    // matched by owner; the refusal says so.
+    // A pull request with the branch whose head repository the server does not report (a
+    // deleted fork's, or one a proxy names by id alone) cannot be matched by owner; the refusal
+    // says so.
     let ownerless = std::cell::Cell::new(false);
     let scan = match fork {
         Some((owner, name)) => {
+            let own = owner.eq_ignore_ascii_case(&slug.owner);
             let from_owner = |pr: &PullRequest| {
-                let gone = pr.head.as_ref().is_some_and(|h| h.repo.is_none() && h.repo_id <= 0);
-                if gone && !resolve::is_agit(pr) {
+                // The repository's own pull request, by what it says of its head and base.
+                let base = own && (resolve::head_is_base(slug, pr) || resolve::head_id_is_base(pr));
+                let found = fork_head(pr, owner, name) || base;
+                let unreported = pr.head.as_ref().is_some_and(|h| h.repo.is_none());
+                if !found && unreported && !resolve::is_agit(pr) {
                     ownerless.set(true);
                 }
-                fork_head(pr, owner, name)
+                found
             };
             support::resolve::scan_for_branch_where(api, slug, name, how, from_owner).await?
         }
@@ -404,7 +409,8 @@ fn no_fork_pull_request(
         "{scanned} the fork's branch {shown} as its head, and OWNER:BRANCH names a fork's branch \
          only through its open pull request; pass the pull request's number, or the commit SHA{}",
         if ownerless {
-            ". A pull request from a deleted fork can't be matched by owner; pass its number"
+            ". A pull request whose head repository the server does not report (a deleted \
+             fork's) can't be matched by owner; pass its number"
         } else {
             ""
         }
@@ -898,6 +904,54 @@ mod tests {
         let api = testing::api(Arc::new(fake));
         let r = resolve_branch(&api, &slug(), "O:main", Some("O:main".into())).await.unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
+    }
+
+    /// Bug this prevents: `gea ci o:feature` in `o/r` missing the repository's own pull request
+    /// from `feature` when its head names the repository by id alone (no `repo`, as a proxy may
+    /// send it), so the branch's tip was asked for instead. A head that is the base repository's,
+    /// by what the pull request says, is the owner's.
+    #[tokio::test]
+    async fn the_owners_own_pull_request_is_found_by_the_base_repository_id() {
+        let own = format!(
+            r#"[{{"number":4,"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"feature","label":"feature","sha":"{OTHER}","repo_id":1}}}}]"#
+        );
+        let fake = on_fn(
+            with_settings(testing::transport()),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| paged(c, &own),
+        );
+        let api = testing::api(Arc::new(fake));
+        let r = resolve_branch(&api, &slug(), "o:feature", None).await.unwrap();
+        assert_eq!((r.sha.as_str(), r.label.as_str()), (OTHER, "PR #4 (feature)"));
+    }
+
+    /// Bug this prevents: the refusal of `OWNER:BRANCH` saying nothing of a pull request with the
+    /// branch whose head repository the server did not report (only its id), which therefore
+    /// could not be matched by owner, though its number would reach it.
+    #[tokio::test]
+    async fn a_head_without_its_repository_is_named_in_the_refusal() {
+        let bare = format!(
+            r#"[{{"number":9,"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"feature","label":"feature","sha":"{OTHER}","repo_id":5}}}}]"#
+        );
+        let fake = on(
+            on_fn(
+                with_settings(testing::transport()),
+                "GET",
+                "/api/v1/repos/o/r/pulls",
+                move |c| paged(c, &bare),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/branches/alice%3Afeature",
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
+        );
+        let api = testing::api(Arc::new(fake));
+        let e = resolve_branch(&api, &slug(), "alice:feature", None).await.unwrap_err();
+        let said = gitea_core::error::render::error_line(&e);
+        assert!(said.contains("can't be matched by owner"), "{said}");
     }
 
     /// Bug this prevents: `gea ci OWNER:BRANCH` for a fork since deleted refused as though no
