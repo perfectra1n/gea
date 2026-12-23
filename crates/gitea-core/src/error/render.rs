@@ -93,6 +93,10 @@ enum Frag {
     Plain(String),
     /// A literal runnable command. Rendered cyan.
     Cmd(String),
+    /// A command with a blank for the reader to fill in (`VALUE`, `<key file>`, an example
+    /// host): shown as a command is, but never offered as one to run as it is
+    /// ([`Remedy::Template`]).
+    Template(String),
     /// Rendered underlined.
     Url(String),
     /// Something to find or copy as written, such as a file's path. Rendered plain, and never
@@ -113,6 +117,13 @@ enum Step {
     /// [`masked_note`] under the remedy whenever the mask is in it.
     Api(Command),
     Prose(String),
+    /// A command with a blank to fill in; see [`Frag::Template`].
+    Template(String),
+}
+
+/// A step whose command has a blank for the reader to fill in ([`Frag::Template`]).
+fn blank(cmd: impl Into<String>) -> Step {
+    Step::Template(cmd.into())
 }
 
 impl From<String> for Step {
@@ -141,7 +152,7 @@ impl Step {
     fn with_api_flags(self, flags: &str) -> Self {
         match self {
             Step::Api(c) => Step::Api(c.flag(flags)),
-            other @ (Step::Gea(_) | Step::Cmd(_) | Step::Prose(_)) => other,
+            other @ (Step::Gea(_) | Step::Cmd(_) | Step::Prose(_) | Step::Template(_)) => other,
         }
     }
 }
@@ -183,7 +194,14 @@ impl Line {
                 self.frags.push(Frag::Cmd(c));
             }
             Step::Prose(p) => self.frags.push(Frag::Plain(p)),
+            Step::Template(t) => self.frags.push(Frag::Template(t)),
         }
+        self
+    }
+
+    /// A command with a blank to fill in, appended; see [`Frag::Template`].
+    fn and_blank(mut self, s: impl Into<String>) -> Self {
+        self.frags.push(Frag::Template(s.into()));
         self
     }
 
@@ -216,7 +234,7 @@ impl Line {
     /// least one line in every rendering does; nothing in the rendering path needs to ask.
     #[cfg(test)]
     fn has_command(&self) -> bool {
-        self.frags.iter().any(|f| matches!(f, Frag::Cmd(_)))
+        self.frags.iter().any(|f| matches!(f, Frag::Cmd(_) | Frag::Template(_)))
     }
 
     fn render(&self, color: Color) -> String {
@@ -224,7 +242,7 @@ impl Line {
         for frag in &self.frags {
             match frag {
                 Frag::Plain(s) | Frag::Literal(s) => out.push_str(s),
-                Frag::Cmd(s) => out.push_str(&color.paint(s, command_style())),
+                Frag::Cmd(s) | Frag::Template(s) => out.push_str(&color.paint(s, command_style())),
                 Frag::Url(s) => out.push_str(&color.paint(s, url_style())),
             }
         }
@@ -326,15 +344,41 @@ impl Advice {
     }
 }
 
-/// The first runnable command in the "what to do" section [`render`] gives `err`, as text, or
-/// `None` when no step of it is a command (or the error has no such section).
+/// The first command in a remedy: one to run as it is, or one with a blank to fill in first.
+/// Which is which is said where the remedy is written, never guessed from its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remedy {
+    /// Runs as it is shown.
+    Command(String),
+    /// Has a blank for the reader to fill in (`VALUE`, `<key file>`, an example host).
+    Template(String),
+}
+
+impl std::fmt::Display for Remedy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Remedy {
+    /// The command, as shown.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Command(c) | Self::Template(c) => c,
+        }
+    }
+}
+
+/// The first command in the "what to do" section [`render`] gives `err`, or `None` when no step
+/// of it is a command (or the error has no such section).
 ///
 /// What a report that lists several problems at once (`gea doctor`) offers as each one's fix, so
 /// that it and the failing command it stands in for always say the same thing.
-pub fn first_remedy(err: &Error) -> Option<String> {
+pub fn first_remedy(err: &Error) -> Option<Remedy> {
     advise(&err.kind, &err.ctx).todo.iter().find_map(|line| {
         line.frags.iter().find_map(|f| match f {
-            Frag::Cmd(c) => Some(c.clone()),
+            Frag::Cmd(c) => Some(Remedy::Command(c.clone())),
+            Frag::Template(t) => Some(Remedy::Template(t.clone())),
             Frag::Plain(_) | Frag::Url(_) | Frag::Literal(_) => None,
         })
     })
@@ -1554,7 +1598,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     ))
                     .todo(
                         Line::text("2. or trust it for this instance only: ")
-                            .and_cmd(here(ctx, Some(host), "config set ca_file /path/to/ca.pem", None))
+                            .and_blank(here(ctx, Some(host), "config set ca_file /path/to/ca.pem", None))
                             .hang(3),
                     )
                     .todo(Line::note(
@@ -1651,19 +1695,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("cause", cause)
             .todo(Line::text("check the proxy settings and access requirements."))
             .todo(Line::step(1, "env | grep -i proxy").and_text("  (proxy settings)"))
-            .todo(
-                Line::text("2. exclude this host from the proxy: ")
-                    .and_cmd(format!(
+            .todo({
+                let lead = Line::text("2. exclude this host from the proxy: ");
+                let lead = match ctx.host.as_deref() {
+                    Some(host) => lead.and_cmd(format!(
                         "NO_PROXY={} gea auth status",
-                        crate::dry_run::shell_word(ctx.host.as_deref().unwrap_or("git.example.org"))
-                    ))
-                    .hang(3),
-            ),
+                        crate::dry_run::shell_word(host)
+                    )),
+                    // No host known: an example, to fill in.
+                    None => lead.and_blank("NO_PROXY=git.example.org gea auth status"),
+                };
+                lead.hang(3)
+            }),
 
         // -------------------------------------------------------------- config and auth
         NoHostConfigured => a
             .todo(Line::text("log in to your Gitea server:"))
-            .todo(Line::step(1, "gea auth login --host git.example.org"))
+            .todo(Line::step(1, blank("gea auth login --host git.example.org")))
             .todo(Line::note(
                 "use the server address without /api/v1.",
             )),
@@ -1750,7 +1798,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "WebAuthn cannot be completed without a browser, so this account cannot sign in \
                  from the command line. Enrol TOTP alongside it, then:",
             ))
-            .todo(Line::step(1, command("auth login --with-password --otp 123456", Some(host.as_str()), None)))
+            .todo(Line::step(1, blank(command("auth login --with-password --otp 123456", Some(host.as_str()), None))))
             .todo(Line::note(
                 "or use a dedicated account for automation, with TOTP or no second factor.",
             ))
@@ -1921,7 +1969,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "password authentication requires a two-factor code for this account.",
             ))
-            .todo(Line::step(1, here(ctx, Some(host), "--otp 123456 <command>", None)).and_text("  (the current code)"))
+            .todo(Line::step(1, blank(here(ctx, Some(host), "--otp 123456 <command>", None))).and_text("  (the current code)"))
             .todo(Line::step(2, command("auth login", Some(host.as_str()), None)).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
@@ -1978,22 +2026,22 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
                     ))
-                    .todo(Line::step(1, login("--ssh-agent-key SHA256:…")).and_text("  (an ed25519 key)")),
+                    .todo(Line::step(1, blank(login("--ssh-agent-key SHA256:…"))).and_text("  (an ed25519 key)")),
                 SignFailure::KeyNotInAgent => a
                     .todo(Line::text("add the key to the agent, or name one it holds:"))
                     .todo(Line::step(1, "ssh-add -l").and_text("  (the keys it holds)"))
-                    .todo(Line::step(2, "ssh-add <key file>")),
+                    .todo(Line::step(2, blank("ssh-add <key file>"))),
                 SignFailure::AgentKeyAmbiguous(ids) => {
                     let mut a = a;
                     for (i, id) in ids.iter().enumerate() {
                         a = if i == 0 { a.fact("agent keys", id) } else { a.cont(id.clone()) };
                     }
                     a.todo(Line::text("name the key to sign with:"))
-                        .todo(Line::step(1, login("--ssh-agent-key SHA256:…")))
+                        .todo(Line::step(1, blank(login("--ssh-agent-key SHA256:…"))))
                 }
                 SignFailure::EncryptedKeyNoPrompt => a
                     .todo(Line::text("let ssh-agent hold the decrypted key, and sign through it:"))
-                    .todo(Line::step(1, "ssh-add <key file>"))
+                    .todo(Line::step(1, blank("ssh-add <key file>")))
                     .todo(Line::step(2, login("--ssh-agent-key"))),
                 SignFailure::UnsupportedKeyType(_) => a
                     .todo(Line::text(
@@ -2002,12 +2050,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::step(1, "ssh-keygen -t ed25519")),
                 SignFailure::RsaFile => a
                     .todo(Line::text("add the key to ssh-agent and sign through it:"))
-                    .todo(Line::step(1, "ssh-add <key file>"))
+                    .todo(Line::step(1, blank("ssh-add <key file>")))
                     .todo(Line::step(2, login("--ssh-agent-key"))),
                 SignFailure::Unreadable(reason) => a
                     .fact("reason", reason)
                     .todo(Line::text("check the file, or log in again with another key:"))
-                    .todo(Line::step(1, login("--ssh-key <key file>"))),
+                    .todo(Line::step(1, blank(login("--ssh-key <key file>")))),
             }
         }
 
@@ -2023,11 +2071,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             BasicRefusal::TooManyOtpAttempts => a
                 .fact("host", host)
                 .todo(Line::text("wait a few minutes, then try again with a fresh code."))
-                .todo(Line::step(1, "gea --otp <CODE> <command>")),
+                .todo(Line::step(1, blank("gea --otp <CODE> <command>"))),
             BasicRefusal::InvalidOtp => a
                 .fact("host", host)
                 .todo(Line::text("codes change every 30 seconds and each works once; use the current one."))
-                .todo(Line::step(1, "gea --otp <CODE> <command>")),
+                .todo(Line::step(1, blank("gea --otp <CODE> <command>"))),
             BasicRefusal::WrongPassword => a
                 .fact("host", host)
                 .todo(Line::text(
@@ -2057,11 +2105,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "unlock or enable the keyring, or use one of these alternatives:",
             ))
             .todo(
-                Line::step(1, "gea auth login --host git.example.org --insecure-storage")
+                Line::step(1, blank("gea auth login --host git.example.org --insecure-storage"))
                     .and_text("  (a 0600 file)")
                     .hang(3),
             )
-            .todo(Line::step(2, "GEA_TOKEN=<token> gea auth status").and_text("  (environment only)"))
+            .todo(Line::step(2, blank("GEA_TOKEN=<token> gea auth status")).and_text("  (environment only)"))
             .todo(Line::note(
                 "set GEA_CREDENTIAL_STORE to env, file, or keyring to select a storage backend.",
             )),
@@ -2093,13 +2141,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             );
             logout.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "or remove the entry with " } else { "and " };
-                a.todo(Line::text(lead).and_cmd(command.clone()))
+                // A masked address is not the one to type: the reader puts theirs back first.
+                if command.contains(crate::http::redact::MASK) {
+                    a.todo(Line::text(lead).and_blank(command.clone()))
+                } else {
+                    a.todo(Line::text(lead).and_cmd(command.clone()))
+                }
             })
         }
         Warning { fix: WarningFix::LogOut(commands), .. } => {
             commands.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
-                a.todo(Line::text(lead).and_cmd(command.clone()))
+                // A masked address is not the one to type: the reader puts theirs back first.
+                if command.contains(crate::http::redact::MASK) {
+                    a.todo(Line::text(lead).and_blank(command.clone()))
+                } else {
+                    a.todo(Line::text(lead).and_cmd(command.clone()))
+                }
             })
         }
         // Stdin is read once: importing `-` again reads nothing, so the input goes to a file.
@@ -2144,7 +2202,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "to log in as {asked}, sign with one of {asked}'s keys; list the agent's:"
                     )))
                     .todo(Line::text("").and_cmd("ssh-add -l"))
-                    .todo(Line::text("then: ").and_cmd(login(" --ssh-agent-key SHA256:…")))
+                    .todo(Line::text("then: ").and_blank(login(" --ssh-agent-key SHA256:…")))
                     .todo(Line::text("or, for a key file: ").and_cmd(login(" --ssh-key FILE"))),
             }
         }
@@ -2162,7 +2220,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         ),
         Warning { fix: WarningFix::SetOneOf { var, values }, .. } => a.todo(
             Line::text("set it to one of the values gea reads: ")
-                .and_cmd(format!("export {var}=<{}>", values.join("|"))),
+                .and_blank(format!("export {var}=<{}>", values.join("|"))),
         ),
         Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
             .todo(Line::text("a newer gea applies them: ").and_cmd("gea upgrade"))
@@ -2182,17 +2240,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ),
         Warning { fix: WarningFix::SetAgain { key, host }, .. } => a
             .todo(Line::text("set it again, if you want it:"))
-            .todo(Line::text("").and_cmd(command(&format!("config set {key} VALUE"), Some(host), None))),
+            .todo(Line::text("").and_blank(command(&format!("config set {key} VALUE"), Some(host), None))),
         Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
             .todo(Line::text("set the certificate first, then its key, if you want them:"))
-            .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
-            .todo(Line::step(2, command("config set client_key FILE", Some(host), None))),
+            .todo(Line::step(1, blank(command("config set client_cert FILE", Some(host), None))))
+            .todo(Line::step(2, blank(command("config set client_key FILE", Some(host), None)))),
         Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
             "nothing to set again: {header} cannot be configured, and the next save leaves it out."
         ))),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
-            .todo(Line::text("").and_cmd(
+            // Replaces every header with this one, so it is advice to weigh, not a command to run.
+            .todo(Line::text("").and_blank(
                 command_with("config set headers", &[&format!("{header}:")], Some(host), None)
                     .to_string(),
             )),
@@ -2227,7 +2286,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text("trust the instance's CA instead, then turn the setting off:"))
                     .todo(Line::step(
                         1,
-                        command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None),
+                        blank(command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None)),
                     ))
                     .todo(Line::step(2, command("config unset insecure", Some(host.as_str()), None))),
             };
@@ -2335,7 +2394,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("host", host.to_string())
             .fact("risk", "anything on the network path can read your token")
             .todo(Line::text("trust the instance's CA certificate instead, then turn the setting off:"))
-            .todo(Line::step(1, command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None)))
+            .todo(Line::step(1, blank(command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None))))
             .todo(Line::step(2, command("config unset insecure", Some(host.as_str()), None))),
 
         ConnectionSetting { host, key, path, reason } => {
@@ -2351,7 +2410,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text("remove the header at fault, leaving the others:"))
                     .todo(Line::step(1, command("config get headers", Some(host), None)))
                     .todo(
-                        Line::step(2, command("config set headers 'NAME:'", Some(host), None))
+                        Line::step(2, blank(command("config set headers 'NAME:'", Some(host), None)))
                             .and_text("   (NAME from step 1)"),
                     ),
                 crate::config::InstanceKey::CaFile
@@ -2378,13 +2437,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "specify a repository or run the command from a Git checkout.",
             ))
-            .todo(Line::step(1, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (name it explicitly)"))
+            .todo(Line::step(1, blank(here_command(ctx, None, "<command>", None).flag("-R owner/name").to_string())).and_text("  (name it explicitly)"))
             .todo(Line::text("2. or cd into a clone and try again"))
             .todo(Line::note("GEA_REPO=owner/name works too, for a shell session or a CI job.")),
 
         RepoNotResolved { tried } => attempts(a, tried)
             .todo(Line::text("specify a repository or save a default for this checkout."))
-            .todo(Line::step(1, here_command(ctx, None, "<command>", None).flag("-R owner/name")))
+            .todo(Line::step(1, blank(here_command(ctx, None, "<command>", None).flag("-R owner/name").to_string())))
             .todo(Line::step(2, "gea repo set-default").and_text("  (remember it for this checkout)"))
             .todo(Line::note("-R also accepts host/owner/name and a full URL.")),
 
@@ -2398,7 +2457,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "choose which remote repository to use.",
             ))
             .todo(Line::step(1, "gea repo set-default").and_text("  (save the choice in Git config)"))
-            .todo(Line::step(2, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (choose for one command)"))
+            .todo(Line::step(2, blank(here_command(ctx, None, "<command>", None).flag("-R owner/name").to_string())).and_text("  (choose for one command)"))
         }
 
         RemoteHostUnknown { remote, host, ssh_alias_for: Some(configured) } => a
@@ -2949,7 +3008,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("2. ask for the access you need, or, as an instance admin, act as")
                     .hang(3),
             )
-            .todo(Line::text("   someone who has it with ").and_cmd("--sudo <user>")),
+            .todo(Line::text("   someone who has it with ").and_blank("--sudo <user>")),
 
         ServerError { status, server_message } => a
             .fact("status", status.to_string())
@@ -3103,7 +3162,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // explanation the user gets, so write it as advice rather than as a complaint.
         Usage(_) => a
             .todo(Line::step(1, "gea --help"))
-            .todo(Line::step(2, "gea raw search <words>").and_text("  (find the operation you want)")),
+            .todo(Line::step(2, blank("gea raw search <words>")).and_text("  (find the operation you want)")),
 
         UnknownJsonField { given, available, suggest } => {
             let a = a.fact("asked for", given).fact("did you mean", suggest.as_deref().unwrap_or_default());
@@ -3127,7 +3186,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             a.fact("message", message)
                 .todo(Line::text("correct the jq expression using the error above."))
                 .todo(
-                    Line::step(1, format!("{} > /tmp/p.json", here(ctx, None, "api repos/OWNER/REPO/pulls", None)))
+                    Line::step(1, blank(format!("{} > /tmp/p.json", here(ctx, None, "api repos/OWNER/REPO/pulls", None))))
                         .and_text("  then iterate with jq locally")
                         .hang(3),
                 )
@@ -3202,7 +3261,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                             .hang(3),
                     )
                     .todo(
-                        Line::step(2, here(ctx, None, "pr create --head <branch>", None))
+                        Line::step(2, blank(here(ctx, None, "pr create --head <branch>", None)))
                             .and_text("  (create from a branch instead)"),
                     ),
 
@@ -3210,7 +3269,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "AGit requires a topic. Reuse it when updating the same pull request.",
                     ))
-                    .todo(Line::step(1, here(ctx, None, "pr create --agit --topic <name>", None)))
+                    .todo(Line::step(1, blank(here(ctx, None, "pr create --agit --topic <name>", None))))
                     .todo(Line::note(
                         "--topic defaults to the current branch name.",
                     )),
@@ -3220,7 +3279,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "check the server response above for the reason.",
                     ))
                     .todo(
-                        Line::step(1, here(ctx, None, "pr create --head <branch>", None))
+                        Line::step(1, blank(here(ctx, None, "pr create --head <branch>", None)))
                             .and_text("  (if you can push a branch)"),
                     )
                     .todo(Line::note(
@@ -3414,7 +3473,7 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
                      naming a version:",
                 )),
             };
-            a.todo(Line::step(1, "gea upgrade v<version>").and_text("  (asks github.com, not the API)"))
+            a.todo(Line::step(1, blank("gea upgrade v<version>")).and_text("  (asks github.com, not the API)"))
                 .todo(Line::text("2. find the newest version at ").and_url(RELEASES_URL).hang(3))
                 .todo(Line::note("this is a failed check, not an answer: gea may or may not be current."))
         }
@@ -3426,7 +3485,7 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
                 "no entry is tagged vX.Y.Z and published, so there is nothing to compare \
                  against. Name a version instead:",
             ))
-            .todo(Line::step(1, "gea upgrade v<version>"))
+            .todo(Line::step(1, blank("gea upgrade v<version>")))
             .todo(Line::text("2. find one at ").and_url(RELEASES_URL).hang(3)),
 
         Download { url, cause, failure } => {
@@ -4936,8 +4995,57 @@ mod tests {
         signed.credential_kind = Some(CredentialKind::SshSignature);
         let err = Error { kind: Box::new(kind), ctx: Box::new(signed) };
         let first = first_remedy(&err).expect("a command");
+        let first = first.as_str();
         assert!(first.starts_with("gea user key add"), "{first}");
         assert!(first.contains("--host b.example"), "{first}");
+    }
+
+    /// The words a remedy writes for something to fill in. Only for the test below, which
+    /// makes sure each is written as a [`Frag::Template`] where the remedy is built.
+    const BLANKS: &[&str] = &[
+        "123456", "VALUE", "FILE", "NAME", "ALIAS", "TITLE", "REMOTE", "NEW-URL", "PATH", "TOKEN",
+        "HOST", "NUMBER", "KEY", "OWNER", "REPO",
+    ];
+
+    fn looks_like_a_blank(cmd: &str) -> bool {
+        // `<key file>`, `<command>`; not a redirect such as `</dev/null` or `2>/dev/null`.
+        let angled = cmd.match_indices('<').any(|(i, _)| {
+            cmd[i + 1..].starts_with(|c: char| c.is_alphabetic()) && cmd[i..].contains('>')
+        });
+        angled
+            || cmd.contains("/path/to/")
+            || cmd.contains("config set headers")
+            || cmd.split_whitespace().any(|w| {
+                w.starts_with("SHA256:")
+                    || BLANKS.contains(
+                        &w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'),
+                    )
+            })
+    }
+
+    /// Bug this prevents: a remedy with a blank to fill in (`VALUE`, `<key file>`, `SHA256:…`)
+    /// offered as a command to run as it is (doctor's `fix`), because the blank was only
+    /// guessed at from the text. Each is written as a template where the remedy is built.
+    #[test]
+    fn every_remedy_with_a_blank_is_written_as_a_template() {
+        let kinds_of = [CredentialKind::Pat, CredentialKind::Oauth2, CredentialKind::SshSignature];
+        let mut offenders = std::collections::BTreeSet::new();
+        for kind in all_variants() {
+            for credential in kinds_of {
+                let mut c = ctx();
+                c.credential_kind = Some(credential);
+                for line in advise(&kind, &c).todo {
+                    for frag in &line.frags {
+                        if let Frag::Cmd(cmd) = frag
+                            && looks_like_a_blank(cmd)
+                        {
+                            offenders.insert(format!("{}: {cmd}", variant_name(&kind)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "{}", offenders.into_iter().collect::<Vec<_>>().join("\n"));
     }
 
     /// Whether every `needle` in `cmd` sits inside a single-quoted shell word.
@@ -6780,7 +6888,11 @@ mod tests {
             .flat_map(|l| &l.frags)
             .filter_map(|f| match f {
                 Frag::Cmd(c) if c.starts_with("gea ") => Some(c.clone()),
-                Frag::Cmd(_) | Frag::Plain(_) | Frag::Url(_) | Frag::Literal(_) => None,
+                Frag::Cmd(_)
+                | Frag::Template(_)
+                | Frag::Plain(_)
+                | Frag::Url(_)
+                | Frag::Literal(_) => None,
             })
             .collect()
     }

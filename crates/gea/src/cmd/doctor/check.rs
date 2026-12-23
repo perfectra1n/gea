@@ -239,15 +239,19 @@ impl Fix {
         self.map_commands(|c| format!("{c} | Set-Content -Encoding utf8 {path}"))
     }
 
-    /// A command gea's error renderer already wrote out ([`render::first_remedy`]), kept from
-    /// an error that could not be. One that cannot run as it is shown is [advice](Fix::advice).
-    pub fn rendered(command: String) -> Self {
-        if runs_as_shown(&command) { Self::command(command) } else { Self::advice(&command) }
+    /// The first command of a remedy gea's error renderer wrote ([`render::first_remedy`]): a
+    /// command to run as it is, or, where the remedy has a blank to fill in, [advice](Fix::advice).
+    /// Which it is was said where the remedy was written, never guessed from its text.
+    pub fn rendered(remedy: render::Remedy) -> Self {
+        match remedy {
+            render::Remedy::Command(command) => Self::command(command),
+            render::Remedy::Template(template) => Self::advice(&template),
+        }
     }
 
     /// The first command of the remedy gea prints for `err`, so a check and a command that fails
-    /// the same way say the same thing. `None` when that remedy has no command in it; advice
-    /// when it cannot run as it is shown ([`Fix::rendered`]).
+    /// the same way say the same thing ([`Fix::rendered`]). `None` when that remedy has no
+    /// command in it.
     pub fn from_error(err: &Error) -> Option<Self> {
         render::first_remedy(err).map(Self::rendered)
     }
@@ -262,45 +266,6 @@ impl Fix {
     pub fn as_str(&self) -> &str {
         &self.text
     }
-}
-
-/// The words a remedy writes for something the reader fills in.
-const PLACEHOLDERS: &[&str] = &[
-    // An example one-time code.
-    "123456", "VALUE", "FILE", "NAME", "ALIAS", "TITLE", "REMOTE", "NEW-URL", "PATH", "TOKEN",
-    "HOST", "NUMBER", "KEY", "OWNER", "REPO",
-];
-
-/// Whether `command`, as a remedy shows it, can be run as it is: not when it holds a placeholder
-/// to fill in ([`PLACEHOLDERS`], `/path/to/`), and not `config set headers`, which replaces every
-/// header with the one given. (An upper-case word that is a real argument, `-X POST`, is not a
-/// placeholder.)
-fn runs_as_shown(command: &str) -> bool {
-    // `<CODE>`, `<key file>`: something to fill in, and a redirect to a shell. A real value with
-    // `<` or `>` in it is quoted, and rare enough in a remedy that advice costs nothing.
-    let angled = command.contains(['<', '>']);
-    let placeholder = command.split_whitespace().any(|word| {
-        // `SHA256:…`: a key's fingerprint, to be filled in.
-        if word.starts_with("SHA256:") || names_an_example_host(word) {
-            return true;
-        }
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-        PLACEHOLDERS.contains(&word)
-    });
-    let placeholder = angled || placeholder;
-    !placeholder && !command.contains("/path/to/") && !command.contains("config set headers")
-}
-
-/// Whether `word` names one of the hosts reserved for examples (RFC 2606: `example.org`,
-/// `.com`, `.net`, and any name under them), which a remedy writes for a host to fill in.
-fn names_an_example_host(word: &str) -> bool {
-    word.split(['/', ':', '=', '@', '\'', '"'])
-        .map(|part| part.trim_end_matches('.').to_ascii_lowercase())
-        .any(|part| {
-            ["example.org", "example.com", "example.net"]
-                .iter()
-                .any(|e| part == *e || part.ends_with(&format!(".{e}")))
-        })
 }
 
 impl std::fmt::Display for Fix {
@@ -497,30 +462,32 @@ mod tests {
     /// shell comment, which does nothing pasted.
     #[test]
     fn a_remedy_that_cannot_run_as_shown_is_advice() {
-        for advice in [
+        use render::Remedy;
+        for template in [
             "gea config set pager VALUE --host forge.test",
             "gea config set ca_file /path/to/ca.pem --host forge.test",
-            "gea config set headers x-proxy: --host forge.test",
-            "gea config set headers 'NAME:' --host forge.test",
-            "gea config set ssh_host ALIAS --host forge.test",
-            "gea --otp <CODE> <command>",
-            "gea auth login --host git.example.org",
-            "NO_PROXY=git.example.org gea auth status",
-            "gea auth login --host https://example.org",
-            "gea auth login --ssh-key <key file> --host forge.test",
             "ssh-add <key file>",
-            "gea auth login --with-password --otp 123456 --host forge.test",
-            "gea auth login --ssh-agent-key SHA256:… --host forge.test",
-            "gea <command> -R owner/name --host forge.test",
         ] {
-            let fix = Fix::rendered(advice.to_owned());
-            assert!(fix.as_str().starts_with("# "), "{advice} -> {fix}");
+            let fix = Fix::rendered(Remedy::Template(template.to_owned()));
+            assert_eq!(fix.as_str(), format!("# {template}"));
         }
-        let fix = Fix::rendered("gea auth login --host 'forge.test'".to_owned());
-        assert_eq!(fix.as_str(), "gea auth login --host 'forge.test'");
-        // An upper-case word that is a real argument is not a placeholder.
-        let api = "gea api -X DELETE repos/o/r/labels/1 --host forge.test";
-        assert_eq!(Fix::rendered(api.to_owned()).as_str(), api);
+        // Bug this prevents: a real host that happens to read like an example, or a word that
+        // happens to read like a blank, turned into advice by guessing from the text. A command
+        // with nothing to fill in stays a command, whatever it names.
+        for real in [
+            "gea auth login --host 'forge.test'",
+            "gea auth login --host gitea.example.com",
+            "gea api -X DELETE repos/o/r/labels/1 --host forge.test",
+            "gea issue view 123456 --host forge.test",
+        ] {
+            assert_eq!(Fix::rendered(Remedy::Command(real.to_owned())).as_str(), real);
+        }
+        // What the error renderer marks as a template reaches doctor as advice.
+        let e = Error::new(gitea_core::error::ErrorKind::TwoFactorRequired {
+            host: "forge.test".into(),
+        });
+        let fix = Fix::from_error(&e).expect("a remedy");
+        assert!(fix.as_str().starts_with("# "), "{fix}");
     }
 
     /// Bug this prevents: several fixes joined with `;` where one is advice (`# …`), so every

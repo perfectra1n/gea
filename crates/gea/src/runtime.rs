@@ -119,7 +119,7 @@ pub struct Kept(std::sync::Arc<std::sync::Mutex<Vec<Warned>>>);
 pub struct Warned {
     pub about: About,
     pub headline: String,
-    pub remedy: Option<String>,
+    pub remedy: Option<render::Remedy>,
 }
 
 /// What a kept warning is about, and so who reports it.
@@ -221,7 +221,7 @@ pub enum CredentialState {
     Signed { source: TokenSource, key: String },
     /// A credential was found and cannot be used (an SSH key that will not load): requests go
     /// out anonymous. `reason` is why, and `fix` the first remedy gea gives for it.
-    Unusable { source: TokenSource, reason: String, fix: Option<String> },
+    Unusable { source: TokenSource, reason: String, fix: Option<render::Remedy> },
 }
 
 impl CredentialState {
