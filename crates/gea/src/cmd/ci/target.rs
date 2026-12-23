@@ -317,6 +317,11 @@ async fn resolve_branch(
         let selector = selector.map(|s| if hidden(&s) { pr.number.to_string() } else { s });
         return from_pr(slug.clone(), &pr, selector);
     }
+    // OWNER the repository's own owner: BRANCH is the repository's own branch, and with no
+    // pull request from it, its tip answers.
+    let own = fork.filter(|(owner, _)| owner.eq_ignore_ascii_case(&slug.owner)).map(|(_, b)| b);
+    let branch = own.unwrap_or(branch);
+    let fork = fork.filter(|_| own.is_none());
     let sha = match resolve::branch_tip(api, slug, branch).await {
         // An answer that says there is no such branch: Gitea's is a 404 (`GetBranch` looks the
         // name up and finds none); a 400 or 422, or a 500 saying the name is invalid, says as
@@ -875,6 +880,24 @@ mod tests {
             let said = gitea_core::error::render::error_line(&e);
             assert!(said.contains("fork") && said.contains(typed), "{said}");
         }
+    }
+
+    /// Bug this prevents: `gea ci o:main` in `o/r`, the repository's own owner, refused as a
+    /// fork with no pull request, though `main` is the repository's own branch. With no pull
+    /// request from it, it is that branch's tip.
+    #[tokio::test]
+    async fn the_repositorys_own_owner_colon_branch_is_its_branch() {
+        let fake = on(
+            on_fn(with_settings(testing::transport()), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                paged(c, "[]")
+            }),
+            "GET",
+            "/api/v1/repos/o/r/branches/main",
+            Canned::json(200, format!(r#"{{"name":"main","commit":{{"id":"{SHA}"}}}}"#)),
+        );
+        let api = testing::api(Arc::new(fake));
+        let r = resolve_branch(&api, &slug(), "O:main", Some("O:main".into())).await.unwrap();
+        assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
     }
 
     /// Bug this prevents: `gea ci OWNER:BRANCH` for a fork since deleted refused as though no
