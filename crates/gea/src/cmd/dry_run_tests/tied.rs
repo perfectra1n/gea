@@ -45,6 +45,9 @@ const PATHS: &[&[&str]] = &[
     // A web page of a repository, spelled out or by placeholder.
     &["web", "POST", "o/r/projects/3/delete"],
     &["web", "{owner}/{repo}/settings"],
+    // The API, reached through `gea web`, as `gea api` reaches it.
+    &["web", "DELETE", "api/v1/repos/o/r"],
+    &["web", "/api/v1/repos/o/r/issues"],
 ];
 
 /// Whether `call` (`METHOD /path`) is about one repository.

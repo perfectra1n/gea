@@ -173,8 +173,9 @@ async fn execute(
     let method = method(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
-    // A page of a repository or its owner, on a host that is only a guess, is asked nowhere.
-    if names_an_owner(&path) {
+    // A page of a repository or its owner, on a host that is only a guess, is asked nowhere; nor
+    // is an API route about a repository, reached through here as `gea api` reaches it.
+    if names_an_owner(&path) || api_route_names_a_repository(&method, &path) {
         rt.refuse_a_guessed_host(globals)?;
     }
     // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
@@ -583,6 +584,16 @@ fn classify(
         Some(m) => format!("{} {path}: {m}", resp.status.as_u16()),
         None => format!("{} {path}", resp.status),
     }))
+}
+
+/// Whether `path` is an API route (`api/v1/…`) about one repository, as
+/// [`crate::api::names_repository`] decides it for `gea api`.
+fn api_route_names_a_repository(method: &str, path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    path.get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("api/v1/"))
+        .and_then(|_| path.get(6..))
+        .is_some_and(|rest| crate::api::names_repository(&method.to_ascii_uppercase(), rest))
 }
 
 /// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`): every
