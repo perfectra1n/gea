@@ -182,19 +182,28 @@ fn stands_alone(text: &[u8], at: usize, end: usize, needle: &Needle) -> bool {
         && (!ends_word || starts_after_a_word(&text[end..]) || text[end..].starts_with(b"\x1b["))
 }
 
-/// A needle for `secret` inside its own address alone, `:secret@` and `%3Asecret%40`: its
-/// delimiters kept.
-fn in_its_address(secret: &str) -> [Needle; 3] {
-    let encoded = format!("%3A{}%40", every_byte(secret));
-    [
-        Needle { text: format!(":{secret}@").into_bytes(), keep_before: 1, keep_after: 1 },
-        Needle { text: lower_hex(&encoded).into_bytes(), keep_before: 3, keep_after: 3 },
-        Needle {
-            text: format!("%3A{}%40", every_byte(secret)).into_bytes(),
-            keep_before: 3,
-            keep_after: 3,
-        },
-    ]
+/// The needles for `secret` inside its own address alone, `:secret@`, in every spelling a
+/// credential has ([`ENCODINGS`] and [`CHAINS`]): the address encoded whole (`%3Asecret%40`,
+/// `%3Aa+b%40`) or the password alone (`:a%20b@`), and each escaped as output escapes it. Its
+/// delimiters are kept.
+fn in_its_address(secret: &str) -> Vec<Needle> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (_, encode) in ENCODINGS {
+        let (colon, at) = (encode(":"), encode("@"));
+        let whole = (encode(&format!(":{secret}@")), colon.len(), at.len());
+        let alone = (format!(":{}@", encode(secret)), 1, 1);
+        for (text, keep_before, keep_after) in [whole, alone] {
+            for chain in CHAINS {
+                // `:` and `@` pass every escaping as they are, so the ends stay as long.
+                let text = escaped(&text, chain);
+                if seen.insert(text.clone()) {
+                    out.push(Needle { text: text.into_bytes(), keep_before, keep_after });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The shortest piece of a password looked for on its own. A shorter one is too likely to be
@@ -258,37 +267,32 @@ impl Typed {
         passwords.dedup();
         let mut stdout = Needles::default();
         let mut stderr = Needles::default();
+        // What each password may have besides what it must, a fair share of the cap.
+        let share = MOST_NEEDLES.div_ceil(passwords.len().max(1));
         // Each password's pieces, longest first.
         let mut pieces: Vec<Vec<String>> = Vec::new();
-        for (index, secret) in passwords.iter().enumerate() {
+        for secret in &passwords {
             let length = secret.chars().count();
             if length < SHORTEST_NEEDLE || secret.bytes().all(|b| b.is_ascii_digit()) {
-                stdout.must.extend(in_its_address(secret));
-                stderr.must.extend(in_its_address(secret));
+                let address = in_its_address(secret);
+                stdout.add(address.clone());
+                stderr.add(address);
                 continue;
             }
             if length < SHORTEST_ON_STDOUT {
-                stdout.must.extend(in_its_address(secret));
+                stdout.add(in_its_address(secret));
             }
+            let spelled = Spelled::of(secret, share);
+            if length >= SHORTEST_ON_STDOUT {
+                stdout.add(spelled.must.iter().chain(&spelled.may).cloned().map(Needle::whole));
+            }
+            stderr.add(spelled.must.into_iter().chain(spelled.may).map(Needle::whole));
+            let long = |p: &&str| {
+                p.chars().count() >= SHORTEST_PIECE && !p.bytes().all(|b| b.is_ascii_digit())
+            };
             let mut own: Vec<String> = Vec::new();
-            for (variant_rank, variant) in variants(secret).into_iter().enumerate() {
-                let long = |p: &&str| {
-                    p.chars().count() >= SHORTEST_PIECE && !p.bytes().all(|b| b.is_ascii_digit())
-                };
+            for variant in &spelled.variants {
                 own.extend(variant.split(splits).filter(long).map(str::to_owned));
-                for (spelling_rank, (primary, spelled)) in
-                    spellings(&variant).into_iter().enumerate()
-                {
-                    let needle = Needle::whole(spelled);
-                    let rank = (spelling_rank, variant_rank, index);
-                    // Its own spelling, as typed and as decoded, and its primary encodings, of
-                    // every credential, whatever the cap.
-                    let must = primary && (variant_rank == 0 || variant_rank == DECODED);
-                    if length >= SHORTEST_ON_STDOUT {
-                        stdout.add(must, rank, needle.clone());
-                    }
-                    stderr.add(must, rank, needle);
-                }
             }
             own.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
             own.dedup();
@@ -311,14 +315,8 @@ impl Typed {
                 }
             }
         }
-        let pieces = kept_pieces;
-        let mut stderr = stderr.kept();
-        for piece in pieces.into_iter().map(Needle::whole) {
-            if !stderr.contains(&piece) {
-                stderr.push(piece);
-            }
-        }
-        Self { stdout: Matcher::of(stdout.kept()), stderr: Matcher::of(stderr) }
+        stderr.add(kept_pieces.into_iter().map(Needle::whole));
+        Self { stdout: Matcher::of(stdout.kept), stderr: Matcher::of(stderr.kept) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -397,44 +395,24 @@ impl Typed {
     }
 }
 
-/// The needles of one stream as they are gathered: those every credential has, and the others,
-/// ranked, of which the most telling are kept up to the cap.
+/// The needles of one stream as they are gathered, each once: what every credential must have,
+/// and its share of the others ([`Spelled`]).
 #[derive(Default)]
 struct Needles {
-    must: Vec<Needle>,
-    may: Vec<((usize, usize, usize), Needle)>,
+    kept: Vec<Needle>,
+    seen: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl Needles {
-    fn add(&mut self, must: bool, rank: (usize, usize, usize), needle: Needle) {
-        if needle.text.is_empty() || needle.text == MASK.as_bytes() {
-            return;
-        }
-        match must {
-            true => self.must.push(needle),
-            false => self.may.push((rank, needle)),
-        }
-    }
-
-    fn kept(mut self) -> Vec<Needle> {
-        let mut kept: Vec<Needle> = Vec::new();
-        for needle in self.must {
-            if !kept.contains(&needle) {
-                kept.push(needle);
+    fn add(&mut self, needles: impl IntoIterator<Item = Needle>) {
+        for needle in needles {
+            if needle.text.is_empty() || needle.text == MASK.as_bytes() {
+                continue;
+            }
+            if self.seen.insert(needle.text.clone()) {
+                self.kept.push(needle);
             }
         }
-        self.may.sort_by_key(|(rank, _)| *rank);
-        let mut more = 0;
-        for (_, needle) in self.may {
-            if more == MOST_NEEDLES {
-                break;
-            }
-            if !kept.contains(&needle) {
-                kept.push(needle);
-                more += 1;
-            }
-        }
-        kept
     }
 }
 
@@ -866,9 +844,6 @@ fn opens_with_a_host(rest: &str) -> bool {
     bracketed || plain
 }
 
-/// Where [`variants`] puts the decoded spelling, after the five of the one as typed.
-const DECODED: usize = 5;
-
 /// `secret`, and what a reader may have made of it before printing: decoded, a `\` read as a
 /// `/` (`gea api`) or taken away as a shell's escape (an alias's words), spaces turned into `-`
 /// as a wiki page's title has them, or into `+`.
@@ -885,54 +860,119 @@ fn variants(secret: &str) -> Vec<String> {
     out
 }
 
-/// How `s` is spelled where a message, a request's path, a JSON report or a shell prints it.
-///
-/// Each with whether it is primary. Every encoding of it (as typed, percent-encoded as a path
-/// segment and as a path, in either case of hex, as a form and as a URL has it) is escaped by
-/// each of [`ESCAPES`], the very functions output escapes text with, once and then twice over:
-/// a new escaping added there is a new spelling here. Once over a primary encoding is primary,
-/// and every credential has those whatever the cap.
-fn spellings(s: &str) -> Vec<(bool, String)> {
-    let encodings = [
-        (true, s.to_owned()),
-        (true, every_byte(s)),
-        (true, every_byte(s).replace("%2F", "/")),
-        // A percent escape is read in either case: `%2f` is `%2F`.
-        (true, lower_hex(&every_byte(s))),
-        (true, lower_hex(&every_byte(s)).replace("%2f", "/")),
-        (false, encode::form(s)),
-        (false, lower_hex(&encode::form(s))),
-        (false, as_a_url_has_it(s)),
-    ];
-    let mut out = Vec::new();
-    for (primary, encoded) in encodings {
-        let once: Vec<String> = ESCAPES.iter().map(|(_, escape)| escape(&encoded)).collect();
-        out.extend(once.iter().map(|spelled| (primary, spelled.clone())));
-        for spelled in &once {
-            out.extend(ESCAPES.iter().map(|(_, escape)| (false, escape(spelled))));
-        }
-    }
-    out
+/// The spellings of one credential: what it must have, and what it may, up to its share.
+struct Spelled {
+    /// What a reader may have made of it ([`variants`]), each once.
+    variants: Vec<String>,
+    /// As typed and as decoded, each primary encoding of it ([`ENCODINGS`]), through each
+    /// chain of escapings output really applies ([`CHAINS`]): whatever the cap.
+    must: Vec<String>,
+    /// The others: the other variants, and the other encodings, in that order, up to `share`.
+    may: Vec<String>,
 }
+
+impl Spelled {
+    fn of(secret: &str, share: usize) -> Self {
+        let mut unique: Vec<String> = Vec::new();
+        for variant in variants(secret) {
+            if !unique.contains(&variant) {
+                unique.push(variant);
+            }
+        }
+        let variants = unique;
+        let decoded = super::percent_decoded(secret).into_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut must, mut may) = (Vec::new(), Vec::new());
+        for variant in &variants {
+            let own = *variant == secret || *variant == decoded;
+            let mut encodings_seen = std::collections::BTreeSet::new();
+            for (primary, encode) in ENCODINGS {
+                let encoded = encode(variant);
+                // An encoding that changes nothing spells nothing new.
+                if !encodings_seen.insert(encoded.clone()) {
+                    continue;
+                }
+                let needed = own && *primary;
+                // Once its share is full, nothing optional is spelled at all.
+                if !needed && may.len() >= share {
+                    continue;
+                }
+                for chain in CHAINS {
+                    let spelled = escaped(&encoded, chain);
+                    if !seen.insert(spelled.clone()) {
+                        continue;
+                    }
+                    if needed {
+                        must.push(spelled);
+                    } else if may.len() < share {
+                        may.push(spelled);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Self { variants, must, may }
+    }
+}
+
+/// How a value is encoded where it is printed, each with whether it is primary (a credential
+/// has those whatever the cap): as typed; percent-encoded as a path segment and as a path, in
+/// either case of hex, and again (`%2520`); and, besides, as a form and as a URL has it.
+type Encode = fn(&str) -> String;
+
+const ENCODINGS: &[(bool, Encode)] = &[
+    (true, str::to_owned),
+    (true, every_byte),
+    (true, |s| lower_hex(&every_byte(s))),
+    (true, |s| every_byte(s).replace("%2F", "/")),
+    (true, |s| lower_hex(&every_byte(s)).replace("%2f", "/")),
+    (true, |s| every_byte(&every_byte(s))),
+    (false, encode::form),
+    (false, |s| lower_hex(&encode::form(s))),
+    (false, as_a_url_has_it),
+];
 
 /// One way output escapes text it prints.
 type Escape = fn(&str) -> String;
 
-/// Every way output escapes text it prints: a message quoting a value as Rust does (`{:?}`), a
-/// JSON report (serde_json, which escapes a control character as `\u0001` and nothing beyond
-/// ASCII), a command to paste in single quotes, and the defanging every message, cell and
-/// prompt goes through ([`crate::text`]: a control character in caret form, `^A`, `^[`, `^?`;
-/// a name's and prose's sets). As typed first.
-const ESCAPES: &[(&str, Escape)] = &[
-    ("as typed", str::to_owned),
-    ("Rust", quoted),
-    ("JSON", json),
-    // A path segment encoded again: `%2520` for a space.
-    ("percent-encoded", every_byte),
-    ("shell", |s| s.replace('\'', r"'\''")),
-    ("a name, defanged", |s| crate::text::escape_unprintable(s).into_owned()),
-    ("prose, defanged", |s| crate::text::escape_unprintable_text(s).into_owned()),
+/// A message quoting a value as Rust does (`{:?}`).
+const RUST: Escape = quoted;
+/// A JSON report or document (serde_json: a control character as `\u0001`, nothing beyond
+/// ASCII escaped).
+const JSON: Escape = json;
+/// A command to paste, in single quotes.
+const SHELL: Escape = |s| s.replace('\'', r"'\''");
+/// The defanging every message, cell and prompt goes through ([`crate::text`]): a control
+/// character in caret form (`^A`, `^[`, `^?`), with a name's set and with prose's.
+const NAME: Escape = |s| crate::text::escape_unprintable(s).into_owned();
+const PROSE: Escape = |s| crate::text::escape_unprintable_text(s).into_owned();
+
+/// The escapings output applies, in the orders it composes them, innermost first: a value as
+/// it is; quoted by a message, by a JSON report, by a command to paste; defanged; and those a
+/// JSON error report wraps a message in (a quoted value, a defanged one, a command), a JSON
+/// string inside a JSON document, a command a message quotes, and a quoted value quoted again.
+/// Nothing else stacks in gea's output, so nothing else is spelled.
+const CHAINS: &[&[Escape]] = &[
+    &[],
+    &[RUST],
+    &[JSON],
+    &[SHELL],
+    &[NAME],
+    &[PROSE],
+    &[RUST, JSON],
+    &[JSON, JSON],
+    &[NAME, JSON],
+    &[PROSE, JSON],
+    &[SHELL, JSON],
+    &[SHELL, RUST],
+    &[RUST, RUST],
 ];
+
+/// `s` through each escaping of `chain`, innermost first.
+fn escaped(s: &str, chain: &[Escape]) -> String {
+    chain.iter().fold(s.to_owned(), |text, escape| escape(&text))
+}
 
 /// `s` with the hex digits of its percent escapes in lower case.
 fn lower_hex(s: &str) -> String {
@@ -1555,5 +1595,65 @@ mod tests {
             let said = typed.masked_whole(text);
             assert!(!said.contains("z9tail"), "{text} -> {said}");
         }
+    }
+
+    /// **Security.** Bug this prevents: a short password, masked only inside its own address,
+    /// printed where that address is escaped or encoded: in a pretty JSON body, Rust-quoted in a
+    /// message, or with its spaces as `%20` or `+`.
+    #[test]
+    fn a_short_password_is_masked_in_its_address_however_that_is_spelled() {
+        let typed = Typed::of(["https://u:pw\"x1@h.example/o/r"]);
+        let body = serde_json::json!({ "body": "see https://u:pw\"x1@h.example/x" });
+        let pretty = serde_json::to_string_pretty(&body).unwrap();
+        assert!(!typed.masked_whole(&pretty).contains("pw\\\"x1"), "{pretty}");
+        let typed = Typed::of(["https://u:p\"w@h.example/o/r"]);
+        let said = format!("{:?} is no name", "https://u:p\"w@h.example/o/r");
+        assert!(!typed.masked(&said).contains("p\\\"w"), "{said}");
+        let typed = Typed::of(["https://u:a b c@h.example/o/r"]);
+        for text in ["GET /u%3Aa%20b%20c%40h", "GET /u:a%20b%20c@h", "form u%3Aa+b+c%40h"] {
+            let said = typed.masked_whole(text);
+            assert!(!said.contains("a%20b") && !said.contains("a+b"), "{text} -> {said}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: with a few passwords typed, the twice-escaped spelling of
+    /// one (Rust-quoted, then a JSON error report) left out by the cap, so the report printed it.
+    #[test]
+    fn every_credential_keeps_the_escapings_that_stack() {
+        for count in [5, 8] {
+            let passwords: Vec<String> =
+                (0..count).map(|i| format!("q\"w\\e\u{1}{i}rtyuiop")).collect();
+            let values: Vec<String> =
+                passwords.iter().map(|p| format!("https://u:{p}@h.example/o/r")).collect();
+            let typed = Typed::of(&values);
+            for password in &passwords {
+                let message = format!("no repository {password:?}");
+                let defanged = crate::text::escape_unprintable(password).into_owned();
+                for text in [json(&message), json(&json(password)), json(&defanged)] {
+                    let said = typed.masked(&text);
+                    assert!(!said.contains("rtyuiop"), "{count}: {text} -> {said}");
+                }
+            }
+        }
+    }
+
+    /// Bug this prevents: gea slow to start with a password typed, every spelling of it made
+    /// by every escaping of every other; or with many, as a long `--body` of addresses has.
+    #[test]
+    fn collecting_is_quick() {
+        let started = std::time::Instant::now();
+        let _ = Typed::of(["https://u:s3cr3t\"pa ss\\word@h.example/o/r"]);
+        let one = started.elapsed();
+        let body: Vec<String> =
+            (0..1000).map(|i| format!("https://u:p4ss\"w0rd {i}@h{i}.example/o/r")).collect();
+        let started = std::time::Instant::now();
+        let typed = Typed::of([format!("--body={}", body.join(" "))]);
+        let many = started.elapsed();
+        assert!(!typed.is_empty());
+        eprintln!("one credential: {one:?}; a thousand in a body: {many:?}");
+        // Generous, for a debug build on a busy machine: a release build is well under a
+        // millisecond for one and 200 ms for a thousand.
+        assert!(one < std::time::Duration::from_millis(20), "{one:?}");
+        assert!(many < std::time::Duration::from_secs(4), "{many:?}");
     }
 }
