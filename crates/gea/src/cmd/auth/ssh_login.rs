@@ -135,7 +135,14 @@ pub(super) fn run(
         let mut creds =
             setup.credentials(Some(&target.key)).insecure_storage(args.insecure_storage);
         let grant = Grant { scopes: Vec::new(), kind: Some(common::SIGNED_KIND) };
-        let source = creds.store(&mut setup.hosts, &target.key, &me.login, &doc.into(), grant)?;
+        let source = creds.store(
+            &mut setup.hosts,
+            &target.key,
+            &me.login,
+            &doc.into(),
+            grant,
+            gitea_core::config::Storing::Login,
+        )?;
         if let Some(login) =
             setup.hosts.get_mut(&target.key).and_then(|entry| entry.login_mut(&me.login))
         {

@@ -401,12 +401,13 @@ async fn dispatch(
 
     // The ref is settled first: the workflow is looked up, prompted for and checked as it is
     // on the ref it will run on, not as the default branch has it.
+    let in_checkout = args.git_ref.is_none() && support::resolve::checkout_is_of(rt, here).await?;
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
         // The checkout's branch says something only about the checkout's repository.
         // Git that cannot be run, or that finds no checkout, makes this no checkout: the
         // default branch is the answer, as it was before a checkout was asked about.
-        None if support::resolve::checkout_is_of(rt, here).await => {
+        None if in_checkout => {
             support::resolve::current_or_default_branch(rt.git(), api, &slug).await?
         }
         None => support::resolve::default_branch(api, &slug).await?,

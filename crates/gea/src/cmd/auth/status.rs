@@ -142,6 +142,8 @@ struct Row {
     /// Read from the store and never checked over the network: a session is verified by being
     /// used, and asking a status question should not mint one as a side effect.
     web: Option<(TokenSource, String)>,
+    /// The variable (`GEA_USER`, …) that selects this login for every command, when one does.
+    selected_by: Option<String>,
     /// `Ok(is_admin)` on success; the classified failure otherwise.
     outcome: std::result::Result<bool, Error>,
 }
@@ -231,8 +233,23 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // it records which store actually answered, and `take_warnings` drains onto stderr — both are
     // order-sensitive, and neither touches the network, so there is nothing here to overlap.
     let mut pending: Vec<Pending> = Vec::new();
+    let mut passed_over: Vec<String> = Vec::new();
     for key in &selected {
+        // `GEA_USER` naming no login on the host: gathered, and said once for every such host.
+        if globals.login_for(common::env(), &setup.hosts, key).note.is_some() {
+            passed_over.push(key.to_string());
+        }
         pending.extend(plan_host(&mut setup, key, globals));
+    }
+    if let Some((user, var)) =
+        gitea_core::config::env_user(common::env()).map(|v| (v.value, v.name))
+        && !passed_over.is_empty()
+    {
+        crate::cmd::support::warn(&format!(
+            "note: {var} names {}, which is no login on {}; using each host's own login",
+            defang_line(&user),
+            passed_over.join(", ")
+        ));
     }
 
     // Phase 2, concurrent. This is the only part that talks to a server, and it is the one loop in
@@ -315,6 +332,8 @@ struct Pending {
     /// Read from the store and never checked over the network: a session is verified by being
     /// used, and asking a status question should not mint one as a side effect.
     web: Option<(TokenSource, String)>,
+    /// The variable (`GEA_USER`, …) that selects this login for every command, when one does.
+    selected_by: Option<String>,
     /// The client to ask `GET /user` with, or the failure that already settled this row — no
     /// token, an unusable URL. An `Err` here becomes the row's `outcome` untouched, so phase 2
     /// never has to re-derive a diagnosis phase 1 already made.
@@ -347,6 +366,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 expires_at,
                 ssh_key,
                 web,
+                selected_by,
                 check,
             } = p;
             let outcome = match check {
@@ -366,6 +386,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 expires_at,
                 ssh_key,
                 web,
+                selected_by,
                 outcome,
             }
         })
@@ -399,6 +420,9 @@ fn again(e: &Error) -> Error {
 /// certificate and headers must never reach another.
 fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pending> {
     let only = globals.login.as_deref();
+    // The login the environment selects for every command (`GEA_USER`), said on its row.
+    let choice = globals.login_for(common::env(), &setup.hosts, key);
+    let env_pick = choice.by.filter(|b| b != "--login").zip(choice.login);
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
     // An error here — a CA file that went missing — fails this host's rows, not the others'.
     let conn = crate::runtime::connection(globals, &setup.config, Some(entry));
@@ -512,6 +536,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
             expires_at,
             ssh_key,
             web,
+            selected_by: env_pick.as_ref().filter(|(_, l)| *l == login).map(|(by, _)| by.clone()),
             check,
         });
     }
@@ -530,6 +555,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
             expires_at: None,
             ssh_key: None,
             web: None,
+            selected_by: None,
             check: Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
         });
     }
@@ -572,6 +598,9 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             }
         }
         writeln!(out, "  - Active account: {}", row.active && row.active_host)?;
+        if let Some(var) = &row.selected_by {
+            writeln!(out, "  - Selected by {var}: commands on {} use this login", row.host)?;
+        }
         writeln!(out, "  - Credential store: {}", common::store_label(row.store))?;
         match &row.source {
             Some(s) => writeln!(out, "  - Token kept in: {}", common::source_label(s))?,
@@ -652,6 +681,7 @@ mod tests {
             expires_at: None,
             ssh_key: None,
             web: None,
+            selected_by: None,
             outcome: if ok {
                 Ok(false)
             } else {

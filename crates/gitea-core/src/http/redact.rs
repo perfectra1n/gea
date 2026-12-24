@@ -290,7 +290,9 @@ fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
         }
         let from = floor.max(emitted);
         floor = at + 1;
-        let start = pending.or_else(|| credential_start(&s[from..at]).map(|i| from + i));
+        // Right after another `@`, what follows is that address's host.
+        let after_at = s[..from].ends_with('@');
+        let start = pending.or_else(|| credential_start(&s[from..at], after_at).map(|i| from + i));
         let Some(start) = start else { continue };
         let scheme_relative = s[..start].ends_with("//");
         // A trailer or header in front of an address (`Signed-off-by:alice@example.com`) is
@@ -321,7 +323,7 @@ const SCHEME_LIKE: &[&str] =
 /// Where in `before`, the text from the last whitespace up to an `@`, a credential starts:
 /// after a scheme-relative `//`, or at a `user:password` whose user is not [`SCHEME_LIKE`].
 /// `None` when what stands there is no credential: a plain login (`git`), or nothing.
-fn credential_start(before: &str) -> Option<usize> {
+fn credential_start(before: &str, after_at: bool) -> Option<usize> {
     // A leading bracket or quote, and a `key=` in front of the address, are not part of it.
     let lead = before.len() - before.trim_start_matches(['(', '[', '<', '"', '\'', '`']).len();
     let mut start = lead;
@@ -330,8 +332,14 @@ fn credential_start(before: &str) -> Option<usize> {
         return (!after.is_empty() && !after.contains('/')).then_some(start + 2);
     }
     rest.find(':')?;
-    // Within a word, the address before this one ends at its path's last `/`.
-    if let Some(slash) = before[start..].rfind('/') {
+    // Within a word, the address before this one ends at its path's last `/`, when what is
+    // before the `/` is an address (a host, dotted or with a port) and a `user:password`
+    // follows it. Otherwise the `/` is the password's (`ada:s3/cr:3t`), and the word is read
+    // whole.
+    if let Some(slash) = before[start..].rfind('/')
+        && before[start + slash + 1..].contains(':')
+        && names_a_host(&before[start..start + slash], after_at && start == lead)
+    {
         start += slash + 1;
     }
     // The user is a word: it starts after the punctuation in front of it (a `key=`, JSON's
@@ -344,7 +352,25 @@ fn credential_start(before: &str) -> Option<usize> {
     })?;
     let (user, password) = (&word[from..colon], &word[colon + 1..]);
     let scheme_like = SCHEME_LIKE.iter().any(|s| s.eq_ignore_ascii_case(user));
-    (!password.is_empty() && !scheme_like).then_some(start + from)
+    // `scheme://`: a URL's, which the first pass masked already, not a user and a password.
+    let a_scheme = password.starts_with("//");
+    (!password.is_empty() && !scheme_like && !a_scheme).then_some(start + from)
+}
+
+/// Whether `prefix`, what is before a `/` within a word, starts with an address's host: after
+/// any `user:password@`, a dotted name, or a name with a numeric port after a userinfo (in
+/// `prefix`, or just before it: `after_at`). A name
+/// and a port with nothing before them reads as a user and a password as well (`ada:2024`), and
+/// is no address.
+fn names_a_host(prefix: &str, after_at: bool) -> bool {
+    let first = prefix.split('/').next().unwrap_or_default();
+    let (userinfo, host) = first.rsplit_once('@').map_or((after_at, first), |(_, h)| (true, h));
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    let named = !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let dotted = port.is_empty() && name.contains('.');
+    let ported = userinfo && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    named && (dotted || ported)
 }
 
 /// What a user name in front of a password never holds, so the user starts after it.
@@ -577,13 +603,24 @@ pub fn is_sensitive_query(name: &str) -> bool {
     is_sensitive_name(name) || SENSITIVE_QUERY_NAMES.iter().any(|q| q.eq_ignore_ascii_case(name))
 }
 
-/// Redact a header value if the header is sensitive, otherwise pass it through.
+/// Redact a header value if the header is sensitive, or the URLs in one that carries URLs
+/// (`Location`, `Link`), otherwise pass it through.
 ///
 /// The auth *scheme* is preserved (`token <redacted>`, `Basic <redacted>`) because it is
 /// diagnostically load-bearing and not itself a secret: the single most common auth bug
 /// against this API is sending a bare token with no `token ` prefix, and a log line that says
 /// `Authorization: <redacted>` cannot tell you whether that happened.
 pub fn header_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
+    // A header whose value is a URL (a redirect's `Location`), or that holds some (`Link`,
+    // `Refresh`): the URLs' userinfo and secret query parameters are masked, the rest kept.
+    const ONE_URL: &[&str] = &["location", "content-location", "referer", "origin"];
+    const URLS: &[&str] = &["link", "refresh"];
+    if ONE_URL.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        return url(value);
+    }
+    if URLS.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        return urls_in_text(value);
+    }
     if !is_sensitive_header(name) {
         return Cow::Borrowed(value);
     }
@@ -1429,6 +1466,27 @@ mod tests {
     /// Bug this prevents: an address with a credential and no scheme passed over by the text
     /// masking, so a scheme-relative `//user:pass@host/…`, or a `user:pass@host:o/r` remote,
     /// printed its password wherever text is masked. A plain login and look-alikes are left be.
+    /// Bug this prevents: `gea web -i` and `gea api -i` printing a redirect's `Location` (and
+    /// the other headers that carry a URL) as sent, a token in its query or a password in its
+    /// userinfo included. The URLs in them are masked; the rest of the header is kept.
+    #[test]
+    fn a_header_holding_a_url_is_masked() {
+        for (name, value) in [
+            ("Location", "https://h.test/o/r?token=s3cret"),
+            ("location", "https://me:s3cret@h.test/o/r"),
+            ("Content-Location", "/o/r?access_token=s3cret"),
+            ("Link", "<https://h.test/x?page=2&token=s3cret>; rel=\"next\""),
+            ("Refresh", "0; url=https://me:s3cret@h.test/"),
+            ("Referer", "https://h.test/?token=s3cret"),
+        ] {
+            let shown = header_value(name, value);
+            assert!(!shown.contains("s3cret"), "{name}: {shown}");
+            assert!(shown.contains("h.test") || shown.contains("/o/r"), "{name}: {shown}");
+        }
+        assert_eq!(header_value("Location", "/o/r/projects/3"), "/o/r/projects/3");
+        assert_eq!(header_value("Content-Type", "text/html"), "text/html");
+    }
+
     #[test]
     fn addresses_without_a_scheme_lose_their_credentials_in_text() {
         for (text, want) in [
@@ -1464,6 +1522,20 @@ mod tests {
             // In JSON the credential starts after the quote that opens its string.
             ("{\"url\":\"ada:s3cret@forge.test/x\"}", "{\"url\":\"<redacted>@forge.test/x\"}"),
             ("[\"a\",\"ada:s3cret@forge.test\"]", "[\"a\",\"<redacted>@forge.test\"]"),
+            // A password holding a `/`, with no address before it in the word.
+            ("push ada:s3/cr3t@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            ("ada:a/b/c@forge.test:o/r.git", "<redacted>@forge.test:o/r.git"),
+            // A `:` after the `/` too: what is before the `/` is no address, so still one word.
+            ("push ada:s3/cr:3t@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            // A password of digits before the `/` reads as a port too: the word is still one.
+            ("push ada:2024/pa:ss@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            // After an address with a port, a credential starts after its path.
+            (
+                "u:p@gitea:3000/x/v:q@forge.test/y",
+                "<redacted>@gitea:3000/x/<redacted>@forge.test/y",
+            ),
+            // After an address, a credential starts after its path.
+            ("h.test/x/u:p@forge.test/o/r", "h.test/x/<redacted>@forge.test/o/r"),
             // A password holding a quote and a `:` is masked whole.
             ("ada:p\"a:ss@forge.test/x", "<redacted>@forge.test/x"),
             // A password with an `@` in it: the userinfo runs to the last `@` before the host.
@@ -1495,6 +1567,8 @@ mod tests {
             "u:p@h/x",
             // A commit trailer or mail header written without its space names an address, and
             // no host follows it: no credential.
+            // A URL masked already is left as it is, its scheme included.
+            "\"https://<redacted>@forge.test/o/r/pulls/42\"",
             "Signed-off-by:alice@example.com",
             "Co-authored-by:bob@example.org and more",
             "Reviewed-by:carol@example.org",

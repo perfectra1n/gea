@@ -848,6 +848,15 @@ pub struct Credentials<'a> {
     warnings: Vec<ErrorKind>,
 }
 
+/// Why a credential is stored, which [`Credentials::store`] must be told: a login this run made
+/// (`auth login`, a web sign-in, an import), which every save in the run keeps; or a renewal of
+/// one (an OAuth refresh, a web session renewed), which keeps nothing another gea removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storing {
+    Login,
+    Renewal,
+}
+
 impl<'a> Credentials<'a> {
     /// Reads `GEA_CREDENTIAL_STORE` from `env`. An unrecognised value is ignored with a
     /// warning rather than being fatal — a typo in a CI variable should not stop the job
@@ -1127,8 +1136,9 @@ impl<'a> Credentials<'a> {
         login: &str,
         token: &SecretString,
         grant: Grant<'_>,
+        storing: Storing,
     ) -> Result<TokenSource> {
-        self.store_in(hosts, host, login, Slot::Api, token, grant)
+        self.store_in(hosts, host, login, Slot::Api, token, grant, storing)
     }
 
     /// [`Credentials::store`], for any slot.
@@ -1137,6 +1147,7 @@ impl<'a> Credentials<'a> {
     /// because it is a property of the identity rather than of the secret; a web session
     /// passes [`Grant::default`], which leaves whatever the API token already recorded
     /// untouched (`add_login` only overwrites what it is given).
+    #[allow(clippy::too_many_arguments, reason = "each is a different thing the store needs")]
     pub fn store_in(
         &mut self,
         hosts: &mut Hosts,
@@ -1145,7 +1156,14 @@ impl<'a> Credentials<'a> {
         slot: Slot,
         token: &SecretString,
         grant: Grant<'_>,
+        storing: Storing,
     ) -> Result<TokenSource> {
+        // A login is this run's before the store saves it, so every save in the run keeps it
+        // where another gea logged it out meanwhile ([`Hosts::logged_in`]); a renewal is not,
+        // so a login another gea logged out stays out.
+        if storing == Storing::Login {
+            hosts.logged_in(host, login);
+        }
         // Record the identity first so `hosts.toml` is consistent even if the secret write
         // fails; being listed without a token yields "not authenticated", which is true.
         hosts.add_login(host, login, None, grant.scopes, grant.kind)?;
@@ -1157,6 +1175,12 @@ impl<'a> Credentials<'a> {
         };
 
         if target == CredentialStore::Keyring {
+            // What the keyring held before, for a login whose save fails to put back: a
+            // re-login's old token still works, and is the one `hosts.toml` still points at.
+            let before = match storing {
+                Storing::Login => self.keyring.get(host, login, slot, hosts).ok().flatten(),
+                Storing::Renewal => None,
+            };
             let wrote = self.set_in(CredentialStore::Keyring, host, login, slot, token, hosts);
             match wrote {
                 Ok(source) => {
@@ -1165,7 +1189,24 @@ impl<'a> Credentials<'a> {
                     // whose refresh token is already spent. Recorded even in a dry run.
                     self.file.delete(host, login, slot, hosts)?;
                     hosts.set_cached_store(host, CredentialStore::Keyring);
-                    hosts.save_if_dirty()?;
+                    // A login unsaved leaves the keyring as it was: the old token put back for a
+                    // re-login (it still works, and `hosts.toml` still points at it), the new one
+                    // taken out for a new login (nothing would find it), so the new one is saved
+                    // nowhere, as said. A renewal's login is saved already, and the server has let
+                    // the old secret go: the renewed one stays, and the failed save is said.
+                    if let Err(e) = hosts.save_if_dirty() {
+                        if storing == Storing::Login {
+                            let keyring = CredentialStore::Keyring;
+                            if let Some(old) = &before {
+                                let _ =
+                                    self.set_in(keyring, host, login, slot, old.secret(), hosts);
+                            } else {
+                                let _ = self.delete_in(keyring, host, login, slot, hosts);
+                            }
+                        }
+                        return Err(e);
+                    }
+                    self.kept_unless_gone(hosts, host, login, slot, storing)?;
                     return Ok(source);
                 }
                 // Fall through to the file store. Losing the login entirely because the
@@ -1189,7 +1230,28 @@ impl<'a> Credentials<'a> {
         // keyring would be read first, and hold the stale copy.
         hosts.set_cached_store(host, kind);
         hosts.save_if_dirty()?;
+        self.kept_unless_gone(hosts, host, login, slot, storing)?;
         Ok(source)
+    }
+
+    /// A renewal whose login another gea logged out while it ran (the save left the login out):
+    /// the secret just written is no one's, and is taken back out of every store, so none is
+    /// left behind; and the renewal is refused, as the login is not there to renew.
+    fn kept_unless_gone(
+        &mut self,
+        hosts: &mut Hosts,
+        host: &HostKey,
+        login: &str,
+        slot: Slot,
+        storing: Storing,
+    ) -> Result<()> {
+        if storing != Storing::Renewal || hosts.get(host).and_then(|e| e.login(login)).is_some() {
+            return Ok(());
+        }
+        for kind in [CredentialStore::Keyring, CredentialStore::File] {
+            let _ = self.delete_in(kind, host, login, slot, hosts);
+        }
+        Err(Error::new(ErrorKind::NotAuthenticated { host: host.to_string() }))
     }
 
     /// Removes **every** credential for a login, from every store that could hold one. Keyring
@@ -1353,6 +1415,184 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a login's second save (the store saves the login, then `auth login`
+    /// saves the active host and login) no longer knowing the login was this run's, so a
+    /// logout another gea made in between took it out again, and `active_login` named nobody.
+    /// Every save in the run knows the logins it made, as `auth login` makes them.
+    #[test]
+    fn a_logout_between_a_logins_two_saves_keeps_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let start = "active = \"h.example\"\n\n[[hosts]]\nname = \"h.example\"\n\
+                     url = \"https://h.example\"\nactive_login = \"old\"\n\
+                     credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"old\"\n\
+                     token = \"old-token\"\n";
+        crate::config::write_atomic(&path, start, Some(0o600)).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        let env = MapEnv::new().with(STORE_VAR, "file");
+        let mut creds = Credentials::new(&env);
+        // As `auth login --with-token` stores a verified token.
+        hosts.logged_in(&key, "new");
+        creds
+            .store(&mut hosts, &key, "new", &"new-token".into(), Grant::default(), Storing::Login)
+            .unwrap();
+        // Another gea logs `new` out between the two saves.
+        let mut other = Hosts::load_at(&path).unwrap();
+        let mut theirs = Credentials::new(&env);
+        theirs.forget(&mut other, &key, "new").unwrap();
+        other.remove_login(&key, "new").unwrap();
+        other.save_if_dirty().unwrap();
+        hosts.set_active(&key).unwrap();
+        hosts.select_login(&key, "new").unwrap();
+        hosts.save_if_dirty().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        let entry = saved.get(&key).unwrap();
+        assert!(entry.login("new").is_some(), "{:?}", std::fs::read_to_string(&path));
+        assert_eq!(entry.active_login.as_deref(), Some("new"));
+    }
+
+    /// Bug this prevents: a login whose token reached the keyring but whose `hosts.toml` save
+    /// failed, leaving a secret nothing records the login of, so nothing finds it again, while
+    /// `auth login` said the credential was saved nowhere. The keyring entry is taken back out,
+    /// so it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_whose_save_fails_leaves_no_secret_in_the_keyring() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gea");
+        std::fs::create_dir(&config).unwrap();
+        let path = config.join("hosts.toml");
+        crate::config::write_atomic(
+            &path,
+            "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n",
+            Some(0o600),
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let env = MapEnv::new();
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let stored =
+            creds.store(&mut hosts, &key, "ada", &"tok".into(), Grant::default(), Storing::Login);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stored.is_err(), "the save fails");
+        let left = creds.keyring.get(&key, "ada", Slot::Api, &hosts).unwrap();
+        assert!(left.is_none(), "the secret stayed in the keyring");
+    }
+
+    /// Bug this prevents: a re-login whose `hosts.toml` save failed deleting the keyring entry
+    /// outright, which held the old token that was still working: a full disk logged the user
+    /// out. The entry is put back as it was before the login wrote it.
+    #[cfg(unix)]
+    #[test]
+    fn a_relogin_whose_save_fails_keeps_the_old_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gea");
+        std::fs::create_dir(&config).unwrap();
+        let path = config.join("hosts.toml");
+        crate::config::write_atomic(
+            &path,
+            "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+             active_login = \"ada\"\ncredential_store = \"keyring\"\n\n\
+             [[hosts.logins]]\nuser = \"ada\"\n",
+            Some(0o600),
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let env = MapEnv::new();
+        let keyring = FakeKeyring::new().holding("h.example", "ada", Slot::Api, "old");
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(keyring));
+        let stored = creds.store(
+            &mut hosts,
+            &key,
+            "ada",
+            &"new".into(),
+            Grant { scopes: vec!["read:user".into()], kind: None },
+            Storing::Login,
+        );
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stored.is_err(), "the save fails");
+        let left = creds.keyring.get(&key, "ada", Slot::Api, &hosts).unwrap();
+        assert_eq!(left.map(|t| t.expose().to_owned()).as_deref(), Some("old"));
+    }
+
+    /// Bug this prevents: an OAuth refresh whose `hosts.toml` save failed taking the renewed
+    /// token back out of the keyring, though the server has already let the old one go: the
+    /// user was logged out by a full disk. A renewal keeps its secret, and says the save failed.
+    #[cfg(unix)]
+    #[test]
+    fn a_renewal_whose_save_fails_keeps_the_renewed_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gea");
+        std::fs::create_dir(&config).unwrap();
+        let path = config.join("hosts.toml");
+        crate::config::write_atomic(
+            &path,
+            "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+             active_login = \"ada\"\ncredential_store = \"keyring\"\n\n\
+             [[hosts.logins]]\nuser = \"ada\"\n",
+            Some(0o600),
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let env = MapEnv::new();
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let stored = creds.store(
+            &mut hosts,
+            &key,
+            "ada",
+            &"renewed".into(),
+            Grant::OAUTH2,
+            Storing::Renewal,
+        );
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stored.is_err(), "the save fails");
+        let left = creds.keyring.get(&key, "ada", Slot::Api, &hosts).unwrap();
+        assert_eq!(left.map(|t| t.expose().to_owned()).as_deref(), Some("renewed"));
+    }
+
+    /// Bug this prevents: an OAuth refresh (or a renewed web session) racing `auth logout` in
+    /// another gea: the renewed secret written to the keyring, the save then leaving the login
+    /// out as logged out, and the secret staying in the keyring, no one's, until found. A renewal
+    /// whose login is gone takes its secret back out, and says so.
+    #[test]
+    fn a_renewal_racing_a_logout_leaves_no_secret_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let with_ada = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+                        active_login = \"ada\"\ncredential_store = \"keyring\"\n\n\
+                        [[hosts.logins]]\nuser = \"ada\"\n";
+        crate::config::write_atomic(&path, with_ada, Some(0o600)).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        // Another gea logs ada out meanwhile.
+        let gone = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n";
+        crate::config::write_atomic(&path, gone, Some(0o600)).unwrap();
+        let env = MapEnv::new();
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let renewed = creds.store(
+            &mut hosts,
+            &key,
+            "ada",
+            &"renewed".into(),
+            Grant::OAUTH2,
+            Storing::Renewal,
+        );
+        assert!(renewed.is_err(), "the login is gone");
+        let left = creds.keyring.get(&key, "ada", Slot::Api, &hosts).unwrap();
+        assert!(left.is_none(), "the renewed secret stayed in the keyring");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("renewed"));
+    }
+
     /// Bug this prevents: a Gitea Actions job's token sent to whichever instance a runner's
     /// `hosts.toml` made active. An environment token is for the instance the environment names
     /// and no other; with none named, it is for whichever host the command targets.
@@ -1503,7 +1743,15 @@ mod tests {
             .with_preference(CredentialStore::Keyring)
             .record_store(false)
             .with_keyring(Box::new(Shared(&keyring)));
-        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        dry.store(
+            &mut hosts,
+            &key,
+            "perf3ct",
+            &"renewed".into(),
+            Grant::default(),
+            Storing::Renewal,
+        )
+        .unwrap();
         let mut hosts = Hosts::load_at(hosts.path()).unwrap();
         let mut next = Credentials::new(&env)
             .with_preference(CredentialStore::Keyring)
@@ -1522,7 +1770,15 @@ mod tests {
         let mut dry = Credentials::new(&env)
             .record_store(false)
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        dry.store(
+            &mut hosts,
+            &key,
+            "perf3ct",
+            &"renewed".into(),
+            Grant::default(),
+            Storing::Renewal,
+        )
+        .unwrap();
         let mut hosts = Hosts::load_at(hosts.path()).unwrap();
         let mut next = Credentials::new(&env).with_keyring(Box::new(Shared(&keyring)));
         let got = next.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
@@ -1555,6 +1811,7 @@ mod tests {
                 "perf3ct",
                 &"tok-123".into(),
                 Grant { scopes: vec!["read:repository".into()], kind: None },
+                Storing::Login,
             )
             .unwrap();
         assert!(matches!(source, TokenSource::Keyring { .. }));
@@ -1609,8 +1866,9 @@ mod tests {
         let env = MapEnv::new();
         let mut creds = Credentials::new(&env)
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        let source =
-            creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default()).unwrap();
+        let source = creds
+            .store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default(), Storing::Login)
+            .unwrap();
         assert!(matches!(source, TokenSource::File { .. }));
         assert!(!creds.warnings().is_empty());
         let on_disk = std::fs::read_to_string(hosts.path()).unwrap();
@@ -1637,7 +1895,11 @@ mod tests {
         assert!(creds.token(&mut hosts, &key, "perf3ct").unwrap().is_none());
         assert_eq!(creds.effective_store(&hosts, &key), CredentialStore::Env);
         // And it refuses to pretend it saved anything.
-        assert!(creds.store(&mut hosts, &key, "perf3ct", &"x".into(), Grant::default()).is_err());
+        assert!(
+            creds
+                .store(&mut hosts, &key, "perf3ct", &"x".into(), Grant::default(), Storing::Login)
+                .is_err()
+        );
     }
 
     /// Bug this prevents: one run that found its token only in the environment recording
@@ -1686,7 +1948,9 @@ mod tests {
         let mut writer = Credentials::new(&empty)
             .with_keyring(Box::new(FakeKeyring::new()))
             .insecure_storage(true);
-        writer.store(&mut hosts, &key, "perf3ct", &"filetok".into(), Grant::default()).unwrap();
+        writer
+            .store(&mut hosts, &key, "perf3ct", &"filetok".into(), Grant::default(), Storing::Login)
+            .unwrap();
         let before = hosts.cached_store(&key);
 
         let env = MapEnv::new().with(STORE_VAR, "env").with("GITEA_TOKEN", "envtok");
@@ -1718,8 +1982,9 @@ mod tests {
         let mut creds = Credentials::new(&env)
             .with_keyring(Box::new(FakeKeyring::new()))
             .insecure_storage(true);
-        let source =
-            creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default()).unwrap();
+        let source = creds
+            .store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default(), Storing::Login)
+            .unwrap();
         assert!(matches!(source, TokenSource::File { .. }));
         assert!(std::fs::read_to_string(hosts.path()).unwrap().contains("tok"));
     }

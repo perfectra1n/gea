@@ -188,6 +188,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
     // or an unusable host is a usage error rather than a confusing 401.
     let mut setup = Setup::load()?;
+    // Before anything is asked: a login hosts.toml cannot record is no login.
+    setup.hosts.may_save()?;
     let term = Term::detect();
     let interactive = support::interact::may_prompt_for(&setup.config, globals.host.as_deref());
 
@@ -405,17 +407,11 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     let verified = Verified {
         token: &token.sha1,
         scopes: scopes.as_slice().to_vec(),
-        created: Some(Minted { name: &name, signed_in_as: &signed_in_as }),
+        created: Some(Minted { name: &name, signed_in_as: &signed_in_as, account: &user }),
     };
-    store_token(globals, args, setup, target, verified).map_err(|e| {
-        // The token exists on the server whatever happened here; say how to remove it.
-        // raw on purpose: the token name and account are the user's; the command defangs them
-        e.with_hint(format!(
-            "a token named {name} now exists on {user}'s account; remove it with: {}",
-            command_with("user token delete", &[name.as_str()], Some(key.as_str()), None)
-                .flag_value("--username", &user)
-        ))
-    })
+    // What the token's failure leaves is said where it fails: saved nowhere, or saved but not
+    // made the active login ([`store_token`]).
+    store_token(globals, args, setup, target, verified)
 }
 
 /// [`mint::mint`], asking once for a two-factor code when the account needs one and `--otp`
@@ -482,6 +478,34 @@ struct Verified<'a> {
 struct Minted<'a> {
     name: &'a TokenName,
     signed_in_as: &'a str,
+    /// The account's login, which the token was minted under.
+    account: &'a str,
+}
+
+impl Minted<'_> {
+    /// The hint for a failure that leaves this token on the server, saved nowhere.
+    fn saved_nowhere(&self, key: &HostKey) -> String {
+        // raw on purpose: the token name and account are the user's; the command defangs them
+        format!(
+            "a token named {} now exists on {}'s account, saved nowhere: remove it with: {}, or \
+             log in again once this is fixed",
+            self.name,
+            self.account,
+            command_with("user token delete", &[self.name.as_str()], Some(key.as_str()), None)
+                .flag_value("--username", self.account)
+        )
+    }
+}
+
+/// The hint for a login whose credential is saved but whose host and login were not made the
+/// active ones: the save that would have, refused.
+pub(super) fn saved_not_active(key: &HostKey, login: &str) -> String {
+    // raw on purpose: the login is the server's, the command defangs it
+    format!(
+        "the credential is saved, but {key} and {login} were not made the active host and \
+         login: {}",
+        command_with("auth switch", &[], Some(key.as_str()), None).flag_value("--login", login)
+    )
 }
 
 /// Whether `url` is an `http://` address, the scheme in any case (`HTTP://`, as hosts.toml may
@@ -590,10 +614,19 @@ fn store_token(
     let Verified { token, scopes, created } = verified;
     let key = &target.key;
     crate::runtime::block_on(async move {
-        let entry = HostEntry::from_input(&target.url)?;
-        let client = common::client_for(&entry, token, TokenSource::Flag, &target.connection)?;
+        // A token gea made is on the server from here on: until it is saved, a failure says so.
+        // "Saved nowhere" is so whether the store failed to write the secret or wrote it and
+        // could not save `hosts.toml`: then it takes the keyring's copy back out, since nothing
+        // would find it without the login recorded.
+        let nowhere = |e: gitea_core::Error| match created {
+            Some(minted) => e.with_hint(minted.saved_nowhere(key)),
+            None => e,
+        };
+        let entry = HostEntry::from_input(&target.url).map_err(nowhere)?;
+        let client = common::client_for(&entry, token, TokenSource::Flag, &target.connection)
+            .map_err(nowhere)?;
         // The one call that makes this command trustworthy.
-        let me = common::whoami(&client).await?;
+        let me = common::whoami(&client).await.map_err(nowhere)?;
 
         // Compared as the saved logins are looked up, exactly: `--login Alice` for alice is
         // filed under `alice`, which a later `--login Alice` would not find, so it is said. A
@@ -616,12 +649,22 @@ fn store_token(
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
         let shown = gitea_core::types::scope::join(&scopes);
-        let source =
-            creds.store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))?;
+        let source = creds
+            .store(
+                &mut setup.hosts,
+                key,
+                &me.login,
+                &token.into(),
+                Grant::pat(scopes),
+                gitea_core::config::Storing::Login,
+            )
+            .map_err(nowhere)?;
 
-        setup.hosts.set_active(key)?;
-        setup.hosts.select_login(key, &me.login)?;
-        setup.hosts.save_if_dirty()?;
+        // Saved: a failure from here on leaves the credential where it is, not the active one.
+        let not_active = |e: gitea_core::Error| e.with_hint(saved_not_active(key, &me.login));
+        setup.hosts.set_active(key).map_err(not_active)?;
+        setup.hosts.select_login(key, &me.login).map_err(not_active)?;
+        setup.hosts.save_if_dirty().map_err(not_active)?;
 
         // Printed after the store attempt, so a keyring that could not be reached is reported
         // together with the fallback that was used instead of it.

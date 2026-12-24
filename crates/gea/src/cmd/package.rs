@@ -604,6 +604,9 @@ pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
 }
 
 async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) -> Result<()> {
+    // The repository linked to is named without a host: in a checkout whose remote could be on
+    // either of two saved instances, the active one is a guess.
+    rt.certain_host(globals, None)?;
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let repo = link_target(&owner, &args.repo)?;
     let reach = support::Reach::of(globals);
@@ -1433,13 +1436,34 @@ async fn owner_for(
     purpose: Purpose,
 ) -> Result<String> {
     if let Some(o) = explicit {
+        // `--owner` names an owner and no host: in a checkout whose remote could be on either
+        // of two saved instances, the instance in use is a guess, and its `acme` may be another.
+        rt.certain_host(globals, None)?;
         return o.resolve(api).await;
     }
     let (lead, select) = (purpose.lead(), purpose.select());
-    if let Ok(ctx) = rt.repo(globals) {
-        let owner = ctx.slug.owner.clone();
-        support::note(rt.term(), &format!("{lead} {owner} (owner of {}). {select}", ctx.slug));
-        return Ok(owner);
+    match rt.repo(globals) {
+        Ok(ctx) => {
+            let owner = ctx.slug.owner.clone();
+            support::note(rt.term(), &format!("{lead} {owner} (owner of {}). {select}", ctx.slug));
+            return Ok(owner);
+        }
+        // A repository here that could not be settled (on either of two instances, two remotes
+        // alike, a login that is not saved, a remote named over https for a host saved over
+        // http) is no reason to act on the account's own.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::RemoteOnSeveralHosts { .. }
+                    | ErrorKind::AmbiguousRemote { .. }
+                    | ErrorKind::UnknownLogin { .. }
+            ) || gitea_core::config::Hosts::is_plain_http_refusal(&e) =>
+        {
+            return Err(e);
+        }
+        // No repository here that names an owner (outside a checkout, one on no instance gea
+        // knows, one git cannot read): the account's own packages, as the help says.
+        Err(_) => {}
     }
     let me = api
         .user()
@@ -2159,6 +2183,50 @@ mod whole_package {
         let fake = Arc::new(fake);
         let (result, _) = t::run_captured(argv, fake.clone(), FakeGit::not_a_repo);
         (result, fake)
+    }
+
+    /// Bug this prevents: `package delete` with no `--owner` in a checkout whose repository could
+    /// not be settled (its remote may be on either of two saved instances) taking the account's
+    /// own packages for the owner's and deleting those. Only outside a checkout of a repository
+    /// is the owner the account; any other failure to settle one is the command's.
+    #[test]
+    fn an_unsettled_checkout_is_no_reason_to_act_on_the_accounts_own_packages() {
+        let tied = || FakeGit::repo().with_remote("origin", "git@forge.test:o/r.git");
+        let me =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = Arc::new(t::on(me, "GET", "/api/v1/packages/me", t::one_page(VERSIONS)));
+        crate::runtime::testing::tie();
+        let (result, _) = t::run_captured(
+            &["package", "delete", "tool", "--all", "--type", "generic", "--yes"],
+            fake.clone(),
+            tied,
+        );
+        let e = result.expect_err("refused");
+        assert!(matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
+        let asked: Vec<String> =
+            fake.calls().iter().map(|c| format!("{} {}", c.method, c.path)).collect();
+        assert!(
+            !asked.iter().any(|c| c.contains("/packages/me") || c.starts_with("DELETE")),
+            "{asked:?}"
+        );
+    }
+
+    /// Bug this prevents: the account's own packages refused wherever the repository here could
+    /// not be read at all (git that cannot run, a directory git refuses as another user's),
+    /// though only a checkout on either of two instances, or a login not saved, is a reason not
+    /// to fall back to them.
+    #[test]
+    fn a_checkout_git_cannot_read_falls_back_to_the_accounts_own_packages() {
+        let me =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = Arc::new(t::on(me, "GET", "/api/v1/packages/me", t::one_page(VERSIONS)));
+        let (result, _) = t::run_captured(
+            &["package", "list", "--host", "forge.test", "--json", "name"],
+            fake.clone(),
+            || FakeGit::repo().with_failing_git_dir(),
+        );
+        result.expect("the account's own packages");
+        assert!(t::requests(&fake).iter().any(|c| c == "GET /api/v1/packages/me"));
     }
 
     /// Bug this prevents: `versions` needing `--type` when the name is in only one registry.

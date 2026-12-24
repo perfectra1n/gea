@@ -103,7 +103,7 @@ pub fn run(globals: &GlobalOpts, args: &ApiArgs, matches: &ArgMatches) -> Result
     let parts = compile_output(globals)?;
 
     crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+        let rt = Runtime::deciding_for_itself(globals)?;
         execute(&rt, globals, args, &parsed, &method, &parts).await
     })
 }
@@ -146,7 +146,7 @@ async fn execute(
     // is the only reading that does not silently discard them.
     let fields_to_query = args.input.is_some() || method == "GET" || method == "HEAD";
 
-    let (path, endpoint_query) = endpoint_path(&args.endpoint, rt, globals).await?;
+    let (path, endpoint_query) = endpoint_path(method, &args.endpoint, rt, globals).await?;
     let mut req = Request::get(path).accept(Accept::Json);
     set_method(&mut req, method)?;
 
@@ -424,6 +424,7 @@ pub(crate) fn set_method(req: &mut Request, name: &str) -> Result<()> {
 /// contribute a `?` of their own — puts the pairs where `set_query`, `has_query`, and
 /// [`encode::query_string`] all read the same one list.
 async fn endpoint_path(
+    method: &str,
     endpoint: &str,
     rt: &Runtime,
     globals: &GlobalOpts,
@@ -431,6 +432,12 @@ async fn endpoint_path(
     // Read as the URL parser will, before anything judges it: `https:\\h\x` is a URL too.
     let endpoint = &backslashes_as_slashes(endpoint);
     refuse_a_url(endpoint)?;
+    // On a host that is only a guess, judged as typed, before any placeholder is filled in: none
+    // of the few requests that name nobody's data has one.
+    let raw = strip_api_prefix(endpoint.split(['?', '#']).next().unwrap_or_default());
+    if !names_nobody(method, &raw) {
+        rt.refuse_a_guessed_host(globals)?;
+    }
     let substituted = substitute(endpoint, rt, globals).await?;
     let trimmed = substituted.trim();
     if trimmed.is_empty() {
@@ -450,8 +457,33 @@ async fn endpoint_path(
         Some((path, qs)) => (path, split_query(qs)?),
         None => (trimmed, Vec::new()),
     };
-    let path = as_sent(path)?;
-    Ok((strip_api_prefix(&path), query))
+    let path = strip_api_prefix(&as_sent(path)?);
+    Ok((path, query))
+}
+
+/// The requests that name nobody's data: the instance's own version, settings and NodeInfo, and
+/// the signed-in user, read with `GET`. In a checkout whose remote may be on either of two saved
+/// instances, every other request (a repository's, an organization's, a user's, an admin's, one
+/// newer than this build) goes nowhere until `--host` says which instance: deciding route by
+/// route what names an owner let one owner-scoped route after another through.
+const NAMES_NOBODY: &[&str] = &[
+    "/version",
+    "/nodeinfo",
+    "/settings/api",
+    "/settings/attachment",
+    "/settings/repository",
+    "/settings/ui",
+    "/user",
+];
+
+/// Whether `method path`, an API request (`/version`, as after `/api/v1`), is one of
+/// [`NAMES_NOBODY`]: a `GET` (or a `HEAD`, the `GET` without its body) of exactly that path, in
+/// any case, with or without a trailing `/`.
+pub(crate) fn names_nobody(method: &str, path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = format!("/{}", path.trim_matches('/'));
+    (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+        && NAMES_NOBODY.iter().any(|p| p.eq_ignore_ascii_case(&path))
 }
 
 /// `endpoint` with every `\` in its path (in front of any `?`) read as the `/` a URL parser reads
@@ -619,12 +651,16 @@ async fn branch_for(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Resul
                     literal => literal.to_owned(),
                 })
             };
-            let named = RepoContext {
-                host: rt.host().clone(),
-                login: None,
-                slug: RepoSlug::new(fill(owner, |s| &s.owner)?, fill(name, |s| &s.name)?),
-                source: RepoSource::Url,
-            };
+            let slug = RepoSlug::new(fill(owner, |s| &s.owner)?, fill(name, |s| &s.name)?);
+            // The repository this checkout resolves to, spelled out, is that one, with how it
+            // was resolved (a fork's `set-default` pin included); any other is only named.
+            if let Ok(here) = rt.repo(globals)
+                && here.slug.same_repo(&slug)
+            {
+                return support::resolve::current_branch_of(rt, here, instead).await;
+            }
+            let named =
+                RepoContext { host: rt.host().clone(), login: None, slug, source: RepoSource::Url };
             support::resolve::current_branch_of(rt, &named, instead).await
         }
         None if endpoint.contains("{owner}") || endpoint.contains("{repo}") => {
@@ -880,6 +916,65 @@ mod tests {
                 calls.iter().any(|c| c.path.ends_with("/repos/o/r/branches/feature")),
                 "{calls:?}"
             );
+        }
+    }
+
+    /// Bug this prevents: `gea api 'repos/o/r/branches/{branch}'` in a fork pinned to o/r with
+    /// `set-default` refused as "not a checkout of o/r", though `repos/{owner}/{repo}/…` there
+    /// filled the branch: the path spelling out the pinned repository is that pin's.
+    #[test]
+    fn a_path_naming_the_pinned_repository_is_the_pins() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        use std::sync::Arc;
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let me_r = r#"{"name":"r","owner":{"login":"me"},"fork":true,
+            "parent":{"name":"r","owner":{"login":"o"}}}"#;
+        for endpoint in ["repos/o/r/branches/{branch}", "repos/{owner}/{repo}/branches/{branch}"] {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/me/r",
+                Canned::json(200, me_r),
+            );
+            let fake = Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/branches/feature",
+                Canned::json(200, "{}"),
+            ));
+            testing::run_argv(&["api", endpoint], fake.clone(), fork)
+                .unwrap_or_else(|e| panic!("{endpoint}: {e}"));
+        }
+    }
+
+    /// The requests that name nobody's data are those few `GET`s, spelled any way the path
+    /// may be; anything else, another method on them included, names somebody's.
+    #[test]
+    fn only_a_few_reads_name_nobody() {
+        for path in ["/version", "version", "/VERSION/", "/settings/api", "/nodeinfo", "/user"] {
+            assert!(names_nobody("GET", path), "{path}");
+            assert!(names_nobody("get", path), "{path}");
+            // A `HEAD` is the `GET` without its body.
+            assert!(names_nobody("HEAD", path), "{path}");
+        }
+        for (method, path) in [
+            ("PATCH", "/user"),
+            ("GET", "/user/repos"),
+            ("GET", "/user/settings"),
+            ("GET", "/orgs/acme"),
+            ("GET", "/admin/users"),
+            ("GET", "/repos/search"),
+            ("GET", "/repos/o/r"),
+            ("GET", "/a-route-newer-than-this-build"),
+            ("POST", "/markdown"),
+        ] {
+            assert!(!names_nobody(method, path), "{method} {path}");
         }
     }
 

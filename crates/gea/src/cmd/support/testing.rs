@@ -322,6 +322,15 @@ pub fn run_argv(
     fake: Arc<FakeTransport>,
     git: fn() -> gitea_core::context::git::FakeGit,
 ) -> gitea_core::Result<()> {
+    run_argv_withholding(argv, fake, git).0
+}
+
+/// [`run_argv`], with what a `--dry-run` among `argv` withheld: every write it would have sent.
+pub fn run_argv_withholding(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> gitea_core::context::git::FakeGit,
+) -> (gitea_core::Result<()>, Vec<gitea_core::dry_run::Withheld>) {
     use crate::cli::{Cmd, Parsed};
     use crate::runtime::testing::{self as seam, Seam};
 
@@ -335,15 +344,18 @@ pub fn run_argv(
                 match &parsed.cli.command {
                     Cmd::Porcelain(p) => p.run(&globals),
                     Cmd::Api(args) => crate::api::run(&globals, args, parsed.leaf()),
-                    Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                    Cmd::Web(args) => crate::web::run(&globals, args, parsed.leaf()),
+                    // Parsed by `gea_raw` before the derive tree, as the binary does: never here.
+                    Cmd::Raw { .. } => Ok(()),
                 }
             })
         }
         Err(e) => panic!("`gea {}` does not parse: {e:?}", argv.join(" ")),
     };
+    let withheld = crate::session::dry_run().map(|d| d.log().entries()).unwrap_or_default();
     seam::clear();
     crate::session::begin(&GlobalOpts::default());
-    result
+    (result, withheld)
 }
 
 /// A checkout of `o/r` on branch `feature`, whose `origin` is the seam's instance.

@@ -98,7 +98,11 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     }
 
     crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+        let rt = Runtime::deciding_for_itself(globals)?;
+        // On a host that is only a guess, only what names nobody's data goes anywhere.
+        if !crate::api::names_nobody(op.method, op.path) {
+            rt.refuse_a_guessed_host(globals)?;
+        }
 
         // `bind` wants the repository up front, and only operations with a `ctx_fill` parameter
         // can use one. A resolution failure is swallowed on purpose: `bind`'s own message names

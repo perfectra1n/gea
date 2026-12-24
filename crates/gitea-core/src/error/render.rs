@@ -608,6 +608,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         RemoteHostUnknown { remote, host, .. } => {
             format!("remote {remote} uses unconfigured host {host}")
         }
+        RemoteOnSeveralHosts { remote, endpoint, .. } => {
+            format!("remote {remote} ({endpoint}) could be on more than one saved instance")
+        }
 
         // Two different claims, and only one of them is ever supported by evidence. `probed`
         // means `GET /repos/{owner}/{repo}` was run and 404'd, so the repository is genuinely
@@ -2272,16 +2275,36 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::SetAgain { key, host }, .. } => a
             .todo(Line::text("set it again, if you want it:"))
             .todo(Line::text("").and_blank(command(&format!("config set {key} VALUE"), Some(host), None))),
+        Warning { fix: WarningFix::KeepOnOne { key, hosts }, .. } => {
+            let mut a = a.todo(Line::text(format!(
+                "keep {key} on the one instance it names: run all but one of these, leaving out \
+                 that instance's"
+            )));
+            for host in hosts {
+                a = a.todo(Line::text("").and_cmd(command(
+                    &format!("config unset {key}"),
+                    Some(host),
+                    None,
+                )));
+            }
+            a
+        }
         Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
             .todo(Line::text("set the certificate first, then its key, if you want them:"))
             .todo(Line::step(1, blank(command("config set client_cert FILE", Some(host), None))))
             .todo(Line::step(2, blank(command("config set client_key FILE", Some(host), None)))),
-        Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
-            "nothing to set again: {header} cannot be configured, and the next save leaves it out."
-        ))),
+        Warning { fix: WarningFix::NotConfigurable { header, host }, .. } => a
+            .todo(Line::text(format!("{header} cannot be configured; remove it:")))
+            .todo(Line::text("").and_cmd(command_with(
+                "config set headers",
+                &[&format!("{header}:")],
+                Some(host),
+                None,
+            ))),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
-            // Replaces every header with this one, so it is advice to weigh, not a command to run.
+            // Removes that one header (`NAME:`); stopping it is a choice to weigh, not a command
+            // to run.
             .todo(Line::text("").and_blank(
                 command_with("config set headers", &[&format!("{header}:")], Some(host), None)
                     .to_string(),
@@ -2505,6 +2528,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, command("auth login", Some(host), None)))
             .todo(Line::step(3, "gea repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note("~/.ssh/config is not read; ssh_host names an alias for gea.")),
+        RemoteOnSeveralHosts { remote, endpoint, hosts } => a
+            .fact("remote", remote)
+            .fact("instances", hosts.join(", "))
+            .todo(Line::text(format!(
+                "say which instance {endpoint} is: an SSH remote names neither a port nor a path."
+            )))
+            .todo(Line::step(1, blank("gea repo set-default HOST/OWNER/NAME")).and_text("  (pin it for this checkout)"))
+            .todo(Line::step(2, blank(command("config set ssh_host ALIAS", Some("HOST"), None))).and_text("  (write the remote through an SSH alias for it)"))
+            .todo(Line::step(3, blank("--host HOST")).and_text("  (choose for one command)")),
         RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
             .fact("remote", remote)
             .fact("host", host)
@@ -3747,6 +3779,7 @@ mod tests {
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
             RemoteHostUnknown { .. } => "RemoteHostUnknown",
+            RemoteOnSeveralHosts { .. } => "RemoteOnSeveralHosts",
             RepoNotFound { .. } => "RepoNotFound",
             ResourceNotFound { .. } => "ResourceNotFound",
             RouteNotFound { .. } => "RouteNotFound",
@@ -4121,6 +4154,11 @@ mod tests {
                 remote: "origin".into(),
                 host: "work-forge".into(),
                 ssh_alias_for: Some("git.example.org".into()),
+            },
+            RemoteOnSeveralHosts {
+                remote: "origin".into(),
+                endpoint: "git.example.org".into(),
+                hosts: vec!["git.example.org:3000".into(), "git.example.org:4000".into()],
             },
             RepoNotFound {
                 slug: "perf3ct/gea".into(),
@@ -4518,6 +4556,7 @@ mod tests {
             SaveAsHttps { .. } => "SaveAsHttps",
             SetOrDropHeader { .. } => "SetOrDropHeader",
             SetAgain { .. } => "SetAgain",
+            KeepOnOne { .. } => "KeepOnOne",
             SetCertFirst { .. } => "SetCertFirst",
             NotConfigurable { .. } => "NotConfigurable",
             NameTheInstance { .. } => "NameTheInstance",
@@ -4562,8 +4601,12 @@ mod tests {
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
             SetAgain { key: crate::config::InstanceKey::CaFile, host: "git.example.org".into() },
+            KeepOnOne {
+                key: crate::config::InstanceKey::SshHost,
+                hosts: vec!["a.example".into(), "b.example".into()],
+            },
             SetCertFirst { host: "git.example.org".into() },
-            NotConfigurable { header: "authorization".into() },
+            NotConfigurable { header: "authorization".into(), host: "git.example.org".into() },
             SavedAs { host: "git.example.org".into() },
             SetOrDropHeader {
                 var: "PROXY_TOKEN".into(),
@@ -4581,7 +4624,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 18, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 19, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -4808,13 +4851,9 @@ mod tests {
             // user's own command with --limit.
             // And several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
-            // And a header dropped on load that cannot be configured: there is nothing to run,
-            // which is what its remedy says.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. }
-                    | ErrorKind::TargetsFailed { retry: None, .. }
-                    | ErrorKind::Warning { fix: WarningFix::NotConfigurable { .. }, .. }
+                ErrorKind::DryRunWithheld { .. } | ErrorKind::TargetsFailed { retry: None, .. }
             ) || (ctx.path.is_none()
                 && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
@@ -4996,10 +5035,29 @@ mod tests {
              2. gea config set client_key FILE --host git.example.org",
         );
         ends(
-            WarningFix::NotConfigurable { header: "authorization".into() },
-            "  nothing to set again: authorization cannot be configured, and the next save\n  \
-             leaves it out.",
+            WarningFix::NotConfigurable {
+                header: "authorization".into(),
+                host: "git.example.org".into(),
+            },
+            "  authorization cannot be configured; remove it:\n  \
+             gea config set headers authorization: --host git.example.org",
         );
+    }
+
+    /// Bug this prevents: one alias on several instances rendered as "unset it on the others"
+    /// followed by a command for every one of them, which, all run, leave it on none.
+    #[test]
+    fn keeping_an_alias_on_one_says_to_run_all_but_one() {
+        let fix = WarningFix::KeepOnOne {
+            key: crate::config::InstanceKey::SshHost,
+            hosts: vec!["a.example".into(), "b.example".into()],
+        };
+        let text =
+            render(&Error::new(ErrorKind::Warning { problem: "p".into(), fix }), Color::Never);
+        assert!(text.contains("all but one"), "{text}");
+        for host in ["a.example", "b.example"] {
+            assert!(text.contains(&format!("gea config unset ssh_host --host {host}")), "{text}");
+        }
     }
 
     /// Bug this prevents: an expired OAuth session rendering the personal-access-token advice,
@@ -5089,9 +5147,16 @@ mod tests {
         let angled = cmd.match_indices('<').any(|(i, _)| {
             cmd[i + 1..].starts_with(|c: char| c.is_alphabetic()) && cmd[i..].contains('>')
         });
+        // Setting headers replaces them all, a choice to weigh; `NAME:` removes that one header
+        // alone, a command to run.
+        let removes_one_header = cmd
+            .split_whitespace()
+            .skip_while(|w| *w != "headers")
+            .nth(1)
+            .is_some_and(|w| w.trim_matches('\'').ends_with(':'));
         angled
             || cmd.contains("/path/to/")
-            || cmd.contains("config set headers")
+            || cmd.contains("config set headers") && !removes_one_header
             || cmd.split_whitespace().any(|w| {
                 w.starts_with("SHA256:")
                     || BLANKS.contains(

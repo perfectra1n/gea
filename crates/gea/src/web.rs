@@ -144,7 +144,7 @@ pub fn run(globals: &GlobalOpts, args: &WebArgs, matches: &ArgMatches) -> Result
 
     let specs = ordered_fields(args, matches);
     let parsed = fields::parse(&specs, &mut crate::output::tty::stdin())?;
-    let mut rt = Runtime::new(globals)?;
+    let mut rt = Runtime::deciding_for_itself(globals)?;
     crate::runtime::block_on(execute(&mut rt, globals, args, parsed))
 }
 
@@ -173,6 +173,11 @@ async fn execute(
     let method = method(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
+    // On a host that is only a guess, only what names nobody's data goes anywhere: the API's
+    // few such reads, reached through here as `gea api` reaches them.
+    if !names_nobody(&method, &path) {
+        rt.refuse_a_guessed_host(globals)?;
+    }
     // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
     // not compile — so a usage error never follows a write that already happened.
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
@@ -180,10 +185,15 @@ async fn execute(
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
     let client = rt.web_client()?;
     let mut reached = Reached::No;
+    // The form's fields, for where a write that made a repository may have led.
+    let form = match &body {
+        WebBody::Form(pairs) => pairs.clone(),
+        _ => Vec::new(),
+    };
     let sent = request(rt, m.clone(), &path, body, &mut reached).await;
     let resp = after_request(rt.term(), globals, sent, reached)?;
     outcome(rt.term(), globals, args, &triad, &resp)?;
-    if let Some(note) = classify(&resp, &path, &m, &client)? {
+    if let Some(note) = classify(&resp, &path, &m, &client, &form)? {
         crate::cmd::support::warn(&note);
     }
     Ok(())
@@ -502,6 +512,7 @@ fn classify(
     path: &str,
     method: &Method,
     client: &WebClient,
+    form: &[(String, String)],
 ) -> Result<Option<String>> {
     // Not Modified is no redirect: the page is as the client already has it.
     if resp.status.is_success() || resp.status.as_u16() == 304 {
@@ -524,16 +535,37 @@ fn classify(
                 body_excerpt: format!("{path}: Gitea refused it: {said}"),
             }));
         }
-        if write
+        let done = write
             && matches!(resp.status.as_u16(), 302 | 303)
-            && client.holds(location)
-            && !client.is_account_detour(location)
-        {
+            && !client.is_account_detour(location);
+        if done && client.holds(location) {
             return Ok(Some(format!(
                 "note: {} {path}: done; the server pointed to {shown}, which gea web does not \
                  follow",
                 resp.status
             )));
+        }
+        // On the instance's origin, outside its web root: Gitea behind a proxy that strips the
+        // root's path points there after a write it took, at a page of the owner and repository
+        // the write was about. Done, and said where it pointed. Anywhere else there (an SSO
+        // proxy's sign-in, another application) is no "done": refused, saying the write may
+        // have happened.
+        if done && let Some(at) = client.origin_path(location) {
+            if leads_to_the_routes_own_page(path, &at, form) {
+                return Ok(Some(format!(
+                    "note: {} {path}: done, most likely; the server pointed to {shown}, outside \
+                     the instance's web root (a proxy in front that strips its path?), which gea \
+                     web does not follow: check it there",
+                    resp.status
+                )));
+            }
+            return Err(Error::new(ErrorKind::UnexpectedStatus {
+                status: resp.status.as_u16(),
+                body_excerpt: format!(
+                    "{path} redirected to {shown}, outside the instance's web root, which gea \
+                     web does not follow; the write may have happened: check it there, or with -i"
+                ),
+            }));
         }
         return Err(Error::new(ErrorKind::UnexpectedStatus {
             status: resp.status.as_u16(),
@@ -554,9 +586,217 @@ fn classify(
     }))
 }
 
+/// Whether `path`, a web route, is one of the API's requests that name nobody's data
+/// ([`crate::api::names_nobody`]), under `api/v1/`.
+fn names_nobody(method: &str, path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    path.get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("api/v1/"))
+        .and_then(|_| path.get(6..))
+        .is_some_and(|rest| crate::api::names_nobody(method, rest))
+}
+
+/// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`), for
+/// reading where a write's redirect led ([`leads_to_the_routes_own_page`]) and nothing else: every
+/// route but Gitea's own top-level ones, which no owner's name can take. Those are Gitea's
+/// reserved user names (`reservedUsernames` in `models/user/user.go`), less the two that are
+/// accounts (`ghost`, `gitea-actions`), whose pages are an owner's, and less `org` and `repo`,
+/// whose pages are an organization's or make a repository; with the routes Gitea serves at the
+/// top level outside it (`admin`, `-`, `healthz`, `devtest`, …) and the icons a browser asks
+/// for there. What goes to a guessed instance at all is [`names_nobody`]'s to say.
+fn names_an_owner(path: &str) -> bool {
+    const GITEA_S_OWN: &[&str] = &[
+        // models/user/user.go, reservedUsernames.
+        "",
+        ".",
+        "..",
+        ".well-known",
+        "api",
+        "metrics",
+        "v2",
+        "assets",
+        "attachments",
+        "avatar",
+        "avatars",
+        "repo-avatars",
+        "captcha",
+        "login",
+        // Not `org` (`org/NAME/…` is that organization's) nor `repo` (`repo/create`,
+        // `repo/migrate`, `repo/fork/ID` make a repository): both act on an instance's
+        // repositories, which a guessed instance is no place for.
+        "user",
+        "explore",
+        "issues",
+        "pulls",
+        "milestones",
+        "notifications",
+        "favicon.ico",
+        "manifest.json",
+        "robots.txt",
+        "sitemap.xml",
+        "ssh_info",
+        "swagger.v1.json",
+        "openapi3.v1.json",
+        // Served at the top level besides.
+        "-",
+        "admin",
+        "devtest",
+        "healthz",
+        "help",
+        "install",
+        "user-avatars",
+        "favicon.svg",
+        "apple-touch-icon.png",
+        "serviceworker.js",
+    ];
+    // Gitea's own routes under `org/` (routers/web/web.go): making an organization, and a
+    // team's invitation; every other `org/NAME/…` is that organization's.
+    const ORG_S_OWN: &[&str] = &["create", "invite"];
+    let mut segments = path.trim_start_matches('/').split(['/', '?', '#']);
+    let first = segments.next().unwrap_or_default();
+    if first.eq_ignore_ascii_case("org")
+        && segments.next().is_some_and(|s| ORG_S_OWN.iter().any(|own| own.eq_ignore_ascii_case(s)))
+    {
+        return false;
+    }
+    !GITEA_S_OWN.iter().any(|own| own.eq_ignore_ascii_case(first))
+}
+
+/// Whether `at`, a redirect's path from the origin's root, is a page of the owner and repository
+/// (or the owner alone) the web route `path` is about: where Gitea, behind a proxy that strips
+/// its web root, sends a write it took (`o/r/projects/new` to `/o/r/projects/3`).
+///
+/// Gitea's own `repo/…` routes (create, migrate, fork) make a repository, and lead to its page:
+/// the one the form (`form`) named by `repo_name`, under its `owner` when it gives one, or that
+/// owner's page. `org/NAME/…` is `NAME`'s, and leads to its pages, under `org/` or not.
+fn leads_to_the_routes_own_page(path: &str, at: &str, form: &[(String, String)]) -> bool {
+    let route: Vec<&str> = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut page: Vec<&str> = at.split('/').filter(|s| !s.is_empty()).collect();
+    let is = |s: Option<&&str>, word: &str| s.is_some_and(|s| s.eq_ignore_ascii_case(word));
+    if is(route.first(), "repo") {
+        // The repository the form named (`repo_name`, under `owner` when the form gives one),
+        // or that owner's own page; nothing else, an SSO proxy's `/oauth2/start` included.
+        let field = |name: &str| {
+            form.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim()).filter(|v| !v.is_empty())
+        };
+        let (repo, owner) = (field("repo_name"), field("owner"));
+        let owner_is = |p: &str| owner.is_none_or(|o| o.eq_ignore_ascii_case(p));
+        return match page.as_slice() {
+            [o] => owner.is_some_and(|w| w.eq_ignore_ascii_case(o)),
+            [o, r, ..] => {
+                names_an_owner(o) && repo.is_some_and(|n| n.eq_ignore_ascii_case(r)) && owner_is(o)
+            }
+            [] => false,
+        };
+    }
+    let route = if is(route.first(), "org") {
+        if is(page.first(), "org") {
+            page.remove(0);
+        }
+        // The organization alone: `org/acme/settings` is acme's, and no repository's.
+        &route[1..route.len().min(2)]
+    } else {
+        &route[..]
+    };
+    let owner_and_repo = route.len().min(2);
+    // The owner alone (`/o`), or the owner and the repository; compared as far as the page goes.
+    owner_and_repo > 0
+        && !page.is_empty()
+        && route[..owner_and_repo].iter().zip(&page).all(|(r, p)| r.eq_ignore_ascii_case(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a write Gitea answered with a redirect to the owner's own page (a
+    /// repository deleted, the org's page next), behind a proxy that strips the web root, taken
+    /// for a failure: the doc says the owner alone counts, and now it does. Another owner, or a
+    /// sign-in page, still does not.
+    #[test]
+    fn a_redirect_to_the_routes_owner_alone_is_its_own_page() {
+        assert!(leads_to_the_routes_own_page("o/r/settings", "/o", &[]));
+        assert!(leads_to_the_routes_own_page("o/r/projects/new", "/O/r/projects/3", &[]));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/p", &[]));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/sso/login", &[]));
+        assert!(!leads_to_the_routes_own_page("o/r/settings", "/", &[]));
+    }
+
+    /// Bug this prevents: a write under Gitea's own `repo/` (create, migrate, fork) or `org/NAME`
+    /// routes taken for a failure when Gitea, behind a proxy that strips its web root, sent it to
+    /// the page it made: the new repository's, the organization's. `repo/…` leads to any owner's
+    /// repository; `org/NAME/…` to `NAME`'s pages, under `org/` or not.
+    #[test]
+    fn a_route_of_gitea_s_own_leads_to_the_page_it_made() {
+        let form = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let named = form(&[("uid", "1"), ("repo_name", "new")]);
+        assert!(leads_to_the_routes_own_page("repo/create", "/me/new", &named));
+        assert!(leads_to_the_routes_own_page("repo/migrate", "/acme/new", &named));
+        let owned = form(&[("owner", "acme"), ("repo_name", "new")]);
+        assert!(leads_to_the_routes_own_page("repo/fork/12", "/acme/new", &owned));
+        assert!(leads_to_the_routes_own_page("repo/fork/12", "/acme", &owned));
+        assert!(!leads_to_the_routes_own_page("repo/fork/12", "/other/new", &owned));
+        // Bug this prevents: any `/X/Y` taken for the repository made, an oauth2-proxy's
+        // `/oauth2/start` among them, so a write it never let through was "done".
+        assert!(!leads_to_the_routes_own_page("repo/create", "/oauth2/start", &named));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/me/other", &named));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/me/new", &[]));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/me", &named));
+        assert!(!leads_to_the_routes_own_page("repo/create", "/user/login", &named));
+        assert!(leads_to_the_routes_own_page("org/acme/settings", "/org/acme/settings", &[]));
+        assert!(leads_to_the_routes_own_page("org/acme/teams/new", "/org/acme/teams/devs", &[]));
+        assert!(leads_to_the_routes_own_page("org/acme/settings", "/acme", &[]));
+        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/org/other", &[]));
+        assert!(!leads_to_the_routes_own_page("org/acme/settings", "/other", &[]));
+    }
+
+    /// Bug this prevents: a write's redirect to a page of Gitea's own outside an owner's
+    /// namespace (`.well-known/…`, `avatar/…`, the container registry's `v2/…`, a sign-in page)
+    /// taken for the owner's page the write was about, and the write for done. Gitea's reserved
+    /// top-level names are its own; an owner's or a repository's page is anything else.
+    #[test]
+    fn gitea_s_own_top_level_routes_name_no_owner() {
+        for path in [
+            ".well-known/openid-configuration",
+            "avatar/0123abcd",
+            "avatars/9",
+            "repo-avatars/9",
+            "v2/",
+            "sitemap.xml",
+            "ssh_info",
+            "openapi3.v1.json",
+            "user/settings",
+            "explore/repos",
+            // Bug this prevents: Gitea's fixed `org/` routes (making an organization, a team's
+            // invitation) taken for an organization named `create` or `invite`, and refused.
+            "org/create",
+            "org/invite/abc123",
+        ] {
+            assert!(!names_an_owner(path), "{path}");
+        }
+        // `org/NAME/…` is that organization's; `repo/create`, `repo/migrate`, `repo/fork/ID` make
+        // a repository, whose page the redirect may be.
+        for path in [
+            "o/r/settings",
+            "acme",
+            "o/r/projects/3",
+            "ghost",
+            "org/acme/settings",
+            "repo/create",
+            "repo/migrate",
+            "repo/fork/12",
+        ] {
+            assert!(names_an_owner(path), "{path}");
+        }
+    }
 
     /// Bug this prevents: `gea web … --output page.json` printing the response on stdout and
     /// leaving the file unwritten, because the response bypassed the output facade.
@@ -796,7 +1036,7 @@ mod tests {
         };
         let client = WebClient::new("https://h.example/gitea", "gea/test").unwrap();
         let (get, post) = (Method::GET, Method::POST);
-        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, &client);
+        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, &client, &[]);
         assert_eq!(ok(200, None, &get).unwrap(), None);
         // Not Modified is no redirect: the page is as the client has it.
         assert_eq!(ok(304, None, &get).unwrap(), None);
@@ -807,10 +1047,28 @@ mod tests {
             let note = ok(status, Some(location), &post).unwrap().expect("said");
             assert!(note.contains(location), "{note}");
         }
+        // A proxy that strips the sub-path in front of Gitea: Gitea's own "done, see there"
+        // points outside the saved web root, on the same origin. Done, and said where.
+        for location in ["/o/r/projects/3", "https://h.example/o/r"] {
+            let note = ok(303, Some(location), &post).unwrap().expect("said");
+            assert!(note.contains("outside") && note.contains(location), "{note}");
+        }
+        // Anywhere else on the origin (an SSO proxy's sign-in, another application) is no
+        // "done": refused, saying the write may have happened.
+        for location in ["/oauth2/start?rd=%2Fgitea%2Fo%2Fr", "/other-app/x", "/x/y/z"] {
+            let e = ok(303, Some(location), &post).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{location}: {e}");
+            let shown = gitea_core::error::render::render(
+                &e,
+                gitea_core::error::render::Color::from_tty(false),
+            );
+            assert!(shown.contains("may have happened"), "{location}: {shown}");
+        }
         for (status, location, method) in [
             (303, Some("/gitea/o/r/projects"), &get),
             (307, Some("/gitea/o/r/projects"), &post),
-            (303, Some("/other-app/x"), &post),
+            // Where Gitea sends a write it did not act on, behind a proxy that strips the path.
+            (303, Some("/user/login?redirect_to=%2Fo%2Fr"), &post),
             (303, Some("https://evil.example/x?token=s3cret"), &post),
             (302, None, &post),
             (301, Some("/gitea/new/r/projects"), &get),
@@ -835,7 +1093,7 @@ mod tests {
         ] {
             let mut refused = answer(303, Some("/gitea/o/r/projects/new"));
             refused.headers.insert("set-cookie", cookie.parse().unwrap());
-            let e = classify(&refused, "o/r/projects/new", &post, &client).unwrap_err();
+            let e = classify(&refused, "o/r/projects/new", &post, &client, &[]).unwrap_err();
             assert_eq!(e.exit_code(), 1, "{cookie}");
             let shown = gitea_core::error::render::render(
                 &e,
@@ -845,7 +1103,7 @@ mod tests {
         }
         let mut done = answer(303, Some("/gitea/o/r/projects/3"));
         done.headers.insert("set-cookie", "gitea_flash=success%3DCreated; Path=/".parse().unwrap());
-        assert!(classify(&done, "o/r/projects/new", &post, &client).unwrap().is_some());
+        assert!(classify(&done, "o/r/projects/new", &post, &client, &[]).unwrap().is_some());
     }
 
     #[test]

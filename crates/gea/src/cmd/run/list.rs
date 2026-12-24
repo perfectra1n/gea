@@ -56,9 +56,11 @@ impl Filter {
             Some(w) => Some(workflow::resolve_file(api, slug, w, None).await?.name),
             None => None,
         };
-        let git = resolve::from_checkout(&ctx.source).then(|| rt.git());
         let head_sha = match &args.commit {
-            Some(rev) => Some(target::revision(git, api, slug, rev).await?),
+            Some(rev) => {
+                let git = resolve::git_for_a_revision(rt, ctx, rev.as_str()).await?;
+                Some(target::revision(git, api, slug, rev).await?)
+            }
             None => None,
         };
         let actor = match &args.user {
@@ -518,6 +520,126 @@ mod tests {
         assert_eq!(out.trim(), r#"[{"id":9}]"#);
         let runs = testing::calls(&fake, "GET", RUNS);
         assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
+    }
+
+    /// Bug this prevents: a fork pinned to its upstream (`origin` me/r, pinned to o/r) whose
+    /// own repository the server cannot show (a plain copy, a 404) taken for no checkout of it,
+    /// so `--commit HEAD` asked the server for a `HEAD` it never had. A pin counts as the
+    /// checkout's while the server cannot say otherwise, as everywhere the verdict is used.
+    #[test]
+    fn a_pinned_checkout_reads_its_own_head_when_the_server_cannot_say() {
+        let fake = Arc::new(on(
+            testing::transport(),
+            "GET",
+            RUNS,
+            Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9}]}"#),
+        ));
+        let (result, out) = testing::run_captured(
+            &["run", "list", "--commit", "HEAD", "--json", "id"],
+            Arc::clone(&fake),
+            || {
+                gitea_core::context::git::FakeGit::repo()
+                    .with_branch("feature")
+                    .with_remote("origin", "https://forge.test/me/r.git")
+                    .with_config("remote.origin.gea-resolved", "o/r")
+                    .with_response(gitea_core::context::git::GitOutput::success().with_stdout(SHA))
+            },
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"[{"id":9}]"#);
+        let runs = testing::calls(&fake, "GET", RUNS);
+        assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
+    }
+
+    /// Bug this prevents: a 403 for the remote's own repository (a copy the token may not see)
+    /// failing the command as a refused token, where it says no more than a 404: the server
+    /// cannot say, and the pin counts. Only a 401, a token the server refuses, is the error.
+    #[test]
+    fn a_403_on_the_pinned_forks_own_repository_leaves_the_pin_counting() {
+        let hidden = on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/r",
+            Canned::json(403, r#"{"message":"forbidden"}"#),
+        );
+        let fake = Arc::new(on(
+            hidden,
+            "GET",
+            RUNS,
+            Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9}]}"#),
+        ));
+        let (result, _) = testing::run_captured(
+            &["run", "list", "--commit", "HEAD", "--json", "id"],
+            Arc::clone(&fake),
+            || {
+                gitea_core::context::git::FakeGit::repo()
+                    .with_branch("feature")
+                    .with_remote("origin", "https://forge.test/me/r.git")
+                    .with_config("remote.origin.gea-resolved", "o/r")
+                    .with_response(gitea_core::context::git::GitOutput::success().with_stdout(SHA))
+            },
+        );
+        result.expect("the local HEAD, the pin counting");
+        let runs = testing::calls(&fake, "GET", RUNS);
+        assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
+    }
+
+    /// Bug this prevents: asking the server whether a pinned fork is a checkout of its upstream
+    /// for an answer nothing then uses: `run list` with no `--commit`, a full commit id (which
+    /// needs no git to read), and the same in `commit pr` and `gea ci`. The question costs a
+    /// request, and a refused token on it fails a command that never needed the answer.
+    #[test]
+    fn the_checkout_is_asked_about_only_where_the_answer_is_used() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        for argv in [
+            &["run", "list", "--json", "id"][..],
+            &["run", "list", "--commit", SHA, "--json", "id"],
+            &["commit", "pr", SHA],
+            &["ci", SHA],
+        ] {
+            let fake = Arc::new(testing::transport());
+            let _ = testing::run_captured(argv, Arc::clone(&fake), fork);
+            let asked = fake.calls().iter().filter(|c| c.path.ends_with("/repos/me/r")).count();
+            assert_eq!(asked, 0, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: a token the server refuses (401) taken for "the server cannot say
+    /// whether this pinned fork is a checkout of its upstream", so the command went on as if all
+    /// were well. A refused token is said; only a 404 or an outage leaves the pin counting.
+    #[test]
+    fn a_refused_token_is_said_rather_than_taken_for_no_answer() {
+        let refused = on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/r",
+            Canned::json(401, r#"{"message":"token is required"}"#),
+        );
+        let fake = Arc::new(on(
+            refused,
+            "GET",
+            RUNS,
+            Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9}]}"#),
+        ));
+        let (result, _) = testing::run_captured(
+            &["run", "list", "--commit", "HEAD", "--json", "id"],
+            Arc::clone(&fake),
+            || {
+                gitea_core::context::git::FakeGit::repo()
+                    .with_branch("feature")
+                    .with_remote("origin", "https://forge.test/me/r.git")
+                    .with_config("remote.origin.gea-resolved", "o/r")
+                    .with_response(gitea_core::context::git::GitOutput::success().with_stdout(SHA))
+            },
+        );
+        let e = result.expect_err("the refused token is said");
+        assert_eq!(e.ctx.status, Some(401), "{e}");
+        assert!(testing::calls(&fake, "GET", RUNS).is_empty());
     }
 
     /// Bug this prevents: `run list --branch feature` printing nothing for a branch whose only

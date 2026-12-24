@@ -10,7 +10,14 @@ use assert_cmd::Command;
 /// An empty configuration in `dir`, with every variable that could select a host, a repository
 /// or a token removed.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
+    let mut c = Command::from_std(std_cmd(dir));
+    c.timeout(std::time::Duration::from_secs(60));
+    c
+}
+
+/// [`cmd`], as a `std::process::Command`, for a test that runs several at once.
+fn std_cmd(dir: &std::path::Path) -> std::process::Command {
+    let mut c = gea_testenv::command(env!("CARGO_BIN_EXE_gea"));
     // Outside any git checkout, so no test reads the repository this one runs in.
     c.current_dir(dir).env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
     // Never the git configuration of whoever runs the tests.
@@ -37,7 +44,6 @@ fn cmd(dir: &std::path::Path) -> Command {
     ] {
         c.env_remove(var);
     }
-    c.timeout(std::time::Duration::from_secs(60));
     c
 }
 
@@ -1039,6 +1045,11 @@ fn a_helper_set_under_a_pattern_git_matches_is_found() {
     assert!(said.contains("git asks gea about http://127.0.0.1/sub without"), "{said}");
     let said = said_about_paths(&entries, "127.0.0.1", &set, &["doctor"]);
     assert!(!said.contains("no credential helper is set"), "{said}");
+    // Beside another tool's helper that gea's reading does find, gea's is found all the same.
+    let beside: [&[&str]; 2] =
+        [&["credential.helper", "store"], &["credential.http://127.0.0.1:80.helper", &helper]];
+    let said = said_about_paths(&entries, "127.0.0.1", &beside, &["auth", "status"]);
+    assert!(said.contains("git asks gea about http://127.0.0.1/sub without"), "{said}");
 }
 
 /// Bug this prevents: a missing `useHttpPath` reported for an instance no other saved one shares
@@ -1435,22 +1446,1170 @@ fn an_old_git_without_show_current_still_reads_the_branch() {
 #[test]
 fn the_callers_repository_is_left_alone() {
     gea_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "a_bare_name_with_host_is_pinned_with_the_host",
+        "a_user_git_names_who_is_no_login_here_gets_nothing",
         "a_helper_set_under_a_pattern_git_matches_is_found",
         "a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there",
         "a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it",
+        "a_guessed_host_is_refused_before_its_session_is_renewed",
+        "a_new_pin_clears_every_older_one",
+        "completion_and_doctor_ask_no_guessed_instance",
+        "local_pull_requests_take_the_checkouts_own_repository_however_named",
+        "a_pin_marks_the_remote_that_names_the_repository_on_its_host",
+        "a_pin_records_no_host_the_environment_named",
+        "a_pin_set_outside_the_checkout_is_said_to_still_apply",
+        "a_pin_with_a_host_agrees_with_host_and_its_scheme",
+        "a_pin_with_its_host_settles_a_tied_checkout_for_either_instance",
         "a_run_url_needs_no_checkout_that_resolves",
         "a_slow_ssh_configuration_never_hangs_a_command",
         "a_workflow_runs_on_the_default_branch_with_no_git_to_ask",
+        "an_environment_user_not_saved_here_does_not_stop_a_command_in_a_checkout",
         "an_https_checkout_never_falls_back_to_its_instance_over_http",
         "an_old_git_without_config_type_still_sends_the_root_its_token",
         "an_old_git_without_show_current_still_reads_the_branch",
         "an_old_git_without_show_scope_still_shows_gea_as_the_helper",
         "conflicting_host_or_repository_sources_are_refused",
+        "nothing_names_a_repository_on_a_guessed_instance",
         "saving_an_instance_beside_one_set_up_for_git_keeps_git_answered",
+        "setting_up_an_instance_below_the_root_reads_its_own_path_back",
         "setting_up_an_instance_below_the_root_writes_nothing_of_the_roots",
         "setting_up_the_root_has_git_send_the_path_for_the_instances_below_it",
         "ssh_is_asked_once_per_alias",
         "the_credential_helper_does_not_guess_between_instances_on_one_address",
         "the_path_is_sent_only_where_gea_answers_git",
     ]);
+}
+
+/// Bug this prevents: git naming a user (`https://bob@host/…`, `credential.username`) and the
+/// helper answering with the active login's token, so the push went out as someone else. The
+/// user git names is answered with that login's token when it is saved for the host, and with
+/// nothing otherwise; never with another user's. An environment token is answered the same way.
+#[test]
+fn the_credential_helper_answers_only_for_the_user_git_names() {
+    let dir = tmp();
+    let entry = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n\
+                 active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+                 [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let said = get("");
+    assert!(said.contains("username=me\n") && said.contains("password=me-token\n"), "{said}");
+    let said = get("username=bob\n");
+    assert!(said.contains("username=bob\n") && said.contains("password=bob-token\n"), "{said}");
+    assert_eq!(get("username=eve\n"), "", "answered for a user not saved");
+    // Gitea's logins are alike in any case: the saved login answers, under the name it is saved
+    // as.
+    let said = get("username=BOB\n");
+    assert!(said.contains("username=bob\n") && said.contains("password=bob-token\n"), "{said}");
+    // A name that stands for nobody, where the token is what counts (`git` from an SSH address,
+    // `oauth2` and `x-access-token` that scripts and Gitea write), is answered with the active
+    // login.
+    for nobody in ["git", "oauth2", "token", "x-access-token", "gea", "OAuth2"] {
+        let said = get(&format!("username={nobody}\n"));
+        assert!(said.contains("password=me-token\n"), "{nobody}: {said}");
+    }
+
+    // An environment token, for an instance with no saved login: only without a user named,
+    // or for the user it is answered as.
+    let job = tmp();
+    let env_get = |request: &str| {
+        let out = cmd(job.path())
+            .env("GITEA_ACTIONS", "true")
+            .env("GITEA_SERVER_URL", "http://127.0.0.1:9")
+            .env("GITEA_TOKEN", "job-token")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(env_get("").contains("password=job-token\n"));
+    assert_eq!(env_get("username=bob\n"), "", "the job's token answered as bob");
+}
+
+/// Bug this prevents: settings lost, with success said of each, when a script runs several gea
+/// commands that save hosts.toml at once: each wrote back the file as it had read it at its
+/// start, so the last undid the others.
+#[test]
+fn hosts_saved_at_once_are_all_there() {
+    let dir = tmp();
+    let hosts: String = (0..12)
+        .map(|n| format!("[[hosts]]\nname = \"h{n}.test\"\nurl = \"https://h{n}.test\"\n\n"))
+        .collect();
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    let mut running = Vec::new();
+    for n in 0..12 {
+        let mut c = std_cmd(dir.path());
+        c.args(["config", "set", "ssh_host", &format!("ssh{n}"), "--host", &format!("h{n}.test")]);
+        c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        running.push(c.spawn().expect("gea starts"));
+    }
+    for mut gea in running {
+        assert!(gea.wait().unwrap().success());
+    }
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    for n in 0..12 {
+        assert!(saved.contains(&format!("ssh_host = \"ssh{n}\"")), "ssh{n} lost:\n{saved}");
+    }
+}
+
+/// Bug this prevents: `setup-git` for an instance under a path prefix saying git will now
+/// authenticate while a setting it did not write (this checkout's) keeps git from sending the
+/// path, without which the helper cannot answer for it. Its own address is read back too.
+#[test]
+fn setting_up_an_instance_below_the_root_reads_its_own_path_back() {
+    let dir = tmp();
+    let base = "http://127.0.0.1:9";
+    let name = "127.0.0.1:9/sub";
+    write_hosts(dir.path(), Some(name), &[host_entry(name, &format!("{base}/sub"), "sub-token")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/sub/o/r.git"));
+    let ok = gea_testenv::git()
+        .args(["config", "--local", &format!("credential.{base}/sub.useHttpPath"), "false"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("HOME", dir.path())
+        .args(["auth", "setup-git", "--host", name])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}{why}");
+    assert!(!said.contains("git will now authenticate"), "{said}");
+    assert!(why.contains(&format!("{base}/sub")), "{why}");
+}
+
+/// Bug this prevents: the refusal of a host named over https, saved over http, telling the user
+/// to log in to `https://` and the saved name, which need not be the saved address (a path the
+/// name leaves out): the login it named was to another instance. It names the saved address,
+/// over https, without credentials.
+#[test]
+fn the_https_remedy_names_the_saved_address() {
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry("127.0.0.1:9", "http://127.0.0.1:9/gitea", "t")]);
+    let out = cmd(dir.path())
+        .args(["api", "user", "--no-retry", "--host", "https://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("auth login --host https://127.0.0.1:9/gitea"), "{said}");
+}
+
+/// Bug this prevents: `auth login` while another gea logged the host out losing the new login:
+/// it was marked as this run's only after the save that stores it, so that save took it for
+/// one the other gea had removed. The login is this run's before anything is saved.
+#[test]
+fn a_login_made_while_another_gea_logs_the_host_out_is_kept() {
+    let dir = tmp();
+    let file = dir.path().join("hosts.toml");
+    let watched = file.clone();
+    let (base, _) = recording_host_routing(move |line| {
+        if line.contains("/api/v1/user ") {
+            // Another gea logs every login on the host out while this one asks who it is.
+            std::fs::write(&watched, "").unwrap();
+            ("200 OK", String::new(), r#"{"id":1,"login":"ada"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"ada\"\n\n\
+         [[hosts.logins]]\nuser = \"ada\"\ntoken = \"old\"\n\n\
+         [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n"
+    );
+    write_hosts(dir.path(), Some(&name), &[entry]);
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &base, "--with-token"])
+        .write_stdin("new-token\n")
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("new-token"), "the login was lost:\n{saved}");
+    assert!(!saved.contains("bob"), "a login the other gea removed came back:\n{saved}");
+}
+
+/// Bug this prevents: `auth logout` with hosts.toml a link to a read-only file (one a dotfiles
+/// or secrets tool renders) replacing that file all the same, or forgetting the token where it
+/// could not record so. It is refused before anything, naming the file, which is left as it was.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_read_only_hosts_file_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp();
+    let managed = tmp();
+    write_hosts(
+        managed.path(),
+        Some("127.0.0.1:9"),
+        &[host_entry("127.0.0.1:9", "http://127.0.0.1:9", "t")],
+    );
+    let target = managed.path().join("hosts.toml");
+    let before = std::fs::read_to_string(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("hosts.toml")).unwrap();
+    std::fs::write(dir.path().join("config.toml"), "credential_store = \"file\"\n").unwrap();
+    let out =
+        cmd(dir.path()).args(["auth", "logout", "--host", "127.0.0.1:9"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("somebody else's"), "{said}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+}
+
+/// Bug this prevents: in a checkout whose SSH remote is on a hostname two saved instances share
+/// (127.0.0.1 on two ports here), a repository named by a path or without its host taken to the
+/// active instance, a guess: `api`, `raw`, `web` and `repo view o/r` asked it. Each is refused,
+/// asking nothing; `--host` settles it, and `repo set-default HOST/o/r`, as the refusal says.
+#[test]
+fn nothing_names_a_repository_on_a_guessed_instance() {
+    let (active, active_seen) = recording_host();
+    let (other, other_seen) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let gea = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .current_dir(&clone)
+            .args(args)
+            .arg("--no-retry")
+            .output()
+            .expect("runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for args in [
+        &["api", "repos/o/r"][..],
+        &["api", "-X", "PUT", "user/starred/o/r"],
+        &["raw", "repo", "get", "o", "r"],
+        // An owner's packages, as the package commands refuse them.
+        &["raw", "package", "list-packages", "acme"],
+        &["web", "o/r/settings"],
+        &["repo", "view", "o/r"],
+    ] {
+        let (ok, said) = gea(args);
+        assert!(!ok, "{args:?}: {said}");
+        assert!(said.contains("more than one saved instance"), "{args:?}: {said}");
+    }
+    let asked = |seen: &Heads| heads(seen).into_iter().filter(|h| h.contains("/repos/")).count();
+    assert_eq!(asked(&active_seen), 0, "{:?}", heads(&active_seen));
+    assert_eq!(asked(&other_seen), 0, "{:?}", heads(&other_seen));
+
+    // Named with --host, the repository is that instance's.
+    let (_, said) = gea(&["--host", b, "api", "repos/o/r"]);
+    assert!(asked(&other_seen) > 0, "{said}");
+    // Pinned with its host, as the refusal says, it is that instance's from then on.
+    let (ok, said) = gea(&["repo", "set-default", &format!("{b}/o/r")]);
+    assert!(ok, "{said}");
+    let before = asked(&other_seen);
+    let _ = gea(&["api", "repos/{owner}/{repo}"]);
+    assert!(asked(&other_seen) > before, "{:?}", heads(&other_seen));
+    assert_eq!(asked(&active_seen), 0, "{:?}", heads(&active_seen));
+}
+
+/// Bug this prevents: `GEA_USER`, which `--help` says selects the login as `--login` does, read
+/// only where a repository is resolved, so the request went out with the active login's token.
+#[test]
+fn gea_user_selects_the_login_as_login_does() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+         [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n"
+    );
+    for var in ["GEA_USER", "GITEA_USER"] {
+        let dir = tmp();
+        write_hosts(dir.path(), Some(&name), std::slice::from_ref(&entry));
+        seen.lock().unwrap().clear();
+        let out =
+            cmd(dir.path()).env(var, "bob").args(["api", "user", "--no-retry"]).output().unwrap();
+        assert!(out.status.success(), "{var}: {}", String::from_utf8_lossy(&out.stderr));
+        let got = heads(&seen);
+        assert!(
+            got.iter().all(|h| h.contains("bob-token") && !h.contains("me-token")),
+            "{var}: {got:?}"
+        );
+    }
+}
+
+/// Bug this prevents: `repo set-default HOST/o/r` in a checkout whose SSH remote two saved
+/// instances share recording `base` on that remote when HOST was the active instance: a pin
+/// that settles nothing, since the remote is still on either. The host is recorded with it, for
+/// the active instance as for the other.
+#[test]
+fn a_pin_with_its_host_settles_a_tied_checkout_for_either_instance() {
+    let (active, active_seen) = recording_host();
+    let (other, other_seen) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let asked = |seen: &Heads| heads(seen).into_iter().filter(|h| h.contains("/repos/o/r")).count();
+    for (pinned, seen) in [(a, &active_seen), (b, &other_seen)] {
+        let dir = tmp();
+        write_hosts(
+            dir.path(),
+            Some(a),
+            &[host_entry(a, &active, "t"), host_entry(b, &other, "t")],
+        );
+        let work = tmp();
+        let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+        let gea = |args: &[&str]| {
+            let out = cmd(dir.path()).current_dir(&clone).args(args).output().expect("runs");
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let (ok, said) = gea(&["repo", "set-default", &format!("{pinned}/o/r")]);
+        assert!(ok, "{pinned}: {said}");
+        let before = asked(seen);
+        let (ok, said) = gea(&["api", "repos/{owner}/{repo}", "--no-retry"]);
+        assert!(ok, "{pinned}: {said}");
+        assert_eq!(asked(seen), before + 1, "{pinned}: {said}");
+        // Bug this prevents: `set-default o/r` in the settled checkout pinning `base` on the
+        // remote that is on either instance, undoing what settled it, or pinning whichever
+        // instance happened to be in use. Refused unless the command names the host (the
+        // argument or `--host`; not `GEA_HOST`), and then pinned with it.
+        let pinned_now = || {
+            let out = gea_testenv::git()
+                .args(["config", "--get", "remote.origin.gea-resolved"])
+                .current_dir(&clone)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let (ok, said) = gea(&["repo", "set-default", "o/r"]);
+        assert!(!ok && said.contains("more than one saved instance"), "{pinned}: {said}");
+        assert_eq!(pinned_now(), format!("{pinned}/o/r"));
+        let out = cmd(dir.path())
+            .current_dir(&clone)
+            .env("GEA_HOST", pinned)
+            .args(["repo", "set-default", "o/r"])
+            .output()
+            .expect("runs");
+        assert!(!out.status.success(), "{pinned}: pinned by GEA_HOST");
+        assert_eq!(pinned_now(), format!("{pinned}/o/r"));
+        let (ok, said) = gea(&["--host", pinned, "repo", "set-default", "o/r"]);
+        assert!(ok, "{pinned}: {said}");
+        assert_eq!(pinned_now(), format!("{pinned}/o/r"));
+    }
+}
+
+/// Bug this prevents: a pin for an instance installed under a path (`HOST/gitea`), beside one
+/// at the root of the same host, read back as the root one's, so the checkout's requests went
+/// there. Pinned by name, from the repository argument or `--host`, it is the path's instance.
+#[test]
+fn a_pin_for_an_instance_under_a_path_reaches_that_instance() {
+    let (root, seen) = recording_host();
+    let at = root.trim_start_matches("http://").to_owned();
+    let sub = format!("{at}/gitea");
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some(&at),
+        &[host_entry(&at, &root, "t"), host_entry(&sub, &format!("{root}/gitea"), "t")],
+    );
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let gea = |args: &[&str]| {
+        let out = cmd(dir.path()).current_dir(&clone).args(args).output().expect("runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for pin in [
+        vec!["repo", "set-default", &format!("{sub}/o/r")],
+        vec!["--host", &sub, "repo", "set-default", "o/r"],
+    ] {
+        let (ok, said) = gea(&pin);
+        assert!(ok, "{pin:?}: {said}");
+        let before = heads(&seen).len();
+        let (ok, said) = gea(&["api", "repos/{owner}/{repo}", "--no-retry"]);
+        assert!(ok, "{pin:?}: {said}");
+        let asked = heads(&seen)[before..].to_vec();
+        assert!(
+            asked.iter().any(|h| h.starts_with("GET /gitea/api/v1/repos/o/r ")),
+            "{pin:?}: {asked:?}"
+        );
+    }
+}
+
+/// Bug this prevents: `pr list --local` refusing `GEA_REPO` naming the very repository this is
+/// a checkout of, as if it were another: the repository's source was asked, not whether the
+/// checkout is one of it. Another repository is still refused.
+#[test]
+fn local_pull_requests_take_the_checkouts_own_repository_however_named() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/pulls") {
+            ("200 OK", String::new(), "[]")
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let run = |repo: &str| {
+        cmd(dir.path())
+            .current_dir(&clone)
+            .env("GEA_REPO", repo)
+            .args(["pr", "list", "--local", "--no-retry"])
+            .output()
+            .expect("runs")
+    };
+    let out = run("o/r");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run("other/repo");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--local"));
+}
+
+/// Bug this prevents: `repo set-default` clearing the other remotes' pins with `--local` while
+/// one of them was set outside the checkout (in the global git config), which `--local` cannot
+/// clear and which still wins when its remote ranks higher: the new pin said nothing of it. It
+/// is said, naming the key.
+#[test]
+fn a_pin_set_outside_the_checkout_is_said_to_still_apply() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let ok = gea_testenv::git()
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args(["remote.upstream.gea-resolved", "x/y"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let ok = gea_testenv::git()
+        .args(["remote", "add", "upstream", &format!("{base}/x/y.git")])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["--host", &name, "repo", "set-default", "o/r"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("remote.upstream.gea-resolved"), "{said}");
+    // Where it is set, as git says: its scope, its file, and the command for that scope.
+    let file = dir.path().join("gitconfig");
+    assert!(said.contains(&file.display().to_string()), "{said}");
+    assert!(said.contains("git config --global --unset remote.upstream.gea-resolved"), "{said}");
+}
+
+/// Bug this prevents: `auth status` with `GEA_USER` naming no login on several hosts saying
+/// the same note once per host. It is said once, naming every host where it is no login.
+#[test]
+fn auth_status_says_the_environment_users_note_once() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[
+            host_entry("127.0.0.1:9", "http://127.0.0.1:9", "t"),
+            host_entry("127.0.0.1:8", "http://127.0.0.1:8", "t"),
+        ],
+    );
+    let out = cmd(dir.path()).env("GEA_USER", "nobody").args(["auth", "status"]).output().unwrap();
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(why.matches("GEA_USER names nobody").count(), 1, "{why}");
+    assert!(why.contains("127.0.0.1:9") && why.contains("127.0.0.1:8"), "{why}");
+}
+
+/// Bug this prevents: a command on a host only guessed (the checkout's remote on either of two
+/// saved instances) refused only after the runtime had read its credential, renewing an expired
+/// OAuth session on the guessed instance and saving it. Nothing is read, renewed or sent first.
+#[test]
+fn a_guessed_host_is_refused_before_its_session_is_renewed() {
+    let (renewer, renewals) = recording_host();
+    let (active, active_seen) = recording_host();
+    let (other, _) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let session = format!(
+        concat!(
+            r#"{{"v":1,"kind":"oauth2","access_token":"at","refresh_token":"rt","#,
+            r#""expires_at":"2000-01-01T00:00:00Z","#,
+            r#""client_id":"a4792ccc-144e-407e-86c9-5e7d8d9c3269","#,
+            r#""token_endpoint":"{}/login/oauth/access_token"}}"#,
+        ),
+        renewer
+    );
+    let entry = format!(
+        "[[hosts]]\nname = \"{a}\"\nurl = \"{active}\"\nactive_login = \"me\"\n\
+         credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"me\"\nkind = \"oauth2\"\n\
+         token = '{session}'\n\n"
+    );
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[entry, host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["issue", "list", "--no-retry"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("more than one saved instance"), "{said}");
+    assert!(heads(&renewals).is_empty(), "renewed on a guessed host: {:?}", heads(&renewals));
+    assert!(heads(&active_seen).is_empty(), "{:?}", heads(&active_seen));
+}
+
+/// Bug this prevents: the credential helper renewing an OAuth session that another gea logged
+/// out while the renewal was in flight, and then handing git the old token anyway, a credential
+/// of a login that is gone. Nothing is answered.
+#[test]
+fn the_helper_answers_nothing_for_a_login_logged_out_during_its_renewal() {
+    let dir = tmp();
+    let path = dir.path().join("hosts.toml");
+    let path_for_server = path.clone();
+    let (base, _) = recording_host_routing(move |line| {
+        if line.starts_with("POST /login/oauth/access_token") {
+            // Another gea logs the login out while the renewal is in flight.
+            let text = std::fs::read_to_string(&path_for_server).unwrap_or_default();
+            let cut = text.find("[[hosts.logins]]").unwrap_or(text.len());
+            let _ = std::fs::write(&path_for_server, &text[..cut]);
+            (
+                "200 OK",
+                String::new(),
+                r#"{"access_token":"new","refresh_token":"rt2","token_type":"bearer","expires_in":3600}"#,
+            )
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let session = format!(
+        concat!(
+            r#"{{"v":1,"kind":"oauth2","access_token":"old","refresh_token":"rt","#,
+            r#""expires_at":"2000-01-01T00:00:00Z","#,
+            r#""client_id":"a4792ccc-144e-407e-86c9-5e7d8d9c3269","#,
+            r#""token_endpoint":"{}/login/oauth/access_token"}}"#,
+        ),
+        base
+    );
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"me\"\n\
+         credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"me\"\nkind = \"oauth2\"\n\
+         token = '{session}'\n\n"
+    );
+    write_hosts(dir.path(), Some(&name), &[entry]);
+    let out = cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["auth", "git-credential", "get"])
+        .write_stdin(format!("protocol=http\nhost={name}\n\n"))
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!said.contains("password="), "answered: {said}");
+}
+
+/// Bug this prevents: shell completion and `gea doctor` in a checkout whose remote may be on
+/// either of two saved instances asking the one in use, a guess: completion offered another
+/// instance's issues, doctor checked a repository that may not be this one. Completion offers
+/// nothing, doctor says why, and neither asks either instance anything.
+#[test]
+fn completion_and_doctor_ask_no_guessed_instance() {
+    let (active, active_seen) = recording_host();
+    let (other, other_seen) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("GEA_COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", "3")
+        .env("_CLAP_IFS", "\n")
+        .args(["--", "gea", "issue", "view", ""])
+        .output()
+        .expect("runs");
+    let offered = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        heads(&active_seen).is_empty(),
+        "completion asked: {:?} {offered}",
+        heads(&active_seen)
+    );
+    let out = cmd(dir.path()).current_dir(&clone).args(["doctor"]).output().expect("runs");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("more than one saved instance"), "{said}");
+    assert!(heads(&active_seen).is_empty(), "{:?}", heads(&active_seen));
+    assert!(heads(&other_seen).is_empty(), "{:?}", heads(&other_seen));
+}
+
+/// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the
+/// environment (no saved login at all) failing every command as an unknown login, where the
+/// job's token was the answer. The variable selects among saved logins; with none, the
+/// environment's token is used, for requests, `auth token` and the credential helper alike.
+#[test]
+fn gea_user_on_a_host_with_no_saved_login_uses_the_jobs_token() {
+    let (base, seen) = recording_host();
+    let host = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let job = |c: &mut Command| {
+        c.env("GITEA_ACTIONS", "true")
+            .env("GITEA_SERVER_URL", &base)
+            .env("GITEA_TOKEN", "job-token")
+            .env("GEA_USER", "bot");
+    };
+    let mut api = cmd(dir.path());
+    job(&mut api);
+    let out = api.args(["api", "user", "--no-retry"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(heads(&seen).iter().any(|h| h.contains("job-token")), "{:?}", heads(&seen));
+    let mut token = cmd(dir.path());
+    job(&mut token);
+    let out = token.args(["auth", "token"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("job-token"));
+    let mut helper = cmd(dir.path());
+    job(&mut helper);
+    let out = helper
+        .args(["auth", "git-credential", "get"])
+        .write_stdin(format!("protocol=http\nhost={host}\n\n"))
+        .output()
+        .expect("runs");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("password=job-token\n"));
+}
+
+/// Bug this prevents: git asking for one user's credential while `--login` selects another
+/// answered with nothing and no word why, so git asked for a password with no hint of the
+/// conflict: it is said, where git shows a helper's stderr. And `GEA_USER` (a preference set in
+/// a shell for every command) refusing the saved login git names in the URL: the name git sends
+/// wins over it; only `--login` is a hard choice.
+#[test]
+fn the_credential_helper_says_when_git_names_another_user_than_the_one_selected() {
+    let dir = tmp();
+    let entry = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n\
+                 active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+                 [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
+    for var in ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"] {
+        let out = cmd(dir.path())
+            .env(var, "me")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=bob\n\n")
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("password=bob-token\n"), "{var}: {said}");
+    }
+    let out = cmd(dir.path())
+        .args(["--login", "me", "auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=bob\n\n")
+        .output()
+        .expect("runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("bob") && why.contains("--login selects me"), "{why}");
+}
+
+/// Bug this prevents: `repo set-default HOST/o/r` recording `base` on the first remote naming o/r
+/// (an SSH `origin` two saved instances share) though the remote that names it on HOST alone was
+/// another (`mirror`, which `origin` outranks): the pin still settled nothing. `base` goes on the remote that matched.
+#[test]
+fn a_pin_marks_the_remote_that_names_the_repository_on_its_host() {
+    let (active, _) = recording_host();
+    let (other, _) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let git = |args: &[&str]| {
+        let out = gea_testenv::git()
+            .args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["remote", "add", "mirror", &format!("{active}/o/r.git")]);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["repo", "set-default", &format!("{a}/o/r")])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(git(&["config", "--get", "remote.mirror.gea-resolved"]), "base");
+    assert_eq!(git(&["config", "--get", "remote.origin.gea-resolved"]), "");
+}
+
+/// Bug this prevents: the helper answering with another login's token when git names a user
+/// no login here has, on a guess that the name came from a stray `credential.username` rather
+/// than the remote's URL: git sends the name alike from either, and every way to tell them apart
+/// (a percent-encoded URL, `insteadOf`, a URL on the command line, a submodule's) guessed wrong
+/// somewhere. A name no login here has is answered with nothing, whatever set it, and said
+/// without the name (it may be a token), with how to unset a global `credential.username`.
+#[test]
+fn a_user_git_names_who_is_no_login_here_gets_nothing() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[host_entry("127.0.0.1:9", "http://127.0.0.1:9", "me-token")],
+    );
+    let ok = gea_testenv::git()
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args(["credential.username", "jdoe"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let plain = tmp();
+    let plain = checkout(plain.path(), "http://127.0.0.1:9/o/r.git");
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .current_dir(&plain)
+            .env("HOME", dir.path())
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // A global `credential.username` naming nobody saved here: nothing, and how to fix it.
+    let (said, why) = get("username=jdoe\n");
+    assert_eq!(said, "", "{why}");
+    assert!(why.contains("no login") && !why.contains("jdoe"), "{why}");
+    assert!(why.contains("git config --global --unset credential.username"), "{why}");
+    // A token-shaped name is never echoed.
+    let token = "9f8e7d6c5b4a39281706f5e4d3c2b1a0f9e8d7c6";
+    let (said, why) = get(&format!("username={token}\n"));
+    assert_eq!(said, "");
+    assert!(!why.contains(token) && why.contains("no login"), "{why}");
+    // No name at all is the host's own login, as before.
+    let (said, why) = get("");
+    assert!(said.contains("password=me-token\n"), "{said}{why}");
+}
+
+/// Bug this prevents: `GEA_USER` selecting the login every command uses but not the one
+/// `auth logout` acts on, so `GEA_USER=bob gea auth logout` logged out the active login instead;
+/// and the environment's pick unsaid. Logout selects as every command does and names the login,
+/// `--yes` or not; `auth status` marks the login the environment selects. `auth switch` is a
+/// choice made there, by `--login` or the question, never by `GEA_USER`.
+#[test]
+fn the_environment_user_selects_the_login_logout_acts_on_and_status_shows() {
+    let dir = tmp();
+    let entry = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n\
+                 active_login = \"me\"\ncredential_store = \"file\"\n\n\
+                 [[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+                 [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
+    let out = cmd(dir.path())
+        .env("GEA_USER", "BOB")
+        .args(["auth", "switch", "--host", "127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    assert!(!out.status.success(), "switched by GEA_USER");
+    let hosts = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(hosts.contains("active_login = \"me\""), "{hosts}");
+    let out = cmd(dir.path()).env("GEA_USER", "BOB").args(["auth", "status"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    let bob = said.split("account bob").nth(1).unwrap_or_default();
+    assert!(bob.contains("Selected by GEA_USER"), "{said}");
+    // Naming nobody saved there, the variable is said to be passed over, as every command says.
+    let out = cmd(dir.path()).env("GEA_USER", "nobody").args(["auth", "status"]).output().unwrap();
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("GEA_USER names nobody"), "{why}");
+    let out = cmd(dir.path())
+        .env("GEA_USER", "me")
+        .args(["auth", "logout", "--host", "127.0.0.1:9", "--yes"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let note = String::from_utf8_lossy(&out.stderr);
+    assert!(note.contains("GEA_USER selects me"), "{note}");
+    let hosts = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!hosts.contains("me-token") && hosts.contains("bob-token"), "{hosts}");
+}
+
+/// `hosts.toml`'s lock in `dir`, held until dropped, as another gea saving it holds it: a login
+/// run meanwhile waits for it, then gives up, its save refused.
+fn hold_the_hosts_lock(dir: &std::path::Path) -> std::fs::File {
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".hosts.toml.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// The value of `name` in `url`'s query, `%XX` decoded.
+fn query_value(url: &str, name: &str) -> String {
+    let raw = url
+        .split(['?', '&'])
+        .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no {name} in {url}"));
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 {
+            out.push(u8::from_str_radix(&raw[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// Bug this prevents: a web login whose first save, the one that stores the OAuth session, was
+/// refused, saying nothing of the session the instance had just granted: it stayed on the
+/// server, saved nowhere. Through the whole login: the authorize URL, the browser's reply, the
+/// exchange, and a save that cannot take the lock.
+#[test]
+fn a_web_login_whose_save_is_refused_says_where_to_revoke_the_session() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (base, _) = recording_host_routing(|line| {
+        if line.starts_with("POST /login/oauth/access_token") {
+            (
+                "200 OK",
+                String::new(),
+                r#"{"access_token":"at","refresh_token":"rt","token_type":"bearer","expires_in":3600}"#,
+            )
+        } else if line.starts_with("GET /api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"ada"}"#)
+        } else {
+            ("404 Not Found", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+    let lock = hold_the_hosts_lock(dir.path());
+    let mut child = std_cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["auth", "login", "--host", &name, "--web", "--timeout", "30"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("runs");
+    // The authorize URL, wherever it is printed; then the browser's reply to the callback.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    for stream in [
+        Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        Box::new(child.stderr.take().unwrap()),
+    ] {
+        let (tx, said) = (tx.clone(), said.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                said.lock().unwrap().push_str(&format!("{line}\n"));
+                if let Some(at) = line.find("http") {
+                    let url = line[at..].split_whitespace().next().unwrap_or_default().to_owned();
+                    if url.contains("redirect_uri=") {
+                        let _ = tx.send(url);
+                    }
+                }
+            }
+        });
+    }
+    let url = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the authorize URL");
+    let (callback, state) = (query_value(&url, "redirect_uri"), query_value(&url, "state"));
+    let at = callback.trim_start_matches("http://");
+    let mut browser = std::net::TcpStream::connect(at).unwrap();
+    write!(
+        browser,
+        "GET /?code=c0de&state={state} HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let _ = browser.read_to_end(&mut Vec::new());
+    let status = child.wait().unwrap();
+    drop(lock);
+    let said = said.lock().unwrap().clone();
+    assert!(!status.success(), "{said}");
+    assert!(
+        said.contains("saved nowhere") && said.contains("/user/settings/applications"),
+        "{said}"
+    );
+    assert!(said.contains("auth login --web"), "{said}");
+}
+
+/// Bug this prevents: `--create-token` saying the token it made "now exists" and to remove it
+/// whatever had happened to the save, even where the save that stores it had gone through. Said
+/// as it is: a token saved nowhere, to remove or log in again.
+#[test]
+fn a_created_token_whose_save_is_refused_is_said_saved_nowhere() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.starts_with("POST /api/v1/users/ada/tokens") {
+            ("201 Created", String::new(), r#"{"id":7,"name":"gea-test","sha1":"minted"}"#)
+        } else if line.starts_with("GET /api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"ada"}"#)
+        } else {
+            ("404 Not Found", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+    let lock = hold_the_hosts_lock(dir.path());
+    let out = cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["--login", "ada", "auth", "login", "--host", &name, "--with-password"])
+        .args(["--create-token", "--token-name", "gea-test"])
+        .write_stdin("s3cret\n")
+        .output()
+        .expect("runs");
+    drop(lock);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("gea-test") && said.contains("saved nowhere"), "{said}");
+    assert!(said.contains("user token delete"), "{said}");
+}
+
+/// Bug this prevents: `GEA_USER`, set in a shell for one instance, failing every command on
+/// another where no login has that name. The environment's user selects among saved logins; one
+/// that is not saved there leaves the active login, with a note. `--login` stays a hard error.
+#[test]
+fn an_environment_user_not_saved_here_leaves_the_active_login() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+    let out = cmd(dir.path())
+        .env("GEA_USER", "bob")
+        .args(["api", "user", "--no-retry"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(heads(&seen).iter().all(|h| h.contains("me-token")), "{:?}", heads(&seen));
+    assert!(said.contains("GEA_USER") && said.contains("bob"), "{said}");
+    // Naming the login used in its place, as the host saves it.
+    assert!(said.contains("using its own login me"), "{said}");
+    let out =
+        cmd(dir.path()).args(["--login", "bob", "api", "user", "--no-retry"]).output().unwrap();
+    assert!(!out.status.success());
+}
+
+/// Bug this prevents: `GEA_USER` naming no login on the host, which the runtime passes over for
+/// the host's own login (or a CI job's token), still failing every command in a checkout, since
+/// resolving the repository took the variable as hard as `--login`. Both read it alike.
+#[test]
+fn an_environment_user_not_saved_here_does_not_stop_a_command_in_a_checkout() {
+    let (base, seen) = recording_routing_pulls();
+    let name = base.trim_start_matches("http://").to_owned();
+    // A host with another saved login, and one known only from a CI job's environment.
+    for saved in [true, false] {
+        let dir = tmp();
+        if saved {
+            write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+        }
+        let work = tmp();
+        let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+        let mut c = cmd(dir.path());
+        c.current_dir(&clone).env("GEA_USER", "bob");
+        if !saved {
+            c.env("GITEA_ACTIONS", "true")
+                .env("GITEA_SERVER_URL", &base)
+                .env("GITEA_TOKEN", "job-token");
+        }
+        let out = c.args(["pr", "list", "--no-retry"]).output().expect("runs");
+        assert!(out.status.success(), "saved {saved}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(heads(&seen).iter().any(|h| h.contains("/repos/o/r/pulls")), "{:?}", heads(&seen));
+}
+
+/// A loopback server answering every list with `[]` and anything else with `{}`.
+fn recording_routing_pulls() -> (String, Heads) {
+    recording_host_routing(|line| {
+        if line.contains("/pulls") {
+            ("200 OK", String::new(), "[]")
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    })
+}
+
+/// Bug this prevents: `repo set-default` writing its pin on one remote while an older pin on a
+/// higher-ranked remote (`upstream`) stayed, and won: the pin just set did nothing. Every other
+/// remote's pin is cleared first, as `--unset` clears them.
+#[test]
+fn a_new_pin_clears_every_older_one() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let git = |args: &[&str]| {
+        let out = gea_testenv::git()
+            .args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["remote", "add", "upstream", &format!("{base}/x/y.git")]);
+    git(&["config", "remote.upstream.gea-resolved", "base"]);
+    for pin in ["o/r", &format!("{name}/o/r")] {
+        git(&["config", "remote.upstream.gea-resolved", "base"]);
+        let out = cmd(dir.path())
+            .current_dir(&clone)
+            .args(["repo", "set-default", pin])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pin}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(git(&["config", "--get", "remote.upstream.gea-resolved"]), "", "{pin}");
+        let out = cmd(dir.path())
+            .current_dir(&clone)
+            .args(["repo", "set-default", "--view"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "o/r", "{pin}");
+    }
+}
+
+/// Bug this prevents: `repo set-default` with a host in the repository and another in `--host`
+/// recording the repository's without a word, and one named over https recorded for an instance
+/// saved over plain http. Both are refused, as every other repository argument refuses them.
+#[test]
+fn a_pin_with_a_host_agrees_with_host_and_its_scheme() {
+    let (active, _) = recording_host();
+    let (other, _) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{active}/o/r.git"));
+    let pin = |args: &[&str]| {
+        let out = cmd(dir.path()).current_dir(&clone).args(args).output().expect("runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (ok, said) = pin(&["--host", a, "repo", "set-default", &format!("{b}/o/r")]);
+    assert!(!ok, "{said}");
+    let (ok, said) = pin(&["repo", "set-default", &format!("https://{b}/o/r")]);
+    assert!(!ok && said.contains("plain http"), "{said}");
+}
+
+/// Bug this prevents: the credential helper saying `GEA_USER` was passed over when it played no
+/// part: git named the user itself, whose token answered. The note is said only when the host's
+/// own login answers in its place.
+#[test]
+fn the_helper_says_gea_user_was_passed_over_only_when_it_was() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[host_entry("127.0.0.1:9", "http://127.0.0.1:9", "me-token")],
+    );
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .env("GEA_USER", "bob")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (said, why) = get("username=me\n");
+    assert!(said.contains("password=me-token\n"), "{said}");
+    assert!(!why.contains("GEA_USER"), "{why}");
+    let (said, why) = get("");
+    assert!(said.contains("password=me-token\n"), "{said}");
+    assert!(why.contains("GEA_USER"), "{why}");
+}
+
+/// Bug this prevents: `repo set-default --host H NAME` pinning the bare name completed with the
+/// user's login but without `H`, so a checkout on two instances still guessed which one. A
+/// name `--host` completes is pinned with that host, as `H/OWNER/NAME` is.
+#[test]
+fn a_bare_name_with_host_is_pinned_with_the_host() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.starts_with("GET /api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@work-forge:whatever/thing.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["--host", &name, "repo", "set-default", "thing"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let pinned = gea_testenv::git()
+        .args(["config", "--get", "remote.origin.gea-resolved"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), format!("{name}/me/thing"));
+}
+
+/// Bug this prevents: `repo set-default o/r` with `GEA_HOST` in the environment recording the
+/// variable's instance in the checkout's pin, where it stays when the variable is gone. A host
+/// is recorded only when the repository or `--host` names one.
+#[test]
+fn a_pin_records_no_host_the_environment_named() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@work-forge:whatever/thing.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("GEA_HOST", &name)
+        .args(["repo", "set-default", "o/r"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let pinned = gea_testenv::git()
+        .args(["config", "--get", "remote.origin.gea-resolved"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), "o/r");
 }

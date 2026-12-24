@@ -57,6 +57,8 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         )));
     }
 
+    // `--login`, or asked: switching is choosing, and `GEA_USER` set in a shell for every
+    // command is not a choice made here.
     let login = match globals.login.as_deref() {
         Some(u) => setup.hosts.resolve_login(&key, Some(u))?,
         None => support::interact::choose(

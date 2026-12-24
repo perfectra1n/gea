@@ -283,6 +283,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | RepoNotResolved { .. }
         | AmbiguousRemote { .. }
         | RemoteHostUnknown { .. }
+        | RemoteOnSeveralHosts { .. }
         | ChecksPending { .. }
         | ChecksFailed { .. }
         | RunFailed { .. }

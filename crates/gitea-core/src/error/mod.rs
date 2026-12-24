@@ -220,6 +220,7 @@ impl std::error::Error for Error {
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
             | RemoteHostUnknown { .. }
+            | RemoteOnSeveralHosts { .. }
             | RepoNotFound { .. }
             | ResourceNotFound { .. }
             | RouteNotFound { .. }
@@ -623,12 +624,16 @@ pub enum WarningFix {
     /// An instance setting `hosts.toml` holds in a form gea cannot use was dropped on load: set
     /// `key` again for `host` if it is wanted.
     SetAgain { key: crate::config::InstanceKey, host: String },
+    /// One instance setting, `key`, is set alike for every one of `hosts`, which it must tell
+    /// apart: unset it on all but the one it is for.
+    KeepOnOne { key: crate::config::InstanceKey, hosts: Vec<String> },
     /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
     /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
     SetCertFirst { host: String },
-    /// A header no request may carry (gea sets it itself, or it is no header name) was dropped
-    /// on load. There is nothing to set again: it cannot be configured.
-    NotConfigurable { header: String },
+    /// A header no request may carry (gea sets it itself, or it is no header name) is ignored,
+    /// and kept in the file: there is nothing to set again, and `config set headers 'NAME:'`
+    /// for `host` removes it.
+    NotConfigurable { header: String, host: String },
     /// A token in the environment variable `var` was held back from `host`, which it is not for:
     /// naming `host` as the environment's instance (`GEA_HOST`) pairs the two.
     NameTheInstance { var: String, host: String },
@@ -1247,6 +1252,14 @@ pub enum ErrorKind {
         /// The one configured host, when the remote is SSH and only one host is configured:
         /// `host` is then likely an `~/.ssh/config` alias for it, which `ssh_host` can name.
         ssh_alias_for: Option<String>,
+    },
+    /// An SSH remote, `remote` at `endpoint`, on a hostname the saved instances `hosts` share:
+    /// it names neither a port nor a path prefix, so it is on none of them until something says
+    /// which. Nothing that names a repository goes to one of them on a guess.
+    RemoteOnSeveralHosts {
+        remote: String,
+        endpoint: String,
+        hosts: Vec<String>,
     },
 
     // ------------------------------------------------------------ API semantics
@@ -1928,7 +1941,8 @@ impl ErrorKind {
             NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
-            | RemoteHostUnknown { .. } => 1,
+            | RemoteHostUnknown { .. }
+            | RemoteOnSeveralHosts { .. } => 1,
             // Something local went wrong: a reply that would not decode, the filesystem.
             Decode { .. } | Io(_) => 1,
             // An upgrade refusal, or a failure after the download, left the binary as it was.
@@ -2036,6 +2050,7 @@ impl ErrorKind {
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
             | RemoteHostUnknown { .. }
+            | RemoteOnSeveralHosts { .. }
             | Usage(_)
             | UnknownJsonField { .. }
             | JqCompile { .. }

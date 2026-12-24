@@ -53,6 +53,12 @@ git trusts that ca_file alone for the instance, where gea adds it to the
 system's CAs. Its insecure setting is not written: turning certificate checks
 off in git's own configuration would affect every program that uses it.
 
+The helper answers only for the user git names: the remote URL's user (bob@host)
+or credential.username. A name with no gea login on the host gets nothing, so a
+push never goes out as someone else. A global credential.username meant for
+another site has to go (git config --global --unset credential.username), or be
+set for one site only (credential.<url>.username), for gea to answer.
+
 Avoid tokens in remote URLs: they can appear in .git/config and git remote -v
 output.
 
@@ -151,8 +157,9 @@ pub(crate) fn gea_helper_path(value: &str) -> Option<std::path::PathBuf> {
     (path.len() > name.len() && matches!(name, "gea" | "gea.exe")).then(|| path.into())
 }
 
-/// A host `setup-git` configures: its key, the steps, the notes said first, and the addresses
-/// [`below_the_root`] it, read back once written.
+/// A host `setup-git` configures: its key, the steps, the notes said first, and every address
+/// git must send the path for (its own [`needing_the_path`], those [`below_the_root`] it), read
+/// back once written.
 type Planned = (HostKey, Vec<Step>, Vec<String>, Vec<String>);
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -271,14 +278,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 .chain(ca_note(entry))
                 .chain(left.iter().map(|key| left_note(key, entry, &scope)))
                 .collect();
-            Ok((key.clone(), steps, notes, below))
+            Ok((key.clone(), steps, notes, paths))
         },
         |(key, _, _, _): &Planned| key.clone(),
     ))?;
 
     let mut out = Emit::plain(globals);
     let dry_run = crate::session::dry_run();
-    crate::runtime::block_on_value(plan.run(async |(key, steps, notes, below): Planned| {
+    crate::runtime::block_on_value(plan.run(async |(key, steps, notes, paths): Planned| {
         for note in &notes {
             support::warn(note);
         }
@@ -304,18 +311,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 // one that outranks the file just written) may still keep the path back.
                 let git = crate::runtime::work_dir_git();
                 let mut unsent: Vec<String> = Vec::new();
-                for url in &below {
+                for url in &paths {
                     if !path_sent(git.as_ref(), url)? {
                         unsent.push(gitea_core::http::redact::url(url).into_owned());
                     }
                 }
                 if !unsent.is_empty() {
                     return Err(support::usage(format!(
-                        "git still does not send the repository's path to gea for {}, \
-                             which shares {key}'s address, so the helper cannot tell git's \
-                             requests for {key} from that one's and answers them with nothing. \
-                             Find what sets it (git config --show-origin --get-urlmatch \
-                             credential.useHttpPath URL) and make it true",
+                        "git still does not send the repository's path to gea for {}, which \
+                         the helper needs to tell the instances on {key}'s address apart, so it \
+                         answers git's requests for {key} with nothing. Find what sets it (git \
+                         config --show-origin --get-urlmatch credential.useHttpPath URL) and \
+                         make it true",
                         unsent.join(", ")
                     )));
                 }
@@ -522,8 +529,8 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
 ///
 /// A pattern applies when it is `url` or a path prefix of it at a `/`, its scheme and host alike
 /// in any case. git also matches a pattern with a `*` in its host, one naming a user and one
-/// with an explicit default port: when none read here applies, git's own match is asked
-/// ([`git_s_own_match`]), which is authoritative.
+/// with an explicit default port: when gea's is not among those read here, git's own match is
+/// asked as well ([`git_s_own_match`]), which is authoritative.
 pub(crate) fn helpers_for(
     git: &dyn GitCtx,
     url: &str,
@@ -578,8 +585,23 @@ pub(crate) fn helpers_for(
             helpers.push((scope.to_owned(), value.trim().to_owned()));
         }
     }
-    if helpers.is_empty() {
-        return git_s_own_match(git, url, scoped);
+    // git's own match finds what the reading above does not (a `*` in the host, a user name, an
+    // explicit default port): whenever gea's helper is not among those read, it is asked, and a
+    // helper it names that is not among them is added after them.
+    if !helpers.iter().any(|(_, value)| gea_helper_path(value).is_some()) {
+        // With helpers read already, git failing at this one more question takes none of them
+        // away; with none, its failure is the answer.
+        let found = match git_s_own_match(git, url, scoped) {
+            Ok(found) => found,
+            Err(_) if !helpers.is_empty() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        // A helper is the same helper under whatever scope it is reported in.
+        for (scope, value) in found {
+            if !helpers.iter().any(|(_, v)| *v == value) {
+                helpers.push((scope, value));
+            }
+        }
     }
     Ok(helpers)
 }
@@ -1208,6 +1230,34 @@ fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: git's own URL match, asked only to find what the reading missed,
+    /// failing the whole reading of helpers it had already found, and a helper it repeats under
+    /// another scope listed twice.
+    #[test]
+    fn git_s_own_match_adds_to_what_was_read_and_never_takes_it_away() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let read = || GitOutput {
+            ok: true,
+            code: Some(0),
+            stdout: "global\tcredential.helper store\n".into(),
+            ..GitOutput::default()
+        };
+        let failing =
+            GitOutput { ok: false, code: Some(128), stderr: "boom".into(), ..GitOutput::default() };
+        let git = FakeGit::repo().with_response(read()).with_response(failing);
+        let helpers = helpers_for(&git, "https://h.example").expect("what was read");
+        assert_eq!(helpers, [("global".to_owned(), "store".to_owned())]);
+        let again = GitOutput {
+            ok: true,
+            code: Some(0),
+            stdout: "system\tstore\n".into(),
+            ..GitOutput::default()
+        };
+        let git = FakeGit::repo().with_response(read()).with_response(again);
+        let helpers = helpers_for(&git, "https://h.example").unwrap();
+        assert_eq!(helpers, [("global".to_owned(), "store".to_owned())]);
+    }
 
     /// No unit test writes the git configuration of whoever runs it.
     #[test]

@@ -1049,6 +1049,20 @@ pub async fn current_branch_of(
     Ok(branch)
 }
 
+/// The checkout's git to read the revision `rev` with, when this is a checkout of `repo`
+/// ([`checkout_is_of`]): asked only for a revision git has to read. A full commit id names
+/// itself, and needs neither git nor the question, which costs a request.
+pub async fn git_for_a_revision<'a>(
+    rt: &'a crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+    rev: &str,
+) -> Result<Option<&'a dyn GitCtx>> {
+    if rev.parse::<gitea_core::types::CommitSha>().is_ok() {
+        return Ok(None);
+    }
+    Ok(checkout_is_of(rt, repo).await?.then(|| rt.git()))
+}
+
 /// Refuses to go by what is checked out in `rt`'s checkout when it is not one of `repo`
 /// ([`checkout_is_of`]): `-R x/y` inside a checkout of `o/r` on `feat` means x/y, whose `feat`
 /// is another branch.
@@ -1057,7 +1071,7 @@ pub async fn in_checkout_of(
     repo: &gitea_core::context::RepoContext,
     instead: &str,
 ) -> Result<()> {
-    if checkout_is_of(rt, repo).await {
+    if checkout_is_of(rt, repo).await? {
         return Ok(());
     }
     Err(usage(format!(
@@ -1067,31 +1081,43 @@ pub async fn in_checkout_of(
     )))
 }
 
-/// Whether `rt`'s checkout is one of `repo`: a remote here ties it
-/// ([`crate::cmd::repo::is_checkout_of`]), or `repo` was pinned with `gea repo set-default` on
-/// a remote whose own repository is a fork of it, as the server says (the fork whose `origin`
-/// is `me/r`, pinned to the upstream `o/r`). A pin with neither is no tie: `set-default p/q` in
-/// a checkout of `o/r` does not make what is checked out here p/q's. Git that cannot be run is
-/// no checkout.
+/// Whether `rt`'s checkout is one of `repo`: the one verdict every command that reads the
+/// checkout for `repo` (its branch, its HEAD, its objects, its working directory) uses.
+///
+/// A remote here ties it ([`crate::cmd::repo::is_checkout_of`]). So does a `gea repo
+/// set-default` pin of `repo` on a remote whose own repository (`me/r`, pinned to the upstream
+/// `o/r`) is, as the server answers when asked for it:
+///
+/// - `repo` itself, or a fork of it: tied;
+/// - another repository, a fork of something else or of nothing: not tied (`set-default p/q`
+///   in a checkout of `o/r` does not make what is checked out here p/q's);
+/// - not shown (a 404, or a 403: a copy pushed somewhere the token cannot see, or not pushed at
+///   all), or not answered (the server down): tied, on purpose, since the user said this
+///   checkout is the repository's and nothing the server said contradicts it;
+/// - refused (401): the token is bad, and that is the command's error, at every caller alike.
+///
+/// Git that cannot be run is no checkout.
 pub async fn checkout_is_of(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
-) -> bool {
+) -> Result<bool> {
     let targets = rt.remote_targets();
     let tied = crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
         .unwrap_or(false);
-    tied || pinned_on_a_fork_of(rt, repo).await
+    Ok(tied || fork_of_pinned(rt, repo).await?.unwrap_or(true))
 }
 
 /// Whether `repo` is pinned on a remote whose repository, on `rt`'s instance, the server says
-/// is a fork of `repo`. A remote gea cannot place, or a server that cannot say, ties nothing.
-async fn pinned_on_a_fork_of(
+/// is a fork of `repo`. A remote gea cannot place ties nothing. `None` when the server cannot
+/// say (down, or a repository it does not show, 404 or 403), for a pin on a remote gea can
+/// place; a refused token (401) is the error.
+async fn fork_of_pinned(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
-) -> bool {
+) -> Result<Option<bool>> {
     use gitea_core::context::{RepoSource, remote_url};
-    let RepoSource::GitConfig { remote, .. } = &repo.source else { return false };
-    let Ok(remotes) = rt.git().remotes() else { return false };
+    let RepoSource::GitConfig { remote, .. } = &repo.source else { return Ok(Some(false)) };
+    let Ok(remotes) = rt.git().remotes() else { return Ok(Some(false)) };
     let keys = [rt.remote_target()];
     let own = remotes.iter().filter(|r| &r.name == remote).flat_map(|r| r.urls()).find_map(|url| {
         match remote_url::resolve(url, &keys) {
@@ -1099,16 +1125,22 @@ async fn pinned_on_a_fork_of(
             _ => None,
         }
     });
-    let Some(own) = own else { return false };
+    let Some(own) = own else { return Ok(Some(false)) };
     if own.same_repo(&repo.slug) {
-        return true;
+        return Ok(Some(true));
     }
     let api = super::api(rt);
-    let Ok(there) = api.repo().get(&own.owner, &own.name).await else { return false };
-    there.parent.as_deref().is_some_and(|parent| {
+    let there = match api.repo().get(&own.owner, &own.name).await {
+        Ok(there) => there,
+        // A token the server refuses (401) is the command's to say, not "the server cannot say";
+        // a 403, a repository the token may not see, says no more than a 404.
+        Err(e) if e.ctx.status == Some(401) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(there.parent.as_deref().is_some_and(|parent| {
         let owner = parent.owner.as_ref().map(|o| o.login.as_str()).unwrap_or_default();
         RepoSlug::new(owner, parent.name.as_str()).same_repo(&repo.slug)
-    })
+    })))
 }
 
 /// Whether `slug` has `branch`: asked of the server, which alone knows whether a local branch
@@ -1188,16 +1220,6 @@ pub fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
         return None;
     }
     out.stdout.parse().ok()
-}
-
-/// Whether the repository was inferred from the current checkout's remotes, so that the
-/// checkout's branch and objects are that repository's.
-///
-/// `-R` and `$GEA_REPO` can name any repository; expanding a short SHA against the local clone
-/// of a different one finds the wrong commit (or one the named repository does not have), and
-/// its current branch says nothing about where to look.
-pub fn from_checkout(source: &RepoSource) -> bool {
-    matches!(source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. })
 }
 
 /// The repository the user named outright for this command (`-R`, the environment, a
@@ -1296,7 +1318,7 @@ pub fn note_if_local_differs(git: &dyn GitCtx, branch: &str, server: &CommitSha)
 
 /// A short SHA as a full one: local `git` first (when given), the server second.
 ///
-/// Pass `git` only when the repository is the checkout's ([`from_checkout`]). `<sha>^{commit}`
+/// Pass `git` only when the repository is the checkout's ([`checkout_is_of`]). `<sha>^{commit}`
 /// rather than the bare SHA, because `git rev-parse --verify` succeeds for any well-formed 40-hex
 /// string whether or not the object exists, and for a short one it would happily resolve a tree
 /// or a blob. A local miss is not final — the commit may simply not have been fetched — so it
@@ -2236,14 +2258,6 @@ mod tests {
         assert_eq!(local_head(&git), None);
         let err = here(&git, "a [TARGET]").unwrap_err();
         assert!(err.to_string().contains("detached"), "{err}");
-    }
-
-    /// Only the checkout's own repository may use its branch and objects.
-    #[test]
-    fn only_a_repository_inferred_from_the_checkout_is_the_checkouts() {
-        assert!(!from_checkout(&RepoSource::Flag));
-        assert!(!from_checkout(&RepoSource::Env { var: "GEA_REPO".to_owned() }));
-        assert!(from_checkout(&RepoSource::Remote { remote: "origin".into(), score: 3 }));
     }
 
     #[tokio::test]

@@ -64,6 +64,8 @@ pub(crate) struct Candidate {
     pub remote: String,
     pub slug: Option<RepoSlug>,
     pub url: String,
+    /// Every URL of the remote (fetch and push), read as resolution reads them.
+    pub urls: Vec<String>,
     pub score: u8,
 }
 
@@ -97,10 +99,39 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     let candidates = candidates(rt)?;
     match &args.repo {
+        // A host named, in the repository or with `--host`, is recorded with it: how a checkout
+        // whose remote may be on either of two saved instances says which. Not `GEA_HOST`'s, an
+        // environment's choice that a pin would outlive.
+        Some(arg)
+            if arg.owner().is_some()
+                && (arg.host().is_some()
+                    || matches!(rt.host_source(), crate::runtime::HostSource::Flag)) =>
+        {
+            let host = match arg.host() {
+                Some(named) => {
+                    // A host named twice, in the repository and with `--host`, is one host, as
+                    // for every other repository argument.
+                    if rt.host_named() {
+                        gitea_core::types::refuse_other_host(&arg.to_string(), named, rt.host())?;
+                    }
+                    rt.saved_host(named)?
+                }
+                None => rt.host().clone(),
+            };
+            let slug = RepoSlug::new(arg.owner().unwrap_or_default(), arg.name());
+            record_on(rt, &candidates, &host, &slug)
+        }
         Some(arg) => {
             let api = support::api(rt);
-            let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
-            record(rt, &candidates, &slug)
+            let host = rt.certain_host(globals, arg.host())?;
+            let slug = arg.complete(host, &api, DefaultOwner::Me).await?;
+            // A bare name `--host` completes on its instance is pinned with it, as
+            // `HOST/OWNER/NAME` is.
+            if matches!(rt.host_source(), crate::runtime::HostSource::Flag) {
+                record_on(rt, &candidates, host, &slug)
+            } else {
+                record(rt, &candidates, &slug)
+            }
         }
         None => pick(rt, &candidates),
     }
@@ -131,6 +162,83 @@ fn unset(rt: &Runtime) -> Result<()> {
     Ok(())
 }
 
+/// Pins `value` on `remote`, then clears every other remote's pin, as `--unset` clears them:
+/// an older pin on a higher-ranked remote would otherwise win over this one. Set first, so a
+/// pin git refuses to write leaves the checkout's old one in place, not none at all.
+fn pin(git: &dyn gitea_core::context::GitCtx, remote: &str, value: &str) -> Result<()> {
+    let mine = resolved_key(remote);
+    git.config_set_local(&mine, value)?;
+    let pins = format!(r"^remote\..*\.{RESOLVED_SUFFIX}$");
+    for (key, _) in git.config_get_regexp(&pins)? {
+        if key != mine {
+            git.config_unset_local(&key)?;
+        }
+    }
+    // A pin set outside the checkout (the global or system git config, an included file) is no
+    // `--local` unset's to clear, and still wins where its remote ranks higher: said, naming
+    // where git reads it from and how to clear it there.
+    let left: Vec<String> =
+        git.config_get_regexp(&pins)?.into_iter().map(|(k, _)| k).filter(|k| *k != mine).collect();
+    if !left.is_empty() {
+        let found = where_set(git, &pins);
+        for key in &left {
+            let at = found.iter().find(|(k, ..)| k == key);
+            // A remote's name and a config file's path are the user's: shown defanged.
+            let shown = crate::output::table::defang_line(key);
+            // In the scope's own file, `--<scope> --unset` clears it; in a file that file
+            // includes, only an edit does.
+            let in_its_own_file = |scope: &str| {
+                git.try_run(&["config", &format!("--{scope}"), "--no-includes", "--get", key])
+                    .is_ok_and(|out| out.ok)
+            };
+            let remedy = match at {
+                Some((_, scope, file)) => match scope.as_str() {
+                    "global" | "system" | "worktree" if in_its_own_file(scope) => format!(
+                        "set in {} ({scope}); unset it with `git config --{scope} --unset {shown}`",
+                        crate::output::table::defang_line(file)
+                    ),
+                    _ => format!(
+                        "set in {} ({scope} config, by an include); edit it there",
+                        crate::output::table::defang_line(file)
+                    ),
+                },
+                None => "unset it where it is set".to_owned(),
+            };
+            crate::cmd::support::warn(&format!(
+                "warning: {shown} is set outside this checkout's own git config, where `repo \
+                 set-default` cannot clear it, and still applies to its remote: {remedy}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where git reads each key matching `pattern` from: `(key, scope, file)`, from `git config
+/// --show-scope --show-origin --get-regexp` (git 2.26 or later; empty where git cannot say).
+fn where_set(
+    git: &dyn gitea_core::context::GitCtx,
+    pattern: &str,
+) -> Vec<(String, String, String)> {
+    let Ok(out) =
+        git.try_run(&["config", "--show-scope", "--show-origin", "--get-regexp", pattern])
+    else {
+        return Vec::new();
+    };
+    if !out.ok {
+        return Vec::new();
+    }
+    out.stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (scope, origin, rest) = (fields.next()?, fields.next()?, fields.next()?);
+            let key = rest.split_once(' ').map_or(rest, |(k, _)| k);
+            let file = origin.strip_prefix("file:").unwrap_or(origin);
+            Some((key.to_owned(), scope.to_owned(), file.to_owned()))
+        })
+        .collect()
+}
+
 /// Every remote, with the repository its URL names, best-scoring first.
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
     use gitea_core::context::remote_url;
@@ -142,7 +250,14 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
             remote_url::Resolution::Matched { slug, .. } => Some(slug),
             _ => None,
         });
-        out.push(Candidate { score: remote_score(&remote.name), remote: remote.name, slug, url });
+        let urls = remote.urls().map(str::to_owned).collect();
+        out.push(Candidate {
+            score: remote_score(&remote.name),
+            remote: remote.name,
+            slug,
+            url,
+            urls,
+        });
     }
     // Same ordering as the resolver's, so the picker's first entry is the one that would have been
     // chosen automatically. A picker that offered them in a different order would quietly teach the
@@ -151,16 +266,75 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
     Ok(out)
 }
 
+/// Records `slug` on `host` for this checkout: as the base repository of the remote whose URL is
+/// it on that host, or else as `host/owner/name`, which names the host outright.
+fn record_on(
+    rt: &Runtime,
+    candidates: &[Candidate],
+    host: &gitea_core::config::HostKey,
+    slug: &RepoSlug,
+) -> Result<()> {
+    // `base` on a remote whose URL names this repository on this instance and no other: one on
+    // a hostname several saved instances share is on either, and `base` would settle nothing.
+    let targets = rt.remote_targets();
+    let plainly_here = |c: &Candidate| {
+        c.urls.iter().any(|url| {
+            matches!(
+                gitea_core::context::remote_url::resolve(url, &targets),
+                gitea_core::context::remote_url::Resolution::Matched { host: on, slug: named }
+                    if on == host && named.same_repo(slug)
+            )
+        })
+    };
+    // On that remote itself: another naming the same repository may be the one on several.
+    if let Some(c) = candidates.iter().find(|c| plainly_here(c)) {
+        pin(rt.git(), &c.remote, RESOLVED_BASE)?;
+        support::note(
+            rt.term(),
+            &format!("{host}/{slug} recorded: remote {} is the base repository", c.remote),
+        );
+        return Ok(());
+    }
+    let Some(remote) = candidates.first() else {
+        return Err(usage(format!(
+            "this checkout has no Git remotes. Add one or pass -R {host}/{slug} with each command."
+        )));
+    };
+    let value = gitea_core::context::pin_value(host, &slug.owner, &slug.name)?;
+    pin(rt.git(), &remote.remote, &value)?;
+    support::note(rt.term(), &format!("{host}/{slug} saved for remote {}", remote.remote));
+    Ok(())
+}
+
 /// Write the choice for `slug`, using the narrowest form that works.
 ///
 /// `base` when a remote's URL already names the repository — self-maintaining, because it keeps
 /// working after `git remote set-url`. The literal `owner/name` only when no remote's URL parses,
 /// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
 /// remotes in score order and would otherwise never reach it.
+///
+/// A remote whose URL is on a hostname several saved instances share names the repository on
+/// either: `base` there would settle nothing (and would undo a pin that settled it). Recorded
+/// with the host `--host` names, as [`record_on`] records it; refused when nothing on the
+/// command line names one, as the instance in use (a pin's, `GEA_HOST`'s) is only a guess.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
-    let git = rt.git();
+    use gitea_core::context::remote_url::{Resolution, resolve};
+    let targets = rt.remote_targets();
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
-        git.config_set_local(&resolved_key(&c.remote), RESOLVED_BASE)?;
+        // On several only when no URL of the remote names one instance plainly.
+        let plain =
+            c.urls.iter().any(|u| matches!(resolve(u, &targets), Resolution::Matched { .. }));
+        let several = c.urls.iter().find_map(|u| match resolve(u, &targets) {
+            Resolution::Ambiguous { url, hosts } => Some((url, hosts)),
+            _ => None,
+        });
+        if let Some((url, hosts)) = several.filter(|_| !plain) {
+            if !matches!(rt.host_source(), crate::runtime::HostSource::Flag) {
+                return Err(gitea_core::context::ambiguous_remote(&c.remote, &url, &hosts));
+            }
+            return record_on(rt, candidates, rt.host(), slug);
+        }
+        pin(rt.git(), &c.remote, RESOLVED_BASE)?;
         support::note(
             rt.term(),
             &format!("{slug} recorded: remote {} is the base repository", c.remote),
@@ -173,7 +347,7 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
             "this checkout has no Git remotes. Add one or pass -R {slug} with each command."
         )));
     };
-    git.config_set_local(&resolved_key(&fallback.remote), &slug.to_string())?;
+    pin(rt.git(), &fallback.remote, &slug.to_string())?;
     support::note(
         rt.term(),
         &format!(
@@ -215,7 +389,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.
-        rt.git().config_set_local(&resolved_key(&candidates[0].remote), RESOLVED_NONE)?;
+        pin(rt.git(), &candidates[0].remote, RESOLVED_NONE)?;
         support::note(
             rt.term(),
             &format!(
@@ -240,6 +414,22 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: a pin git refused to write (a locked config) leaving the checkout
+    /// with no pin at all, the one it had cleared first. The new pin is set first; only then
+    /// are the others cleared.
+    #[test]
+    fn a_pin_git_refuses_leaves_the_old_one() {
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo()
+            .with_config("remote.upstream.gea-resolved", "base")
+            .with_refused_config("origin.gea-resolved");
+        assert!(pin(&git, "origin", "o/r").is_err());
+        assert_eq!(
+            git.config_snapshot().get("remote.upstream.gea-resolved").map(String::as_str),
+            Some("base")
+        );
+    }
+
     /// **Security.** Bug this prevents: a picker label built from a remote's name and URL as
     /// git config holds them, so an escape or a zero-width space in either reached the picker,
     /// which draws past the output filter. The label is built from defanged parts.
@@ -249,6 +439,7 @@ mod tests {
             remote: "orig\u{200b}in".to_owned(),
             slug: None,
             url: "https://git.example.org/x\u{1b}]0;t\u{7}".to_owned(),
+            urls: Vec::new(),
             score: 0,
         };
         let label = c.label();
@@ -261,6 +452,7 @@ mod tests {
             remote: remote.to_owned(),
             slug: slug.map(|s| s.parse().expect("a slug")),
             url: format!("https://git.example.org/{}", slug.unwrap_or("weird/thing")),
+            urls: Vec::new(),
             score: remote_score(remote),
         }
     }

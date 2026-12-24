@@ -180,7 +180,71 @@ impl FromStr for WorkDir {
     }
 }
 
+/// `GEA_USER` or `GITEA_USER` (or `gt`'s spelling) in `env`, when set to something: the user, and
+/// the variable that answered.
+fn env_user(env: &dyn gitea_core::config::Env) -> Option<(String, String)> {
+    gitea_core::config::env_user(env).map(|v| (v.value, v.name))
+}
+
+/// The login that selects a credential on one host ([`GlobalOpts::login_for`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginChoice {
+    /// The login asked for; `None` for the host's own choice (its active login, its only one, or
+    /// the environment's token).
+    pub login: Option<String>,
+    /// What asked for it: `--login`, or the variable that answered (`GEA_USER`, …).
+    pub by: Option<String>,
+    /// Said when the environment's user was passed over, being no login on the host.
+    pub note: Option<String>,
+}
+
 impl GlobalOpts {
+    /// The login that selects the credential for `key` among `hosts`: `--login`, else `GEA_USER`
+    /// (or `GITEA_USER`, or `gt`'s spelling), as `--help` says. The environment's user selects
+    /// among the logins saved for it, and is no login where none is saved (an instance known only
+    /// from a CI job's environment, whose token is the answer). `--login` is always what it says.
+    ///
+    /// An environment user that is no login on the host (set in a shell for another instance)
+    /// leaves the host's own choice, with a note; `--login` is always a hard choice.
+    pub fn login_for(
+        &self,
+        env: &dyn gitea_core::config::Env,
+        hosts: &gitea_core::config::Hosts,
+        key: &gitea_core::config::HostKey,
+    ) -> LoginChoice {
+        if let Some(login) = &self.login {
+            return LoginChoice {
+                login: Some(login.clone()),
+                by: Some("--login".to_owned()),
+                note: None,
+            };
+        }
+        let logins = hosts.get(key).map(|e| e.logins.as_slice()).unwrap_or_default();
+        let Some((user, var)) = env_user(env).filter(|_| !logins.is_empty()) else {
+            return LoginChoice::default();
+        };
+        match hosts.saved_login(key, &user) {
+            Some(saved) => LoginChoice { login: Some(saved), by: Some(var), note: None },
+            None => {
+                // Said with what is used instead: the host's own login, or none at all.
+                let instead = match hosts.resolve_login(key, None) {
+                    Ok(own) => {
+                        format!("using its own login {}", crate::output::table::defang_line(&own))
+                    }
+                    Err(_) => "no login was chosen".to_owned(),
+                };
+                LoginChoice {
+                    login: None,
+                    by: None,
+                    note: Some(format!(
+                        "note: {var} names {}, which is no login on {key}; {instead}",
+                        crate::output::table::defang_line(&user)
+                    )),
+                }
+            }
+        }
+    }
+
     /// The globals a command line gea runs on the user's behalf (a `--select` follow-up) takes
     /// over from this one: everything that decides who it is and how it talks to the server, and
     /// nothing that shapes this run's own output.

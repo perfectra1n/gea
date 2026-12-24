@@ -133,17 +133,26 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let me = common::whoami(&authed).await?;
 
         let mut creds = setup.credentials(Some(&ctx.key)).insecure_storage(ctx.insecure_storage);
-        let source = creds.store(
-            &mut setup.hosts,
-            &ctx.key,
-            &me.login,
-            &stored.to_json()?,
-            Grant::OAUTH2,
-        )?;
+        // The instance has granted the session: until it is saved, a failure says where it is
+        // revoked; once saved, that it is saved but not the active login.
+        let settings_url = entry.token_settings_url();
+        let nowhere = |e: Error| e.with_hint(session_saved_nowhere(&ctx.key, &settings_url));
+        let source = creds
+            .store(
+                &mut setup.hosts,
+                &ctx.key,
+                &me.login,
+                &stored.to_json().map_err(nowhere)?,
+                Grant::OAUTH2,
+                gitea_core::config::Storing::Login,
+            )
+            .map_err(nowhere)?;
 
-        setup.hosts.set_active(&ctx.key)?;
-        setup.hosts.select_login(&ctx.key, &me.login)?;
-        setup.hosts.save_if_dirty()?;
+        let not_active =
+            |e: Error| e.with_hint(super::login::saved_not_active(&ctx.key, &me.login));
+        setup.hosts.set_active(&ctx.key).map_err(not_active)?;
+        setup.hosts.select_login(&ctx.key, &me.login).map_err(not_active)?;
+        setup.hosts.save_if_dirty().map_err(not_active)?;
 
         for kind in creds.take_warnings() {
             common::warn(&gitea_core::Error::new(kind));
@@ -226,4 +235,15 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     super::callback::parse_request_target(pasted.trim()).ok_or_else(|| {
         support::usage("that URL carried no OAuth reply: it should contain `code=` or `error=`")
     })
+}
+
+/// The hint for a failure that leaves the OAuth session the instance just granted saved nowhere:
+/// where it is revoked (`settings_url`), and how to log in again once the cause is fixed.
+fn session_saved_nowhere(key: &HostKey, settings_url: &str) -> String {
+    format!(
+        "the instance granted gea an OAuth session, which is saved nowhere: revoke it under \
+         Authorized OAuth2 Applications at {}, or log in again once this is fixed: {}",
+        gitea_core::http::redact::url(settings_url),
+        gitea_core::error::render::command("auth login --web", Some(key.as_str()), None)
+    )
 }

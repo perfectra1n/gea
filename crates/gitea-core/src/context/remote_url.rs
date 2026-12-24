@@ -120,6 +120,14 @@ pub enum Resolution<'a> {
     UnknownHost {
         url: RemoteUrl,
     },
+    /// An SSH remote on a hostname more than one saved instance shares (two ports, a root
+    /// install and one under a path): it names neither port nor path prefix, so nothing in it
+    /// says which. `hosts` are those instances; an `ssh_host` alias or `gea repo set-default`
+    /// says which.
+    Ambiguous {
+        url: RemoteUrl,
+        hosts: Vec<&'a HostKey>,
+    },
     /// A configured host matched, but the remaining path is not exactly `owner/name`.
     NotARepoPath {
         host: &'a HostKey,
@@ -181,14 +189,40 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
 }
 
 /// Matches a remote URL against the configured hosts, longest subpath prefix first, and only
-/// then splits the remainder into exactly `owner/name`. A host's own name wins over another
-/// host's `ssh_host` alias.
+/// then splits the remainder into exactly `owner/name`. An SSH remote is matched against the
+/// `ssh_host` aliases first, then against the hostnames, and is [`Resolution::Ambiguous`] on a
+/// hostname several saved instances share.
 pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
     let Some(url) = parse(input) else {
         return Resolution::Unparseable;
     };
 
     let segments = hosts::split_segments(&url.path);
+    if url.is_ssh_like() {
+        let on_host: Vec<&HostKey> =
+            known.iter().map(|t| t.key).filter(|k| url.matches(k)).collect();
+        // A hostname that names one instance is that one's, whatever alias another has. An alias
+        // decides where the hostname names none (an `~/.ssh/config` alias) or several. Gitea's
+        // SSH paths are `owner/name` even on a subpath install, so an alias match takes the
+        // whole path, with no subpath to strip. One alias set for two instances says neither.
+        if on_host.len() != 1 {
+            let aliased: Vec<&HostKey> = known
+                .iter()
+                .filter(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a)))
+                .map(|t| t.key)
+                .collect();
+            match aliased.as_slice() {
+                [] => {}
+                [only] => return repo_path(only, &segments),
+                _ => return Resolution::Ambiguous { url, hosts: aliased },
+            }
+        }
+        // An SSH remote names no port gea can use and no path prefix: with several instances
+        // on its hostname, nothing in it says which.
+        if on_host.len() > 1 {
+            return Resolution::Ambiguous { url, hosts: on_host };
+        }
+    }
     // Authority filtering is the only thing this does differently from `Hosts::match_prefix`:
     // an SSH remote's port is not the API port, so `RemoteUrl::matches` compares hostnames
     // for SSH and `host:port` for HTTP(S). The prefix walk itself is shared, so the two
@@ -198,30 +232,21 @@ pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
         // Gitea's SSH paths never carry the subpath, so for an SSH remote a "subpath" that
         // leaves no `owner/name` behind was the owner: `git@example.org:gitea/tea` is the
         // repository tea of the owner gitea on the install at example.org/gitea.
-        // Only when it is the one install saved on that host: with a root install beside it,
-        // `gitea/tea` may as well be the root's, and nothing says which.
-        let alone = known.iter().filter(|t| url.matches(t.key)).count() == 1;
+        // (Two on the host were refused above, for SSH.)
         return match repo_path(host, &segments[skip..]) {
-            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 && alone => {
+            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 => {
                 repo_path(host, &segments)
             }
             found => found,
         };
     }
 
-    // Gitea's SSH paths are `owner/name` even on a subpath install, so an alias match takes
-    // the whole path, with no subpath to strip.
-    if let Some(t) = known.iter().find(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a))) {
-        return repo_path(t.key, &segments);
-    }
-    // And so does an SSH remote on the instance's own host: `git@example.org:o/r` is o/r on
-    // the install at example.org/gitea. Only when one install on that host is saved: with two,
-    // nothing in the remote says which, and naming one with `ssh_host` does.
-    if url.is_ssh_like() {
-        let mut on_host = known.iter().map(|t| t.key).filter(|k| url.matches(k));
-        if let (Some(only), None) = (on_host.next(), on_host.next()) {
-            return repo_path(only, &segments);
-        }
+    // An SSH remote on the one instance on its host takes the whole path too:
+    // `git@example.org:o/r` is o/r on the install at example.org/gitea.
+    if url.is_ssh_like()
+        && let Some(only) = known.iter().map(|t| t.key).find(|k| url.matches(k))
+    {
+        return repo_path(only, &segments);
     }
     Resolution::UnknownHost { url }
 }
@@ -573,6 +598,35 @@ mod tests {
         assert_eq!(matched(resolve("git@git.example.org:o/r", &known)).0, "git.example.org");
     }
 
+    /// Bug this prevents: one instance's `ssh_host` set to another saved instance's hostname
+    /// taking every SSH remote on that host from it. A hostname that names one instance is that
+    /// one's; an alias decides only where it names none, or several.
+    #[test]
+    fn a_hostname_naming_one_instance_beats_another_instances_alias() {
+        let keys = [key("a.example"), key("b.example")];
+        let b_named = alias("b.example");
+        let known = [
+            RemoteTarget { key: &keys[0], ssh_host: Some(&b_named) },
+            RemoteTarget { key: &keys[1], ssh_host: None },
+        ];
+        assert_eq!(matched(resolve("git@b.example:o/r.git", &known)).0, "b.example");
+    }
+
+    /// Bug this prevents: an alias two saved instances share taken for the first of them.
+    #[test]
+    fn an_ssh_alias_two_instances_share_is_ambiguous() {
+        let keys = [key("a.example"), key("b.example")];
+        let forge = alias("work-forge");
+        let known = [
+            RemoteTarget { key: &keys[0], ssh_host: Some(&forge) },
+            RemoteTarget { key: &keys[1], ssh_host: Some(&forge) },
+        ];
+        assert!(matches!(
+            resolve("git@work-forge:o/r.git", &known),
+            Resolution::Ambiguous { ref hosts, .. } if hosts.len() == 2
+        ));
+    }
+
     #[test]
     fn ssh_host_with_port_must_match_the_port() {
         let keys = [key("git.example.org")];
@@ -647,8 +701,46 @@ mod tests {
         let two = [key("https://example.org/a"), key("https://example.org/b")];
         assert!(matches!(
             resolve("git@example.org:owner/repo.git", &plain(&two)),
-            Resolution::UnknownHost { .. }
+            Resolution::Ambiguous { .. }
         ));
+    }
+
+    /// Bug this prevents: two saved instances on one hostname (two ports, or a root install and
+    /// one under a path) and an SSH remote on it, which names no port gea can use and no path
+    /// prefix, silently taken for the first, writes included. Neither is: the remote is
+    /// ambiguous, naming both. An `ssh_host` alias says which, and is read first.
+    #[test]
+    fn an_ssh_remote_on_a_hostname_two_instances_share_is_ambiguous() {
+        for pair in [
+            ["https://example.org:3000", "https://example.org:4000"],
+            ["https://example.org", "https://example.org/gitea"],
+        ] {
+            let keys = [key(pair[0]), key(pair[1])];
+            for input in ["git@example.org:o/r.git", "ssh://git@example.org:2222/o/r"] {
+                match resolve(input, &plain(&keys)) {
+                    Resolution::Ambiguous { hosts, .. } => {
+                        assert_eq!(hosts.len(), 2, "{pair:?} {input}");
+                    }
+                    other => panic!("{pair:?} {input}: {other:?}"),
+                }
+            }
+            // An HTTPS remote names its port and its path, and is no less clear than before.
+            assert!(matches!(
+                resolve(&format!("{}/o/r.git", pair[1]), &plain(&keys)),
+                Resolution::Matched { .. }
+            ));
+            // Named with an alias, the remote is that instance's.
+            let forge = alias("example.org");
+            let known = [
+                RemoteTarget { key: &keys[0], ssh_host: None },
+                RemoteTarget { key: &keys[1], ssh_host: Some(&forge) },
+            ];
+            assert_eq!(
+                matched(resolve("git@example.org:o/r.git", &known)).0,
+                keys[1].to_string(),
+                "{pair:?}"
+            );
+        }
     }
 
     #[test]

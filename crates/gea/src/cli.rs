@@ -208,12 +208,66 @@ fn check_output_syntax(globals: &GlobalOpts) -> Result<()> {
 /// Everything that has to hold before a command runs, in one place: the global flags' own
 /// combinations, the leaf's policy for them, and the session they set up.
 pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) -> Result<()> {
+    // What a save of the configuration could not save is said, as every warning is.
+    gitea_core::config::on_save_note(crate::cmd::support::warn);
     check_fields_before_a_dry_run(globals, leaf)?;
     globals.validate(crate::cmd::policy::Effect::of(leaf, leaf_matches, globals))?;
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
     check_output_syntax(globals)?;
     crate::session::begin(globals);
+    crate::session::note_named_hosts(named_hosts(leaf, leaf_matches));
     Ok(())
+}
+
+/// The instances the leaf's targets name: each value parsed into a type that names a target
+/// ([`crate::args::NamesATarget`]), and `repo rename`'s positionals, which the command parses
+/// itself. Read by the type each was parsed into, never by the text: free text (a `--website`, a
+/// `--body`) naming an instance's address names no target, and settles nothing.
+fn named_hosts(leaf: &str, matches: &ArgMatches) -> Vec<String> {
+    use crate::args::NamesATarget;
+    fn of<T: NamesATarget + Clone + Send + Sync + 'static>(
+        matches: &ArgMatches,
+        id: &str,
+    ) -> Option<Vec<String>> {
+        let values = matches.try_get_many::<T>(id).ok()??;
+        Some(values.filter_map(NamesATarget::named_host).collect())
+    }
+    let mut hosts: Vec<String> = matches
+        .ids()
+        .map(clap::Id::as_str)
+        .filter_map(|id| {
+            of::<crate::args::RepoArg>(matches, id)
+                .or_else(|| of::<crate::args::PrSelector>(matches, id))
+                .or_else(|| of::<crate::cmd::run::run_ref::RunRef>(matches, id))
+                .or_else(|| of::<crate::cmd::ci::target::Target>(matches, id))
+        })
+        .flatten()
+        .collect();
+    // `pr reply`, `resolve` and `unresolve` keep their pull request and comments as typed and
+    // read them themselves: read here by the same parsers.
+    if matches!(leaf, "pr reply" | "pr resolve" | "pr unresolve") {
+        use crate::cmd::pr::threads::CommentRef;
+        for id in ["pr", "to", "comments"] {
+            let Ok(Some(values)) = matches.try_get_many::<String>(id) else { continue };
+            for value in values {
+                let host = CommentRef::parse(value)
+                    .ok()
+                    .and_then(|c| c.named_host())
+                    .or_else(|| value.parse::<crate::args::PrSelector>().ok()?.named_host());
+                hosts.extend(host);
+            }
+        }
+    }
+    if leaf == "repo rename" {
+        let word = |id: &str| matches.try_get_one::<String>(id).ok().flatten().cloned();
+        if let Some(first) = word("first") {
+            let args = crate::cmd::repo::edit::RenameArgs { first, second: word("second") };
+            if let Ok((Some(repo), _)) = crate::cmd::repo::edit::rename_target(&args) {
+                hosts.extend(repo.named_host());
+            }
+        }
+    }
+    hosts
 }
 
 /// Parse and run one command line of the derive tree (`api`, `web` and every porcelain group),

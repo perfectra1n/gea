@@ -75,6 +75,8 @@ pub struct FakeGit {
     refs: BTreeMap<String, String>,
     /// A config key (its ending) whose write git refuses, for a test of what a failed write does.
     refused_config: Option<String>,
+    /// Whether `git_dir` fails, as git refusing an unsafe directory does.
+    git_dir_fails: bool,
     /// What `commits_only_in` finds for a revision, as `<id> <subject>` lines.
     only_in: BTreeMap<String, Vec<String>>,
     branches: RefCell<Vec<LocalBranch>>,
@@ -371,6 +373,14 @@ impl FakeGit {
     #[must_use]
     pub fn with_refused_config(mut self, key: &str) -> Self {
         self.refused_config = Some(key.to_owned());
+        self
+    }
+
+    /// Make finding the repository (`git_dir`) fail, as git refusing a directory owned by
+    /// another user does.
+    #[must_use]
+    pub fn with_failing_git_dir(mut self) -> Self {
+        self.git_dir_fails = true;
         self
     }
 
@@ -681,6 +691,9 @@ impl GitCtx for FakeGit {
     }
 
     fn git_dir(&self) -> Result<Option<PathBuf>> {
+        if self.git_dir_fails {
+            return Err(crate::error::usage("fatal: detected dubious ownership in repository"));
+        }
         Ok(self.git_dir.clone())
     }
 

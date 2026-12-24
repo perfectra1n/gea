@@ -403,7 +403,16 @@ fn with_reachability_hint(e: gitea_core::Error, target: &str) -> gitea_core::Err
 }
 
 /// Import `args.url`; `target` is what [`validate`] settled before the runtime existed.
-pub async fn run(rt: &Runtime, args: &Args, target: &Target, emit: &mut Emit) -> Result<()> {
+pub async fn run(
+    rt: &Runtime,
+    globals: &crate::global::GlobalOpts,
+    args: &Args,
+    target: &Target,
+    emit: &mut Emit,
+) -> Result<()> {
+    // The repository made is named without a host: in a checkout whose remote could be on
+    // either of two saved instances, the active one is a guess.
+    rt.certain_host(globals, None)?;
     let private = super::create::visibility(rt, args.public, args.private)?;
     let auth = source_auth(rt, &args.auth)?;
     let opts = MigrateOpts {

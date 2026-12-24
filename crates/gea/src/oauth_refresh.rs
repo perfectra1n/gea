@@ -86,7 +86,14 @@ pub fn refresh_blocking(
     );
     // Persist first. See the module comment: using an access token whose refresh token was not
     // recorded trades an hour of working session for a permanent lockout.
-    creds.store(hosts, host, login, &fresh.to_json()?, Grant::OAUTH2)?;
+    creds.store(
+        hosts,
+        host,
+        login,
+        &fresh.to_json()?,
+        Grant::OAUTH2,
+        gitea_core::config::Storing::Renewal,
+    )?;
     hosts.save_if_dirty()?;
     Ok(fresh)
 }

@@ -21,7 +21,7 @@
 use std::str::FromStr;
 
 use clap::Args as ClapArgs;
-use gitea_core::context::{GitCtx, RepoContext, RepoSource};
+use gitea_core::context::{GitCtx, RepoContext};
 use gitea_core::error::Result;
 use gitea_core::http::encode;
 use gitea_core::types::AbbrevSha;
@@ -288,9 +288,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     support::in_runtime(globals, emit, async |rt, emit| {
         let ctx = rt.repo(globals)?.clone();
-        let cwd = working_dir(rt, &ctx.source, args.target.as_ref())?;
+        // Whether this is a checkout of the repository, decided once for the directory and the
+        // branch alike ([`support::resolve::checkout_is_of`]).
+        // Asked only where something rests on it: a ref the checkout picks (no `--branch` or
+        // `--commit`), or a path from where the shell is (`./x.md`).
+        let dotted =
+            matches!(&args.target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
+        let asks = needs_ref(args) && ref_flag(args).is_none() || dotted;
+        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await?;
+        let cwd = working_dir(rt, here, args.target.as_ref())?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
-        let url = build_url(root, args, &resolve_ref(rt, args, &ctx).await?, &cwd)?;
+        let url = build_url(root, args, &resolve_ref(rt, args, &ctx, here).await?, &cwd)?;
         if args.no_browser {
             // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
             return emit.line(url.as_str());
@@ -304,7 +312,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// Order: `--commit`, `--branch`, the checked-out branch when the browsed repository has it, the
 /// repository's default branch. The flags cost nothing; the rest asks the server, because only
 /// it knows whether a local branch exists there (unpushed, deleted since, a fork's).
-async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref> {
+async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext, here: bool) -> Result<Ref> {
     if let Some(sha) = &args.commit {
         return Ok(Ref::Commit(sha.clone()));
     }
@@ -317,7 +325,9 @@ async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref
         return Ok(Ref::None);
     }
     let api = support::api(rt);
-    let candidates = checkout_branches(rt.git());
+    // The checked-out branch says something only about the checkout's own repository: another
+    // one's page is shown at its default branch.
+    let candidates = if here { checkout_branches(rt.git()) } else { Vec::new() };
     for candidate in &candidates {
         match support::resolve::branch_exists(&api, &ctx.slug, candidate).await {
             Ok(true) => return Ok(Ref::Branch(candidate.clone())),
@@ -325,7 +335,11 @@ async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref
             // The server cannot say (down, an expired token): the checked-out branch, as
             // before there was a question to ask, rather than no page at all. Only for the
             // checkout's own repository: one named by -R or the environment need not have it.
-            Err(_) if from_checkout(&ctx.source) => return Ok(Ref::Branch(candidate.clone())),
+            // Asked no more: the server that cannot say this is the one a fork would be
+            // checked against.
+            Err(_) if here => {
+                return Ok(Ref::Branch(candidate.clone()));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -373,24 +387,15 @@ fn needs_ref(args: &Args) -> bool {
 
 /// Where a path that starts at `.` or `..` starts: the working directory's place in the
 /// checkout (`docs/`), as `git rev-parse --show-prefix` says and as `gh browse` reads it. Empty
-/// — the repository root — for any other target, outside a checkout, and when the repository
-/// was named by `-R` or the environment rather than found from the checkout, where the working
-/// directory is no place in it.
-fn working_dir(rt: &Runtime, source: &RepoSource, target: Option<&Target>) -> Result<String> {
+/// — the repository root — for any other target, and when this is no checkout of the
+/// repository (`here`, the run's one verdict from [`support::resolve::checkout_is_of`]), where
+/// the working directory is no place in it.
+fn working_dir(rt: &Runtime, here: bool, target: Option<&Target>) -> Result<String> {
     let dotted = matches!(target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
-    if !from_checkout(source) || !dotted {
+    if !dotted || !here {
         return Ok(String::new());
     }
     Ok(rt.git().show_prefix()?.unwrap_or_default())
-}
-
-/// Whether the repository was found from the checkout (its git config or a remote), rather than
-/// named by `-R` or the environment: only then is the checkout's state about it.
-fn from_checkout(source: &RepoSource) -> bool {
-    match source {
-        RepoSource::GitConfig { .. } | RepoSource::Remote { .. } => true,
-        RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url => false,
-    }
 }
 
 /// Whether `path`'s first segment is `.` or `..`: a path from where the shell is.
@@ -982,19 +987,139 @@ mod output_contract {
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("repository root"), "{e}");
 
-        // At the root of the checkout, and with `-R` naming the repository rather than the
-        // checkout, `.` is the repository root.
+        // At the root of the checkout, `.` is the repository root.
         let (result, printed) =
             t::run_captured(&["browse", "-n", "."], Arc::new(t::transport()), t::checkout);
         result.expect("at the root");
         assert_eq!(printed, format!("{tree}\n"));
+        // `-R` naming this checkout's repository is about this checkout; naming another, the
+        // working directory is no place in it, and `.` is that one's root.
         let (result, printed) = t::run_captured(
             &["browse", "-n", "./x.md", "-R", "o/r", "--branch", "feature"],
             Arc::new(t::transport()),
             in_docs,
         );
-        result.expect("-R");
-        assert_eq!(printed, format!("{tree}/x.md\n"));
+        result.expect("-R o/r");
+        assert_eq!(printed, format!("{tree}/docs/x.md\n"));
+        let (result, printed) = t::run_captured(
+            &["browse", "-n", "./x.md", "-R", "x/y", "--branch", "feature"],
+            Arc::new(t::transport()),
+            in_docs,
+        );
+        result.expect("-R x/y");
+        assert_eq!(printed, "https://forge.test/x/y/src/branch/feature/x.md\n");
+    }
+
+    /// Bug this prevents: `browse` in a fork pinned to its upstream, with the server unable to
+    /// say whether the branch is there, asking that same server whether the checkout is a fork
+    /// of the pin, and failing. Offline, the pin is taken for the checkout's.
+    #[test]
+    fn a_server_that_cannot_say_is_not_asked_again() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let fake = Arc::new(t::transport());
+        let (result, printed) = t::run_captured(&["browse", "-n", "x.md"], fake.clone(), fork);
+        result.expect("the checked-out branch");
+        assert_eq!(printed, "https://forge.test/o/r/src/branch/feature/x.md\n");
+        // Asked once at most, for the one verdict; never again once the server could not say.
+        let asked: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
+        assert!(asked.iter().filter(|p| p.contains("/repos/me/r")).count() <= 1, "{asked:?}");
+    }
+
+    /// Bug this prevents: browse failing for a pinned fork whose own repository the server will
+    /// not show (403) on the question of whether the fork is its upstream's checkout: an answer
+    /// that says no more than a 404, so the pin counts, as it does for every command.
+    #[test]
+    fn a_refused_question_about_the_checkout_still_browses() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/me/r",
+            gitea_core::http::transport::Canned::json(403, r#"{"message":"forbidden"}"#),
+        ));
+        let (result, printed) = t::run_captured(&["browse", "-n", "./x.md"], fake, fork);
+        result.expect("browsed");
+        assert!(printed.ends_with("/x.md\n"), "{printed}");
+    }
+
+    /// Bug this prevents: `browse x.md -R x/y` in a checkout of another repository asking x/y
+    /// for the checked-out branch, which says nothing about x/y and may well be one of its own
+    /// by chance: the page shown at a branch nobody meant. Outside a checkout of the
+    /// repository, its default branch is the answer.
+    #[test]
+    fn another_repositorys_page_is_not_shown_at_the_checkouts_branch() {
+        let checkout = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/o/r.git")
+        };
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/x/y",
+            gitea_core::http::transport::Canned::json(200, r#"{"default_branch":"main"}"#),
+        ));
+        let (result, printed) =
+            t::run_captured(&["browse", "-n", "x.md", "-R", "x/y"], fake.clone(), checkout);
+        result.expect("browsed");
+        assert!(printed.contains("/src/branch/main/x.md"), "{printed}");
+        let asked = fake.calls().iter().filter(|c| c.path.contains("/branches/feature")).count();
+        assert_eq!(asked, 0);
+    }
+
+    /// Bug this prevents: browse asking the server whether a pinned fork is a checkout of its
+    /// upstream for a page that does not rest on it: a file at `--branch main`, a path from the
+    /// repository's root. The question is asked only for a ref the checkout picks, or a path
+    /// from where the shell is.
+    #[test]
+    fn nothing_is_asked_about_the_checkout_that_no_answer_changes() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        for argv in [
+            &["browse", "-n", "x.md", "--branch", "main"][..],
+            &["browse", "-n", "--commit", "abc123", "x.md"],
+        ] {
+            let fake = Arc::new(t::transport());
+            let (result, _) = t::run_captured(argv, fake.clone(), fork);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let asked = fake.calls().iter().filter(|c| c.path.contains("/repos/me/r")).count();
+            assert_eq!(asked, 0, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: browse deciding twice whether a fork pinned to its upstream is a
+    /// checkout of it, the second time offline because the server could not say: the branch
+    /// taken from the checkout, the working directory not, so `./x.md` in `docs/` pointed at the
+    /// root's `x.md`. One verdict serves both, and the server is asked once at most.
+    #[test]
+    fn one_verdict_on_the_checkout_serves_the_branch_and_the_directory() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_prefix("docs/")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let fake = Arc::new(t::transport());
+        let (result, printed) = t::run_captured(&["browse", "-n", "./x.md"], fake.clone(), fork);
+        result.expect("browsed");
+        assert_eq!(printed, "https://forge.test/o/r/src/branch/feature/docs/x.md\n");
+        let asked = fake.calls().iter().filter(|c| c.path.contains("/repos/me/r")).count();
+        assert!(asked <= 1, "{asked}");
     }
 
     /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.

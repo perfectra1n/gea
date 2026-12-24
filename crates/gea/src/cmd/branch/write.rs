@@ -119,6 +119,9 @@ pub async fn rename(
     let ctx = rt.repo(globals)?;
     let slug = ctx.slug.clone();
     let api = support::api(rt);
+    // Asked before the rename: the checkout's branch config is about the repository only when
+    // this is a checkout of it, and a token the server refuses fails before anything changes.
+    let here = resolve::checkout_is_of(rt, ctx).await?;
     let default = resolve::default_branch(&api, &slug).await?;
     let option = RenameBranchRepoOption { name: a.to.to_string() };
     api.repo()
@@ -129,7 +132,7 @@ pub async fn rename(
     if a.from.as_str() == default {
         support::note(rt.term(), &format!("{} is now the default branch of {slug}", a.to));
     }
-    let remote = shell_word(&tracked_remote(rt.git(), &ctx.source, a.from.as_str()));
+    let remote = shell_word(&tracked_remote(rt.git(), &ctx.source, here, a.from.as_str()));
     let (from, to) = (shell_word(a.from.as_str()), shell_word(a.to.as_str()));
     support::note(
         rt.term(),
@@ -142,18 +145,17 @@ pub async fn rename(
 }
 
 /// The remote a checkout's `branch` tracks, for the rename note: `branch.<name>.remote` when the
-/// repository is the checkout's and it names a remote (not `.`, a local upstream), else the
+/// repository is the checkout's (`here`, [`resolve::checkout_is_of`]) and it names a remote (not `.`, a local upstream), else the
 /// remote the repository was found through, else `origin`. A renamed branch keeps tracking its
 /// old name, which `fetch -p` then prunes, so the note sets the upstream to the new one.
-fn tracked_remote(git: &dyn GitCtx, source: &RepoSource, branch: &str) -> String {
+fn tracked_remote(git: &dyn GitCtx, source: &RepoSource, here: bool, branch: &str) -> String {
     let configured = || {
         git.config_get(&format!("branch.{branch}.remote"))
             .ok()
             .flatten()
             .filter(|r| !r.is_empty() && r != ".")
     };
-    resolve::from_checkout(source)
-        .then(configured)
+    here.then(configured)
         .flatten()
         .or_else(|| match source {
             RepoSource::Remote { remote, .. } | RepoSource::GitConfig { remote, .. } => {
@@ -264,12 +266,15 @@ mod tests {
             .with_remote("origin", "https://forge.test/me/r.git")
             .with_remote("upstream", "https://forge.test/o/r.git")
             .with_config("branch.feature.remote", "upstream");
-        assert_eq!(tracked_remote(&git, &found_through("origin"), "feature"), "upstream");
+        assert_eq!(tracked_remote(&git, &found_through("origin"), true, "feature"), "upstream");
         // Not tracked (or tracking a local branch): the remote the repository was found through.
-        assert_eq!(tracked_remote(&git, &found_through("origin"), "other"), "origin");
+        assert_eq!(tracked_remote(&git, &found_through("origin"), true, "other"), "origin");
         let local = FakeGit::repo().with_config("branch.feature.remote", ".");
-        assert_eq!(tracked_remote(&local, &found_through("fork"), "feature"), "fork");
-        // `-R` names a repository the checkout may not be: its config says nothing about it.
-        assert_eq!(tracked_remote(&git, &RepoSource::Flag, "feature"), "origin");
+        assert_eq!(tracked_remote(&local, &found_through("fork"), true, "feature"), "fork");
+        // A repository the checkout is not one of: its config says nothing about it.
+        assert_eq!(tracked_remote(&git, &RepoSource::Flag, false, "feature"), "origin");
+        // Bug this prevents: `-R o/r` naming the very repository this is a checkout of taken for
+        // another, so the note sent the branch to `origin`. The checkout's own verdict decides.
+        assert_eq!(tracked_remote(&git, &RepoSource::Flag, true, "feature"), "upstream");
     }
 }

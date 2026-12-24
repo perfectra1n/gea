@@ -292,13 +292,19 @@ fn lookup(
     }
     let url = entry.url.clone();
 
-    let login = match setup.hosts.resolve_login(&key, globals.login.as_deref()) {
+    // The user git names: only that login is answered for ([`named_user`]).
+    let Ok(named) = named_user(setup, &key, request, say) else {
+        return None;
+    };
+    let choice = globals.login_for(env, &setup.hosts, &key);
+    let Ok(wanted) = wanted_login(named.as_deref(), &choice, &key, say) else {
+        return None;
+    };
+    let wanted = wanted.as_deref();
+    let login = match setup.hosts.resolve_login(&key, wanted) {
         Ok(login) => login,
         // Several logins, none of them active: the choice is the user's, and nothing is answered.
-        Err(_)
-            if globals.login.is_none()
-                && setup.hosts.get(&key).is_some_and(|e| e.logins.len() > 1) =>
-        {
+        Err(_) if wanted.is_none() && setup.hosts.get(&key).is_some_and(|e| e.logins.len() > 1) => {
             if mode == Mode::Dry {
                 say(
                     format!(
@@ -313,7 +319,11 @@ fn lookup(
         // An instance with no saved login, that the environment names: the environment's token
         // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved is not
         // answered with a token that belongs to no login.
-        Err(_) if globals.login.is_none() => {
+        // Answered as `ENV_USERNAME`: only when git names no user, or that one.
+        Err(_)
+            if choice.login.is_none()
+                && wanted.is_none_or(|user| user.eq_ignore_ascii_case(ENV_USERNAME)) =>
+        {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
             if !answers && why.is_empty() && mode == Mode::Dry {
                 say(
@@ -371,6 +381,9 @@ fn lookup(
         _ => return None,
     };
     let credential = common::Credential::new(token);
+    // Said only now, the host's own login answering where the environment's user was passed
+    // over; not when git named the user itself.
+    say_passed_over(choice.note.as_deref().filter(|_| named.is_none()), say);
     if mode == Mode::Dry {
         return Some((login, Some(credential)));
     }
@@ -415,6 +428,18 @@ fn lookup(
             });
             match refreshed {
                 Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
+                // Logged out by another gea while the renewal ran: the login is gone, and so is
+                // any credential of it. Nothing is answered, the old token least of all.
+                Err(e) if matches!(e.kind(), ErrorKind::NotAuthenticated { .. }) => {
+                    say(
+                        format!(
+                            "{} was logged out of {key} meanwhile; gea answers nothing",
+                            crate::output::table::defang_line(&login)
+                        ),
+                        Remedy::None,
+                    );
+                    return None;
+                }
                 Err(e) => {
                     warn_refresh_failed(&e);
                     credential
@@ -454,6 +479,11 @@ pub(crate) fn answers_with_env_token(
 /// the token from the password and ignores the name; this is the name such a token is
 /// conventionally sent with.
 const ENV_USERNAME: &str = "x-access-token";
+
+/// The user names a URL carries where the token is what counts: `git` from an SSH address, and
+/// those scripts and Gitea's own migrations (`oauth2`) and the checkout action
+/// (`x-access-token`) write. git asking under one is answered as if it named no user.
+const PLACEHOLDERS: [&str; 5] = ["git", "oauth2", "token", "x-access-token", "gea"];
 
 /// Said when the helper's OAuth refresh fails on the instance's certificate.
 ///
@@ -543,6 +573,87 @@ fn unnamed_among_several(
         return true;
     }
     false
+}
+
+/// `note`, that the environment's user was passed over, said as the helper says everything.
+fn say_passed_over(note: Option<&str>, say: &mut dyn FnMut(String, Remedy)) {
+    if let Some(note) = note {
+        say(note.trim_start_matches("note: ").to_owned(), Remedy::None);
+    }
+}
+
+/// The login to answer with: the one git names (`named`), else the one `choice` selects. `Err`
+/// when the two disagree, said in either mode: a conflict the user set up,
+/// which git, asking for a password next, would leave unexplained.
+fn wanted_login(
+    named: Option<&str>,
+    choice: &crate::global::LoginChoice,
+    key: &gitea_core::config::HostKey,
+    say: &mut dyn FnMut(String, Remedy),
+) -> Result<Option<String>, ()> {
+    match (named, choice.login.as_deref()) {
+        // `git` is a login saved here ([`named_user`] refuses any other name unsaid), so naming
+        // it shows nothing git was handed in the URL that hosts.toml does not hold already.
+        // Only `--login` is a hard choice; the environment's user (`GEA_USER`, a preference set
+        // in a shell for every command) gives way to the saved login git names.
+        (Some(git), Some(flag))
+            if !git.eq_ignore_ascii_case(flag) && choice.by.as_deref() == Some("--login") =>
+        {
+            say(
+                format!(
+                    "git asks for {}'s credential on {key}, but --login selects {}; gea answers \
+                     nothing rather than push as another user",
+                    crate::output::table::defang_line(git),
+                    crate::output::table::defang_line(flag),
+                ),
+                Remedy::None,
+            );
+            Err(())
+        }
+        (git, flag) => Ok(git.or(flag).map(str::to_owned)),
+    }
+}
+
+/// The user git names, as the helper reads it ([`lookup`]): the saved login of that name, `None`
+/// for no name (none sent, or one that stands for nobody), or `Err` when git names somebody no
+/// login here is, which is answered with nothing, and said.
+fn named_user(
+    setup: &Setup,
+    key: &gitea_core::config::HostKey,
+    request: &Request,
+    say: &mut dyn FnMut(String, Remedy),
+) -> Result<Option<String>, ()> {
+    // The user git names (`https://bob@host/…`, `credential.username`) is the only one answered
+    // for: that login's token when it is saved for this host, nothing otherwise. Never another
+    // user's, which would push as someone else. git sends the name alike whatever set it (the
+    // URL, `credential.username` for this site or for every site), and nothing the helper can
+    // read tells them apart for certain, so a name no login has is never passed over.
+    // Gitea's logins are alike in any case: git's name is read as the login saved so. A name
+    // that stands for nobody, where the token is what counts ([`PLACEHOLDERS`]), is no name,
+    // unless a login is saved under it.
+    let Some(asked) = request.get("username").filter(|u| !u.is_empty()) else { return Ok(None) };
+    let saved = setup
+        .hosts
+        .get(key)
+        .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)));
+    match saved {
+        Some(l) => Ok(Some(l.user.clone())),
+        None if PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(asked)) => Ok(None),
+        // Never echoed: a name no login here has may be a token (`https://$TOKEN@host/…`), and
+        // the helper's stderr reaches CI logs.
+        None => {
+            say(
+                format!(
+                    "git asks for the credential of a user who is no login on {key}; gea \
+                     answers nothing rather than push as another user. If a global \
+                     credential.username names it, unset it (`git config --global --unset \
+                     credential.username`) or set it for one site only"
+                ),
+                Remedy::None,
+            );
+            Err(())
+        }
+    }
 }
 
 /// `kind` as the helper says a warning: its headline, on one line.

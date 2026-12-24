@@ -85,6 +85,15 @@ pub enum Target {
     Branch(String),
 }
 
+impl crate::args::NamesATarget for Target {
+    fn named_host(&self) -> Option<String> {
+        match self {
+            Self::Pr(pr) => pr.named_host(),
+            Self::Commit(_) | Self::Branch(_) => None,
+        }
+    }
+}
+
 impl FromStr for Target {
     type Err = Refusal;
 
@@ -222,7 +231,7 @@ pub(crate) async fn resolve_target(
         Some(Target::Commit(c)) => {
             let ctx = rt.repo(globals)?;
             // The checkout's objects only say anything about the checkout's repository.
-            let local = resolve::from_checkout(&ctx.source).then(|| rt.git());
+            let local = resolve::git_for_a_revision(rt, ctx, c.as_str()).await?;
             resolve_commit(local, api, &ctx.slug, c).await
         }
     }?;
@@ -727,7 +736,6 @@ mod tests {
     use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
     use gitea_core::Error;
-    use gitea_core::context::RepoSource;
     use gitea_core::context::git::{FakeGit, GitOutput};
     use gitea_core::http::transport::Canned;
     use gitea_core::types::ids::RunId;
@@ -1370,7 +1378,6 @@ mod tests {
             resolve_commit(None, &testing::api(fake), &slug(), &abbrev("f36d1a7")).await.unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert!(git.command_lines().is_empty());
-        assert!(!resolve::from_checkout(&RepoSource::Flag));
     }
 
     /// A full SHA is used as it is: no git, no request.

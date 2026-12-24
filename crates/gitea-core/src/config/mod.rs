@@ -13,6 +13,7 @@
 
 pub mod hosts;
 pub mod instance;
+mod save;
 pub mod secrets;
 pub mod signed;
 
@@ -28,7 +29,7 @@ pub use instance::{
     HeaderKey, HeaderSpec, HeaderValueSpec, Headers, Insecure, InstanceKey, InstanceSettings,
     PemPath, SshHost,
 };
-pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Token};
+pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Storing, Token};
 pub use signed::{SignerKey, StoredSigner};
 
 /// The preferences file, relative to the config directory.
@@ -321,38 +322,216 @@ fn key_named(rest: &str) -> Option<&str> {
     rest.split_once("`, ").map_or_else(|| rest.strip_suffix('`'), |(key, _)| Some(key))
 }
 
-/// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
+/// Writes `contents` to `path` via a temporary file beside it plus `rename`.
 ///
 /// The rename is what makes this safe: a crash or a full disk mid-write leaves the previous
 /// file intact rather than a truncated `hosts.toml`, which would look exactly like "you are
-/// logged out". `mode` is applied to the temporary file *before* any bytes are written, so a
-/// 0600 file is never briefly world-readable — creating it 0644 and chmod-ing afterwards
-/// leaves a window in which another local user can read the token.
+/// logged out". The temporary file is created anew (`create_new`, so nothing already at its
+/// name, a planted symlink included, is opened) with `mode` (or the file's own, or the umask's
+/// for a new one), *before* any bytes are
+/// written, so a 0600 file is never briefly world-readable.
+///
+/// A `path` that is a symlink (a `hosts.toml` kept in a dotfiles checkout) is written through:
+/// the temporary file goes beside the link's target and is renamed onto it. Renamed onto the
+/// link, it would replace the link with a regular file, and the old contents, a token `auth
+/// logout` removed included, would stay in the target.
 pub(crate) fn write_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Result<()> {
     use std::io::Write;
 
+    let target = through_links(path)?;
+    // Unchanged: nothing to write, and nothing to refuse (a session renewed into the keyring
+    // says nothing new here).
+    if std::fs::read(&target).is_ok_and(|now| now == contents.as_bytes()) {
+        // The mode asked for is set all the same: a save is how a file left readable by others
+        // is repaired.
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let now = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+            // Not a file somebody else keeps (a link to a read-only one), which is theirs.
+            if now != m && may_change(path).is_ok() {
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(m))?;
+            }
+        }
+        return Ok(());
+    }
+    may_change(path)?;
+    let named = path;
+    let path = &target;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
 
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("gea.tmp");
-    let tmp = dir.join(format!(".{}.{}.tmp", file_name, std::process::id()));
-
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
+    // The mode asked for, or the file's own (one written with no mode keeps it); a new file
+    // with no mode asked for is made as any other, by the umask. `hosts.toml`, which holds
+    // tokens, always asks for 0600.
     #[cfg(unix)]
-    if let Some(m) = mode {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, m);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let own = std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777);
+        if let Some(m) = mode.or(own) {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, m);
+        }
     }
     #[cfg(not(unix))]
     let _ = mode;
 
-    {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
+    // A name of this process's own; one left by a run that died is passed over.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut attempt = 0u32;
+    let refused = |e: std::io::Error| refused(named, path, e);
+    let (tmp, mut f) = loop {
+        let tmp = dir.join(format!(".{file_name}.{}.{stamp}.{attempt}.tmp", std::process::id()));
+        match opts.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(refused(e)),
+        }
+    };
+    let written = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(refused(e));
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Refuses to change `path` when it is a link to a file gea is not meant to change: one that
+/// is read-only, or in a directory gea may not write (rendered by a dotfiles or secrets tool,
+/// which does not expect it changed). For a command that would change it to ask first, before
+/// it asks or forgets anything.
+pub(crate) fn may_change(path: &Path) -> Result<()> {
+    let target = through_links(path)?;
+    if target == path {
+        return Ok(());
+    }
+    // Tried, not read off the mode: whether this process may write is the question, which a
+    // write bit for someone else (or an ACL, or a read-only mount) does not answer.
+    let denied = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        )
+    };
+    // Opened for writing, never truncated: nothing in it changes.
+    let file = std::fs::OpenOptions::new().write(true).open(&target);
+    let dir = target.parent().unwrap_or(Path::new("."));
+    if file.as_ref().is_err_and(denied) || !dir_takes_a_new_file(dir) {
+        return Err(not_ours(path, &target));
+    }
+    Ok(())
+}
+
+/// Whether a new file can be made in `dir`, as a save's temporary file is: asked of the system
+/// for this process (its effective ids, ACLs and a read-only mount included), never tried with
+/// a file made there, which would change a directory (a dotfiles repository) gea may only be
+/// passing through, and could be left behind. A directory not there yet is made by the save, and
+/// is no refusal.
+fn dir_takes_a_new_file(dir: &Path) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, AtFlags, CWD};
+        rustix::fs::accessat(CWD, dir, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly())
+    }
+}
+
+/// `e`, a failed write of `target`, or, where `named` is a link to it and gea may not write
+/// there, that the file is somebody else's to change.
+fn refused(named: &Path, target: &Path, e: std::io::Error) -> Error {
+    use std::io::ErrorKind as Io;
+    if named != target && matches!(e.kind(), Io::PermissionDenied | Io::ReadOnlyFilesystem) {
+        return not_ours(named, target);
+    }
+    e.into()
+}
+
+/// The refusal of a link to a file gea may not change.
+fn not_ours(link: &Path, target: &Path) -> Error {
+    usage(format!(
+        "{} is a link to {}, which is read-only or in a directory gea may not write: it is \
+         somebody else's to change, and nothing was saved. Change it there, or replace the link \
+         with a file of your own",
+        link.display(),
+        target.display()
+    ))
+}
+
+/// The user the environment selects: `GEA_USER`, else `GITEA_USER`, else `gt`'s `GITEA_CLI_USER`,
+/// whichever is set to something, with the name that answered, its value trimmed. The one
+/// reading of it, for resolving a repository and for choosing a credential alike.
+pub fn env_user(env: &dyn Env) -> Option<EnvValue> {
+    ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"].into_iter().find_map(|name| {
+        let v = env.lookup(name)?;
+        let value = v.value.trim();
+        (!value.is_empty()).then(|| EnvValue { name: v.name.clone(), value: value.to_owned() })
+    })
+}
+
+/// Where a save of the configuration says what it could not save (a change to a host another gea
+/// removed meanwhile): set once by the binary, which prints it as a warning. Unset, nothing is
+/// said.
+#[cfg(not(test))]
+static SAVE_NOTE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// In this crate's tests, the collector this thread asked for last: each test hears its own
+    /// notes, whatever order the tests run in.
+    static TEST_NOTE: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Has `say` told what a save could not save; the first call wins. (In this crate's tests, the
+/// last call on the thread does.)
+pub fn on_save_note(say: fn(&str)) {
+    #[cfg(test)]
+    TEST_NOTE.with(|n| n.set(Some(say)));
+    #[cfg(not(test))]
+    let _ = SAVE_NOTE.set(say);
+}
+
+/// Says `line` where [`on_save_note`] asked, if anywhere.
+pub(crate) fn save_note(line: &str) {
+    #[cfg(test)]
+    let said = TEST_NOTE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let said = SAVE_NOTE.get().copied();
+    if let Some(say) = said {
+        say(line);
+    }
+}
+
+/// `path`, or, when it is a symlink, the file it finally points at (a relative link read from
+/// the link's own directory), which need not exist yet. A chain longer than 40 links, as the
+/// kernel counts, is a loop.
+pub(crate) fn through_links(path: &Path) -> Result<std::path::PathBuf> {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = std::fs::read_link(&at)?;
+                at = match at.parent() {
+                    Some(dir) if to.is_relative() => dir.join(to),
+                    _ => to,
+                };
+            }
+            _ => return Ok(at),
+        }
+    }
+    Err(std::io::Error::other(format!("{} is a loop of symlinks", path.display())).into())
 }
 
 // ------------------------------------------------------------------------------ prefs
@@ -566,6 +745,10 @@ pub struct Config {
     dir: PathBuf,
     path: PathBuf,
     table: toml::Table,
+    /// The file as it was read, for a save to apply only what this run changed to it as it is
+    /// then (see `save::merged`), and its text, to tell whether it changed meanwhile.
+    base: toml::Table,
+    read_text: Option<String>,
 }
 
 impl Config {
@@ -582,19 +765,26 @@ impl Config {
     /// settings the user believes are in effect.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join(CONFIG_FILE);
-        let table = match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        let (table, read_text) = match std::fs::read_to_string(&path) {
+            Ok(text) => (
+                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?,
+                Some(text),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (toml::Table::new(), None),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { dir: dir.to_owned(), path, table })
+        Ok(Self { dir: dir.to_owned(), path, base: table.clone(), table, read_text })
     }
 
     /// An empty in-memory config rooted at `dir`. Used by tests and by `gea config init`.
     pub fn empty_at(dir: &Path) -> Self {
-        Self { dir: dir.to_owned(), path: dir.join(CONFIG_FILE), table: toml::Table::new() }
+        Self {
+            dir: dir.to_owned(),
+            path: dir.join(CONFIG_FILE),
+            table: toml::Table::new(),
+            base: toml::Table::new(),
+            read_text: None,
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -610,10 +800,43 @@ impl Config {
         self.dir.join(HOSTS_FILE)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let text = toml::to_string_pretty(&self.table)
-            .map_err(|e| local_failure("cannot serialize config", e))?;
-        write_atomic(&self.path, &text, None)
+    /// Writes `config.toml`. Another gea may have saved it since this one read it: under the
+    /// file's lock it is read again, and only what this run changed is applied to it (see
+    /// `save::merged`), as [`Hosts::save`](hosts::Hosts::save) does. One that changed and no
+    /// longer reads is left as it is, and the save refused. What was written is then this run's
+    /// view of the file, and what a later save measures its changes from.
+    pub fn save(&mut self) -> Result<()> {
+        let serialize = |t: &toml::Table| {
+            toml::to_string_pretty(t).map_err(|e| local_failure("cannot serialize config", e))
+        };
+        let _lock = save::lock(&self.path, save::PATIENCE)?;
+        let now = match std::fs::read_to_string(&self.path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let table = if now == self.read_text {
+            self.table.clone()
+        } else {
+            let theirs = match &now {
+                None => toml::Table::new(),
+                Some(text) => toml::from_str::<toml::Table>(text).map_err(|e| {
+                    usage(format!(
+                        "not saved: config.toml changed since gea read it, and {}; fix it, then \
+                         run this again",
+                        crate::error::render::error_headline(&invalid_toml(&self.path, text, &e))
+                    ))
+                })?,
+            };
+            // `config.toml` has no list of named entries, so nothing it holds is "gone".
+            save::merged(&self.base, &self.table, theirs).0
+        };
+        let text = serialize(&table)?;
+        write_atomic(&self.path, &text, None)?;
+        self.read_text = Some(text);
+        self.base = table.clone();
+        self.table = table;
+        Ok(())
     }
 
     // -------------------------------------------------------------- generic get/set/list
@@ -930,6 +1153,210 @@ fn render_scalar(v: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: two gea saving `config.toml` at once (`alias set` in one shell,
+    /// `config set pager` in another), the later writing back the file as it had read it, so
+    /// the other's change was lost. A save applies only what this run changed to the file as it
+    /// is now.
+    #[test]
+    fn a_config_save_keeps_what_another_gea_saved_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        std::fs::write(&path, "pager = \"less\"\n").unwrap();
+        let mut config = Config::load_from_dir(dir.path()).unwrap();
+        // Another gea sets an editor meanwhile.
+        std::fs::write(&path, "pager = \"less\"\neditor = \"vi\"\n").unwrap();
+        config.set(None, "pager", "cat").unwrap();
+        config.save().unwrap();
+        let saved = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(saved.get(None, "pager").as_deref(), Some("cat"));
+        assert_eq!(saved.get(None, "editor").as_deref(), Some("vi"));
+        // One that no longer reads is never written over.
+        std::fs::write(&path, "pager = [\n").unwrap();
+        config.set(None, "pager", "more").unwrap();
+        assert!(config.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pager = [\n");
+    }
+
+    /// Bug this prevents: a second save in one run measuring this run's changes from the file as
+    /// first read, so a change it had already saved, which another gea then changed again,
+    /// was written over the other's. A save is the new point changes are measured from.
+    #[test]
+    fn a_second_config_save_keeps_what_another_gea_changed_after_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        std::fs::write(&path, "pager = \"less\"\n").unwrap();
+        let mut config = Config::load_from_dir(dir.path()).unwrap();
+        config.set(None, "pager", "cat").unwrap();
+        config.save().unwrap();
+        // Another gea sets the pager again; this run then changes something else.
+        std::fs::write(&path, "pager = \"more\"\n").unwrap();
+        config.set(None, "editor", "vi").unwrap();
+        config.save().unwrap();
+        let saved = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(saved.get(None, "pager").as_deref(), Some("more"));
+        assert_eq!(saved.get(None, "editor").as_deref(), Some("vi"));
+    }
+
+    /// Bug this prevents: `GEA_USER=" bob "` (a stray space from a shell export) taken for a user
+    /// called ` bob `, which no saved login is, so the environment's choice was passed over. The
+    /// name is read trimmed.
+    #[test]
+    fn the_environment_user_is_read_trimmed() {
+        let env = MapEnv::new().with("GEA_USER", " bob \n");
+        assert_eq!(env_user(&env).map(|v| v.value).as_deref(), Some("bob"));
+    }
+
+    /// Bug this prevents: a new `config.toml` (which holds no secret) made 0600 whatever the
+    /// umask said, so a tool reading it as another user, or a dotfiles repository, could not.
+    /// With no mode asked for and no file there, the file is made as any other is, by the umask.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_with_no_mode_asked_for_is_made_as_the_umask_says() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        std::fs::write(&reference, "").unwrap();
+        let mut config = Config::empty_at(dir.path());
+        config.set(None, "pager", "cat").unwrap();
+        config.save().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join(CONFIG_FILE)), mode(&reference));
+    }
+
+    /// Bug this prevents: the first test to ask for save notes keeping them for the whole test
+    /// binary, so each later test's collector heard nothing and its result hung on test order.
+    /// In tests, a collector asked for later replaces the earlier one on its thread.
+    #[test]
+    fn a_later_save_note_collector_hears_the_notes() {
+        static FIRST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        static SECOND: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        on_save_note(|l| FIRST.lock().unwrap().push(l.to_owned()));
+        on_save_note(|l| SECOND.lock().unwrap().push(l.to_owned()));
+        save_note("heard");
+        assert_eq!(*SECOND.lock().unwrap(), ["heard"]);
+        assert!(FIRST.lock().unwrap().is_empty());
+    }
+
+    /// Bug this prevents: a save through a link to a read-only file (one a dotfiles or secrets
+    /// tool renders) replacing that file all the same, as a rename onto it may; and a save that
+    /// changes nothing being refused for it. A changed one is refused, saying whose file it is;
+    /// an unchanged one writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_read_only_file_is_not_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("managed.toml");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let link = dir.path().join("hosts.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let e = write_atomic(&link, "a = 2\n", Some(0o600)).unwrap_err();
+        assert!(e.to_string().contains("managed.toml"), "{e}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
+        write_atomic(&link, "a = 1\n", Some(0o600)).unwrap();
+        assert!(may_change(&link).is_err());
+    }
+
+    /// Bug this prevents: a link to a file gea may not write taken for one it may, because the
+    /// file's mode had a write bit for someone else (its group): `readonly()` is no answer to
+    /// "may this process write it". Writability is tried, the file's and its directory's.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_gea_may_not_write_is_refused_whoever_else_may() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("managed.toml");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o464)).unwrap();
+        let link = dir.path().join("hosts.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(may_change(&link).is_err());
+        assert!(write_atomic(&link, "a = 2\n", Some(0o600)).is_err());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
+        may_change(&link).unwrap();
+    }
+
+    /// Bug this prevents: asking whether a linked file's directory (a dotfiles repository) may
+    /// be written by making a trial file there, which a run that died left behind, and which
+    /// changes the directory every time it is asked. The directory is asked, not written.
+    #[cfg(unix)]
+    #[test]
+    fn whether_a_directory_may_be_written_is_asked_without_writing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        let target = dotfiles.join("hosts.toml");
+        std::fs::write(&target, "").unwrap();
+        let link = dir.path().join("hosts.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        std::fs::File::open(&dotfiles).unwrap().set_modified(long_ago).unwrap();
+        may_change(&link).unwrap();
+        let since = std::fs::metadata(&dotfiles).unwrap().modified().unwrap();
+        assert_eq!(since, long_ago, "the directory was written");
+    }
+
+    /// Bug this prevents: a `hosts.toml` left readable by others staying so when the save that
+    /// promises to repair it (`auth switch`, any command that saves) has nothing new to write.
+    /// The mode asked for is set all the same.
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_save_still_repairs_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, "a = 1\n", Some(0o600)).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// Bug this prevents: a save of `config.toml`, which holds no secret, making it readable by
+    /// its owner alone, or a save through a link changing the mode of the file linked to. A file
+    /// written with no mode asked for keeps the one it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_saved_without_a_mode_keeps_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, "a = 2\n", None).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    /// Bug this prevents: a `hosts.toml` that is a symlink (into a dotfiles checkout) replaced by
+    /// a regular file on the first save, so `auth logout` left the token in the link's target,
+    /// which the link no longer pointed at. The write goes through to the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_is_written_through_to_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("hosts.toml");
+        std::fs::write(&target, "token = \"old\"\n").unwrap();
+        let link = dir.path().join("hosts.toml");
+        std::os::unix::fs::symlink("dotfiles/hosts.toml", &link).unwrap();
+        write_atomic(&link, "token = \"new\"\n", Some(0o600)).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "token = \"new\"\n");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // No temporary file is left beside the link or the target.
+        for d in [dir.path(), real.as_path()] {
+            let names: Vec<_> =
+                std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert!(names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")), "{names:?}");
+        }
+    }
     use crate::error::ErrorKind;
 
     fn tmp() -> tempfile::TempDir {

@@ -116,7 +116,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// Falls back to a bare unauthenticated client when resolution failed *and* `--host` named
 /// something, which is the fresh-install case this command exists for.
 fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
-    match crate::runtime::Runtime::new(globals) {
+    match crate::runtime::Runtime::deciding_for_itself(globals) {
         Ok(rt) => {
             let host = rt.host().to_string();
             Ok((rt.client().clone(), *rt.term(), host))

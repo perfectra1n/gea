@@ -58,6 +58,7 @@ RepoNotResolved              1
 AmbiguousRemote              1
 RemoteHostUnknown            1
 RemoteHostUnknown            1
+RemoteOnSeveralHosts         1
 RepoNotFound                 5
 RepoNotFound                 5
 RepoNotFound                 5
@@ -140,6 +141,7 @@ Upgrade(NotWritable)         1
 Upgrade(CargoManaged)        1
 Upgrade(ContainerImage)      1
 Upgrade(Replace)             1
+Warning                      1
 Warning                      1
 Warning                      1
 Warning                      1

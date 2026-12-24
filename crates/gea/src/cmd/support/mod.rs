@@ -173,6 +173,21 @@ pub fn in_runtime(
     })
 }
 
+/// [`in_runtime`] for a command that decides itself what may go to a guessed host
+/// ([`crate::runtime::Runtime::deciding_for_itself`]): `repo set-default`, the way out of the
+/// refusal, which pins the host the command names and refuses one only guessed.
+pub fn in_runtime_deciding_for_itself(
+    globals: &crate::global::GlobalOpts,
+    emit: Emit,
+    verb: impl AsyncFnOnce(&crate::runtime::Runtime, &mut Emit) -> gitea_core::Result<()>,
+) -> gitea_core::Result<()> {
+    crate::runtime::block_on(async move {
+        let rt = crate::runtime::Runtime::deciding_for_itself(globals)?;
+        let mut emit = emit.bind(rt.term());
+        verb(&rt, &mut emit).await
+    })
+}
+
 /// The typed API surface over the runtime's client.
 ///
 /// `Api` owns a `Client`, and `Client` is one `Arc`, so this is a refcount bump rather than a

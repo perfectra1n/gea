@@ -27,7 +27,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::instance::{
-    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, holds_private_key,
+    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, SshHost, holds_private_key,
 };
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
@@ -147,7 +147,7 @@ impl HostKey {
 
     /// Whether the name, as written, holds credentials: a userinfo, or, in a name that does not
     /// read as a host, an `@`, which no host name has.
-    fn holds_credentials(&self) -> bool {
+    pub fn holds_credentials(&self) -> bool {
         match TypedUrl::parse(&self.0) {
             Ok(read) => read.has_credentials(),
             Err(_) => self.0.contains('@'),
@@ -208,6 +208,146 @@ impl HostKey {
             HostPart::Hostname => saved.host() == seen.host(),
             HostPart::Authority => saved.authority() == seen.authority(),
             HostPart::Site => saved == seen,
+        }
+    }
+}
+
+/// `url` with the credentials it may hold left out, for an address a remedy names: read around
+/// as [`without_userinfo`] reads it, and where it cannot be (a `/` in the password), everything
+/// up to the last `@` of the address dropped, never a `<redacted>` that names no host.
+fn without_credentials(url: &str) -> String {
+    match without_userinfo(url) {
+        Some(Ok(clean)) => clean,
+        Some(Err(())) => match url.split_once("://") {
+            Some((scheme, rest)) => {
+                format!("{scheme}://{}", rest.rsplit_once('@').map_or(rest, |(_, host)| host))
+            }
+            None => crate::http::redact::url(url).into_owned(),
+        },
+        None => url.to_owned(),
+    }
+}
+
+/// Has `merged`'s `active` name a host it saves: this run's choice of a host another gea removed
+/// meanwhile (`auth switch b` racing `auth logout --host b`) would leave a file naming a host it
+/// does not have. The host the other gea left active (`theirs`) is kept when it is saved, else
+/// none is, and the note saying so returned, for the caller to say once the file is written.
+fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) -> Option<String> {
+    let names: Vec<String> = merged
+        .get("hosts")
+        .and_then(toml::Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(|h| h.get("name").and_then(toml::Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let saved = |active: &str| {
+        names.iter().any(|n| n == active || HostKey::saved(n).same_host(active, HostPart::Site))
+    };
+    let active = merged.get("active").and_then(toml::Value::as_str).map(str::to_owned)?;
+    if saved(&active) {
+        return None;
+    }
+    // Never one nobody chose: where the other gea left none it saves, none is active.
+    let instead = theirs.filter(|t| saved(t)).map(str::to_owned);
+    let now = match &instead {
+        Some(name) => {
+            merged.insert("active".to_owned(), toml::Value::String(name.clone()));
+            format!("the active host stays {name}")
+        }
+        None => {
+            merged.remove("active");
+            "no host is active".to_owned()
+        }
+    };
+    // raw on purpose: the names hosts.toml saves, which the user gave
+    Some(format!(
+        "warning: {active} was not made the active host: another gea removed it meanwhile; {now}"
+    ))
+}
+
+/// Each host's `active_login` in `table`, by the host's name.
+fn active_logins(table: &toml::Table) -> Vec<(String, String)> {
+    hosts_in(table)
+        .filter_map(|h| {
+            let name = h.get("name").and_then(toml::Value::as_str)?;
+            let active = h.get("active_login").and_then(toml::Value::as_str)?;
+            Some((name.to_owned(), active.to_owned()))
+        })
+        .collect()
+}
+
+/// Has each host's `active_login` in `merged` name one of its logins: this run's choice of a
+/// login another gea logged out meanwhile (`auth switch --login bob` racing `auth logout --login
+/// bob`) would leave a host whose active login is nobody. The one the other gea left active
+/// (`theirs`) is kept where it is a login there, else none is; the notes saying so returned,
+/// for the caller to say once the file is written.
+fn keep_active_logins_saved(merged: &mut toml::Table, theirs: &[(String, String)]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Some(toml::Value::Array(hosts)) = merged.get_mut("hosts") else { return notes };
+    for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+        let users: Vec<String> = host
+            .get("logins")
+            .and_then(toml::Value::as_array)
+            .map(|ls| {
+                ls.iter()
+                    .filter_map(|l| l.get("user").and_then(toml::Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(active) = host.get("active_login").and_then(toml::Value::as_str) else { continue };
+        if users.iter().any(|u| u == active) {
+            continue;
+        }
+        let active = active.to_owned();
+        let name = host.get("name").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
+        let theirs = theirs.iter().find(|(n, _)| *n == name).map(|(_, a)| a.clone());
+        // As the file already had it: not the merge's doing, and no business of this save.
+        if theirs.as_deref() == Some(active.as_str()) {
+            continue;
+        }
+        let instead = theirs.filter(|a| users.contains(a));
+        let now = match &instead {
+            Some(login) => {
+                host.insert("active_login".to_owned(), toml::Value::String(login.clone()));
+                format!("{login} stays the active login there")
+            }
+            None => {
+                host.remove("active_login");
+                "no login is active there".to_owned()
+            }
+        };
+        // raw on purpose: the names hosts.toml saves, which the user gave
+        notes.push(format!(
+            "warning: {active} was not made the active login on {name}: another gea logged it \
+             out meanwhile; {now}"
+        ));
+    }
+    notes
+}
+
+/// Two entries of `hosts.toml` breaking a rule every change keeps alone, for
+/// [`Hosts::keeps_its_rules`].
+enum Clash {
+    /// Both saved at `url`.
+    Address { a: HostKey, b: HostKey, url: String },
+    /// `alias`, `a`'s `ssh_host`, overlapping `b`'s.
+    Alias { a: HostKey, b: HostKey, alias: String },
+}
+
+impl Clash {
+    /// Whether `other` is this clash, of the same kind between the same two entries, in either
+    /// order.
+    fn same(&self, other: &Clash) -> bool {
+        let pair = |a: &HostKey, b: &HostKey, c: &HostKey, d: &HostKey| {
+            (a == c && b == d) || (a == d && b == c)
+        };
+        match (self, other) {
+            (Clash::Address { a, b, .. }, Clash::Address { a: c, b: d, .. })
+            | (Clash::Alias { a, b, .. }, Clash::Alias { a: c, b: d, .. }) => pair(a, b, c, d),
+            _ => false,
         }
     }
 }
@@ -551,6 +691,20 @@ fn scheme_for(input: &str, key: &HostKey) -> &'static str {
 
 // -------------------------------------------------------------------------------- Hosts
 
+/// The `[[hosts]]` tables of a `hosts.toml` read as a table.
+fn hosts_in(file: &toml::Table) -> impl Iterator<Item = &toml::Table> {
+    file.get("hosts")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table)
+}
+
+/// Whether the `[[hosts]]` table `t` is the one saved under `key`.
+fn named(t: &toml::Table, key: &HostKey) -> bool {
+    t.get("name").and_then(toml::Value::as_str) == Some(key.as_str())
+}
+
 #[derive(Default, Deserialize)]
 struct HostsFile {
     #[serde(default, deserialize_with = "saved_active")]
@@ -573,6 +727,15 @@ struct SavedHosts<'a> {
     extra: &'a toml::Table,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<&'a HostEntry>,
+}
+
+/// A setting `hosts.toml` holds for `host` in a form gea cannot use: ignored, and written back
+/// as it was by every save until the setting is set or unset (see `instance::repair`).
+#[derive(Debug, Clone)]
+struct HeldSetting {
+    host: HostKey,
+    path: Vec<String>,
+    value: toml::Value,
 }
 
 /// Whether `a` and `b` are one origin's: the same scheme and the same effective port (443 for
@@ -609,6 +772,15 @@ pub struct Hosts {
     data: HostsFile,
     warnings: Vec<ErrorKind>,
     dirty: bool,
+    held: Vec<HeldSetting>,
+    /// The file as this run read it (`None` when there was none), and as this run would have
+    /// written it then: a save applies only what differs from that to the file as it is by then,
+    /// which another gea may have saved since (see `super::save`).
+    read_text: Option<String>,
+    base: toml::Table,
+    /// Logins this run made, which a save writes even where another gea logged them out
+    /// meanwhile.
+    logged_in: Vec<(HostKey, String)>,
 }
 
 impl Hosts {
@@ -623,9 +795,24 @@ impl Hosts {
     /// A missing file means "no hosts configured yet", not an error — the remedy for that
     /// is `gea auth login`, which the [`ErrorKind::NoHostConfigured`] renderer prints.
     pub fn load_at(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Self::read(path, text)
+    }
+
+    /// The file at `path` holding `text` (`None`: there is none), as gea uses it: one bad setting
+    /// held back, credentials taken out of names and addresses, and the rest of what a load
+    /// does. The one reading of the file, for a load and for a save merging what is there now,
+    /// so the two compare alike.
+    fn read(path: &Path, text: Option<String>) -> Result<Self> {
         let mut warnings = Vec::new();
-        let mut data = match std::fs::read_to_string(path) {
-            Ok(text) => {
+        let mut held = Vec::new();
+        let read_text = text.clone();
+        let mut data = match text {
+            Some(text) => {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
@@ -634,7 +821,7 @@ impl Hosts {
                 // as its text reads, which locates and masks what the error quotes.
                 let mut table: toml::Table =
                     toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e))?;
-                super::instance::repair(&mut table, &mut warnings);
+                super::instance::repair(&mut table, &mut warnings, &mut held);
                 match table.try_into::<HostsFile>() {
                     Ok(file) => file,
                     Err(_) => {
@@ -647,8 +834,7 @@ impl Hosts {
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
-            Err(e) => return Err(e.into()),
+            None => HostsFile::default(),
         };
         // A saved name with credentials in it that, without them, names an instance another
         // entry is saved for is kept as written: renamed, the two would be one name, which
@@ -752,7 +938,56 @@ impl Hosts {
                 None => {}
             }
         }
-        Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
+        // One `ssh_host` set for several instances: an SSH remote through it resolves to none of
+        // them (it is ambiguous), and keeping it on one says which.
+        // Aliases overlap as `SshHost::overlaps` says: a port-less one overlaps every port.
+        let mut said: Vec<String> = Vec::new();
+        for alias in data.hosts.iter().filter_map(|h| h.settings.ssh_host.as_ref()) {
+            let on: Vec<(String, &SshHost)> = data
+                .hosts
+                .iter()
+                .filter_map(|h| {
+                    let theirs = h.settings.ssh_host.as_ref()?;
+                    theirs.overlaps(alias).then(|| (h.name.to_string(), theirs))
+                })
+                .collect();
+            if on.len() < 2 || on.iter().all(|(name, _)| said.contains(name)) {
+                continue;
+            }
+            let shown: Vec<String> = on.iter().map(|(name, a)| format!("{name} ({a})")).collect();
+            warnings.push(ErrorKind::Warning {
+                problem: format!(
+                    "hosts.toml sets overlapping ssh_host aliases for {}; an SSH remote through \
+                     them names none of them",
+                    shown.join(", ")
+                ),
+                fix: WarningFix::KeepOnOne {
+                    key: InstanceKey::SshHost,
+                    hosts: on.iter().map(|(name, _)| name.clone()).collect(),
+                },
+            });
+            said.extend(on.into_iter().map(|(name, _)| name));
+        }
+        // Held under the host's name as it is used now (credentials taken out of it above).
+        let held = held
+            .into_iter()
+            .filter_map(|h: super::instance::Held| {
+                let host = data.hosts.get(h.index)?.name.clone();
+                Some(HeldSetting { host, path: h.path, value: h.value })
+            })
+            .collect();
+        let mut hosts = Self {
+            path: path.to_owned(),
+            data,
+            warnings,
+            dirty: false,
+            held,
+            read_text,
+            base: toml::Table::new(),
+            logged_in: Vec::new(),
+        };
+        hosts.base = hosts.table_now()?;
+        Ok(hosts)
     }
 
     /// An empty in-memory set of hosts, for tests and for the first `auth login`.
@@ -762,6 +997,10 @@ impl Hosts {
             data: HostsFile::default(),
             warnings: Vec::new(),
             dirty: false,
+            held: Vec::new(),
+            read_text: None,
+            base: toml::Table::new(),
+            logged_in: Vec::new(),
         }
     }
 
@@ -805,19 +1044,354 @@ impl Hosts {
     /// also *repairs* a file that had been left group- or world-readable — so the warning
     /// from [`Hosts::warnings`] has a one-command remedy (`gea auth switch`, or any command
     /// that touches the file).
+    ///
+    /// Another gea may have saved the file since this one read it: under the file's lock, it is
+    /// read again, and only what this run changed is applied to it (see `super::save`), so
+    /// commands run at once keep each other's changes. A login another gea removed meanwhile
+    /// stays removed, unless this run is the one that logged in to it ([`Hosts::logged_in`]).
     pub fn save(&mut self) -> Result<()> {
-        // Only what came from the file, or was added to it: a host adopted from the environment
-        // is for this run alone.
-        let saved = SavedHosts {
+        // Beside `hosts.toml` as named, in gea's own directory, keyed by the file a link leads to.
+        let _lock = super::save::lock(&self.path, super::save::PATIENCE)?;
+        let now = match std::fs::read_to_string(&self.path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let ours = self.table_now()?;
+        let serialize = |e| local_failure("cannot serialize hosts", e);
+        // Unchanged since it was read: written as this run has it, in its own order.
+        let theirs = match &now {
+            _ if now == self.read_text => None,
+            None => Some(toml::Table::new()),
+            // Read as a load reads it, as `base` and `ours` were. One that does not read any
+            // more (another program's edit) is left as it is: written over, what it holds would
+            // be lost, so the save is refused, saying why it does not read.
+            Some(text) => Some(
+                Self::read(&self.path, Some(text.clone())).and_then(|h| h.table_now()).map_err(
+                    |e| {
+                        usage(format!(
+                            "not saved: hosts.toml changed since gea read it, and {}; fix it, \
+                             then run this again",
+                            crate::error::render::error_headline(&e)
+                        ))
+                    },
+                )?,
+            ),
+        };
+        let merged = theirs.is_some();
+        let (text, notes) = match theirs {
+            None => (self.text_now()?, Vec::new()),
+            Some(theirs) => {
+                // The file as loaded and as another gea saved it, for what each already broke.
+                let as_saved = |table: &toml::Table| {
+                    Self::read(&self.path, Some(toml::to_string(table).map_err(serialize)?))
+                };
+                let (loaded, saved) = (as_saved(&self.base)?, as_saved(&theirs)?);
+                let mut base = self.base.clone();
+                self.forget_logged_in(&mut base, &theirs);
+                let theirs_active = theirs.get("active").and_then(toml::Value::as_str);
+                let theirs_active = theirs_active.map(str::to_owned);
+                let theirs_logins = active_logins(&theirs);
+                let (mut merged, gone) = super::save::merged(&base, &ours, theirs);
+                self.bring_back_logged_in(&mut merged, &ours);
+                // Said once the file is written, never for a save refused before it is.
+                let mut notes: Vec<String> =
+                    keep_active_saved(&mut merged, theirs_active.as_deref()).into_iter().collect();
+                notes.extend(keep_active_logins_saved(&mut merged, &theirs_logins));
+                // A change to what another gea removed meanwhile stays out with it, and is said.
+                notes.extend(gone.iter().filter(|g| !self.brought_back(g)).map(|what| {
+                    format!(
+                        "warning: the change to {what} was not saved: another gea logged it out \
+                         or removed it meanwhile"
+                    )
+                }));
+                let text = toml::to_string_pretty(&merged).map_err(serialize)?;
+                // Each run kept the rules alone; the two together may not: checked on what
+                // would be written, before anything is.
+                notes.extend(
+                    Self::read(&self.path, Some(text.clone()))?
+                        .keeps_its_rules(&[&loaded, &saved, self], !self.logged_in.is_empty())?,
+                );
+                (text, notes)
+            }
+        };
+        write_atomic(&self.path, &text, Some(0o600))?;
+        for note in &notes {
+            super::save_note(note);
+        }
+        // `logged_in` stays for the run: a login saves more than once (the store, then the
+        // active login), and each save has to know the login is this run's.
+        self.dirty = false;
+        if !merged {
+            self.read_text = Some(text);
+            self.base = ours;
+            return Ok(());
+        }
+        // What was written is the file as merged, which this run's view is not: read from the
+        // text just written (never from the disk again, which is nothing more to trust), so a
+        // later save in this run describes it, and keeps what the merge kept. The hosts adopted
+        // for this run alone stay.
+        let fresh = Self::read(&self.path, Some(text))?;
+        let old = std::mem::replace(&mut self.data, fresh.data);
+        self.data.hosts.extend(old.hosts.into_iter().filter(|h| h.origin != Origin::File));
+        self.held = fresh.held;
+        self.base = fresh.base;
+        self.read_text = fresh.read_text;
+        Ok(())
+    }
+
+    /// Refuses, before a command changes anything, when `hosts.toml` is a link to a file gea is
+    /// not meant to change (see `super::may_change`): login and logout ask it first, so they
+    /// neither ask for a token nor forget one they could not record.
+    pub fn may_save(&self) -> Result<()> {
+        super::may_change(&self.path)
+    }
+
+    /// The pairs of entries this file has breaking a rule every change keeps alone: two at one
+    /// address ([`Hosts::saved_at`]), or one `ssh_host` alias overlapping another's
+    /// ([`SshHost::overlaps`]). Each pair named in the order the file has them.
+    fn clashes(&self) -> Vec<Clash> {
+        let hosts = &self.data.hosts;
+        let mut found = Vec::new();
+        for (i, h) in hosts.iter().enumerate() {
+            if let Some(other) = self
+                .saved_at(&h.url, &h.name)
+                .filter(|o| hosts.iter().position(|x| x.name == o.name).is_some_and(|j| j > i))
+            {
+                found.push(Clash::Address {
+                    a: h.name.clone(),
+                    b: other.name.clone(),
+                    url: crate::http::redact::url(&h.url).into_owned(),
+                });
+            }
+            let Some(alias) = &h.settings.ssh_host else { continue };
+            for other in hosts[i + 1..]
+                .iter()
+                .filter(|o| o.settings.ssh_host.as_ref().is_some_and(|a| a.overlaps(alias)))
+            {
+                found.push(Clash::Alias {
+                    a: h.name.clone(),
+                    b: other.name.clone(),
+                    alias: alias.to_string(),
+                });
+            }
+        }
+        found
+    }
+
+    /// Refuses a merged file that breaks a rule every change keeps alone ([`Hosts::clashes`]) where
+    /// the merge brought the break: one none of `before` (the file as loaded, as another gea
+    /// saved it meanwhile, and as this run has it) has already. One that was there before was
+    /// warned about or refused on its own, and must not block every save made meanwhile.
+    ///
+    /// For a login's save (`for_a_login`), an overlapping alias is returned as a note to say once
+    /// the file is written instead: the credential the login made may exist on the server
+    /// already, and every lookup refuses such an alias itself (an SSH remote through it names
+    /// neither instance, and a load warns). Two entries at one address are refused for every
+    /// save, as a lookup finds each by its own name and would never say so.
+    fn keeps_its_rules(&self, before: &[&Hosts], for_a_login: bool) -> Result<Vec<String>> {
+        let known: Vec<Clash> = before.iter().flat_map(|h| h.clashes()).collect();
+        let mut notes = Vec::new();
+        for clash in self.clashes().into_iter().filter(|c| !known.iter().any(|k| k.same(c))) {
+            match clash {
+                Clash::Address { a, b, url } => {
+                    // raw on purpose: the names hosts.toml saves, which the user gave
+                    return Err(usage(format!(
+                        "not saved: {a} and {b} would both be saved at {url}, one of them by \
+                         another gea meanwhile; remove one of them with `gea auth logout \
+                         --host`, then run this again"
+                    )));
+                }
+                Clash::Alias { a, b, alias } if for_a_login => {
+                    let unset = |on: &HostKey| {
+                        crate::error::render::command(
+                            "config unset ssh_host",
+                            Some(on.as_str()),
+                            None,
+                        )
+                    };
+                    // raw on purpose: the names hosts.toml saves, which the user gave
+                    notes.push(format!(
+                        "warning: ssh_host {alias} for {a} overlaps the one another gea set for \
+                         {b} meanwhile, so an SSH remote through it names neither; keep it on \
+                         one: {} or {}",
+                        unset(&b),
+                        unset(&a)
+                    ));
+                }
+                Clash::Alias { a, b, alias } => {
+                    // raw on purpose: the names hosts.toml saves, which the user gave
+                    return Err(usage(format!(
+                        "not saved: ssh_host {alias} for {a} overlaps the one another gea set \
+                         for {b} meanwhile; unset it on one of them, then run this again"
+                    )));
+                }
+            }
+        }
+        Ok(notes)
+    }
+
+    /// Marks `user`'s login to `key` as made by this run: every save in the run writes it even
+    /// where another gea logged it out meanwhile, as a login is meant to.
+    pub fn logged_in(&mut self, key: &HostKey, user: &str) {
+        self.logged_in.push((key.clone(), user.to_owned()));
+    }
+
+    /// Takes the logins this run made out of `base`, so the merge reads them as this run's
+    /// additions. A host the file has no more is left as it is: removed meanwhile with every
+    /// login on it, it stays removed, and [`Hosts::bring_back_logged_in`] brings back this run's
+    /// logins alone.
+    fn forget_logged_in(&self, base: &mut toml::Table, theirs: &toml::Table) {
+        let Some(toml::Value::Array(hosts)) = base.get_mut("hosts") else { return };
+        let has_login = |host: &toml::Table, user: &str| {
+            host.get("logins").and_then(toml::Value::as_array).is_some_and(|ls| {
+                ls.iter().any(|l| l.get("user").and_then(toml::Value::as_str) == Some(user))
+            })
+        };
+        for (key, user) in &self.logged_in {
+            // Only a login the other gea logged out: one it still has is merged key by key
+            // against the file as read, so what it changed meanwhile (a refreshed token) stays.
+            let Some(there) = hosts_in(theirs).find(|t| named(t, key)) else { continue };
+            if has_login(there, user) {
+                continue;
+            }
+            for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+                if named(host, key)
+                    && let Some(toml::Value::Array(logins)) = host.get_mut("logins")
+                {
+                    logins.retain(|l| {
+                        l.get("user").and_then(toml::Value::as_str) != Some(user.as_str())
+                    });
+                }
+            }
+        }
+    }
+
+    /// Puts back the hosts this run logged in to that another gea removed meanwhile: as this run
+    /// has it (`ours`), with this run's logins on it and no other, the active one among them. A
+    /// login the file still has is merged key by key, as everything else is.
+    fn bring_back_logged_in(&self, merged: &mut toml::Table, ours: &toml::Table) {
+        for (key, _) in &self.logged_in {
+            // There: merged key by key against the file as read ([`Hosts::forget_logged_in`]),
+            // this run's changes applied and the other gea's kept.
+            if hosts_in(merged).any(|t| named(t, key)) {
+                continue;
+            }
+            let Some(mut host) = hosts_in(ours).find(|t| named(t, key)).cloned() else {
+                continue;
+            };
+            let mine: Vec<&str> = self
+                .logged_in
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, user)| user.as_str())
+                .collect();
+            if let Some(toml::Value::Array(logins)) = host.get_mut("logins") {
+                logins.retain(|l| {
+                    l.get("user").and_then(toml::Value::as_str).is_some_and(|u| mine.contains(&u))
+                });
+            }
+            let active = host.get("active_login").and_then(toml::Value::as_str);
+            if active.is_none_or(|a| !mine.contains(&a))
+                && let Some(first) = mine.first()
+            {
+                host.insert("active_login".to_owned(), toml::Value::String((*first).to_owned()));
+            }
+            let hosts =
+                merged.entry("hosts".to_owned()).or_insert_with(|| toml::Value::Array(Vec::new()));
+            if let toml::Value::Array(hosts) = hosts {
+                hosts.push(toml::Value::Table(host));
+            }
+            // This run's active host, when it is the one brought back: a login racing a logout
+            // leaves an active host, as the login meant to.
+            if self.data.active.as_ref() == Some(key) {
+                merged.insert("active".to_owned(), toml::Value::String(key.to_string()));
+            }
+        }
+    }
+
+    /// Whether `gone`, a host or `login on host` the merge left out, is one of this run's logins,
+    /// which [`Hosts::bring_back_logged_in`] puts back.
+    fn brought_back(&self, gone: &str) -> bool {
+        self.logged_in
+            .iter()
+            .any(|(key, user)| gone == key.as_str() || gone == format!("{user} on {key}"))
+    }
+
+    /// What a save writes: only what came from the file, or was added to it (a host adopted
+    /// from the environment is for this run alone).
+    fn saved(&self) -> SavedHosts<'_> {
+        SavedHosts {
             active: self.data.active.as_ref(),
             extra: &self.data.extra,
             hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
-        };
-        let text = toml::to_string_pretty(&saved)
+        }
+    }
+
+    /// The file as this run would write it, as a table, with what gea could not read put back.
+    fn table_now(&self) -> Result<toml::Table> {
+        let mut table = toml::Table::try_from(self.saved())
             .map_err(|e| local_failure("cannot serialize hosts", e))?;
-        write_atomic(&self.path, &text, Some(0o600))?;
-        self.dirty = false;
-        Ok(())
+        self.put_back_held(&mut table);
+        Ok(table)
+    }
+
+    /// The file as this run would write it, as text: in the order the fields are declared, unless
+    /// what gea could not read has to go back into it.
+    fn text_now(&self) -> Result<String> {
+        let serialize = |e| local_failure("cannot serialize hosts", e);
+        if self.held.is_empty() {
+            toml::to_string_pretty(&self.saved()).map_err(serialize)
+        } else {
+            toml::to_string_pretty(&self.table_now()?).map_err(serialize)
+        }
+    }
+
+    /// Writes every [`HeldSetting`] into `table`, the file about to be saved, at its host's
+    /// table, where nothing has been set in its place. A host no longer saved takes its own with
+    /// it.
+    fn put_back_held(&self, table: &mut toml::Table) {
+        let Some(toml::Value::Array(hosts)) = table.get_mut("hosts") else { return };
+        for held in &self.held {
+            let host = hosts
+                .iter_mut()
+                .filter_map(toml::Value::as_table_mut)
+                .find(|t| t.get("name").and_then(toml::Value::as_str) == Some(held.host.as_str()));
+            let Some(host) = host else { continue };
+            // A setting of the host's own, or a header within its `headers`.
+            let into = match held.path.as_slice() {
+                [_] => Some(host),
+                [table, _] => host
+                    .entry(table.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut(),
+                _ => None,
+            };
+            if let (Some(into), Some(last)) = (into, held.path.last()) {
+                into.entry(last.clone()).or_insert_with(|| held.value.clone());
+            }
+        }
+    }
+
+    /// Forget the held value of `k` for `host` (see [`HeldSetting`]): the setting was set or
+    /// unset. Whether there was one.
+    fn release_held(&mut self, host: &HostKey, k: InstanceKey) -> bool {
+        let before = self.held.len();
+        self.held.retain(|h| {
+            !(&h.host == host && h.path.first().map(String::as_str) == Some(k.as_str()))
+        });
+        self.held.len() != before
+    }
+
+    /// Forget the held header `name` of `host` (in any case), set or removed. Whether there was
+    /// one.
+    fn release_held_header(&mut self, host: &HostKey, name: &str) -> bool {
+        let before = self.held.len();
+        self.held.retain(|h| {
+            !(&h.host == host
+                && matches!(h.path.as_slice(), [t, n] if t == "headers" && n.eq_ignore_ascii_case(name)))
+        });
+        self.held.len() != before
     }
 
     // ---------------------------------------------------------------------------- hosts
@@ -1129,15 +1703,92 @@ impl Hosts {
                 settings.client_key = Some(path);
             }
             InstanceKey::Headers => {
-                if settings.headers.remove_stored(value).is_none() {
-                    settings.headers.set(value.parse::<HeaderSpec>()?);
-                }
+                // `NAME:` removes a header gea could not read as well as a stored one; any other
+                // value replaces only the header of its own name. Nothing held is let go until
+                // what the value is has been decided, and a value is checked before: refused, it
+                // leaves what was there.
+                let named = value.split_once(':').map_or(value, |(n, _)| n).trim();
+                // A value ending in `:` may remove a held header whose name holds one (`x:y:`
+                // removes `x:y`), as `remove_stored` reads it: everything before the last `:`.
+                let whole = value.trim_end().strip_suffix(':').map(str::trim);
+                let holds = |name: &str| {
+                    self.held.iter().any(|h| {
+                        &h.host == key
+                            && matches!(h.path.as_slice(), [t, n] if t == "headers" && n.eq_ignore_ascii_case(name))
+                    })
+                };
+                let whole_held = whole.filter(|w| *w != named && holds(w));
+                // `NAME:` with nothing after the first `:`; `x: a:` is a value, unless it names
+                // a held header whole.
+                let removal = whole_held.is_some()
+                    || value.split_once(':').is_some_and(|(_, rest)| rest.trim().is_empty());
+                let held = if removal {
+                    let stored = settings.headers.remove_stored(value).is_some();
+                    let released = self.release_held_header(key, whole_held.unwrap_or(named));
+                    if !stored && !released {
+                        settings.headers.set(value.parse::<HeaderSpec>()?);
+                    }
+                    released
+                } else {
+                    let spec = value.parse::<HeaderSpec>()?;
+                    if settings.headers.remove_stored(value).is_none() {
+                        settings.headers.set(spec);
+                    }
+                    self.release_held_header(key, named)
+                };
+                self.dirty |= held;
             }
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
-            InstanceKey::SshHost => settings.ssh_host = Some(value.parse()?),
+            InstanceKey::SshHost => {
+                let alias: SshHost = value.parse()?;
+                // One alias names one instance: an SSH remote through it could be either. A
+                // port-less alias overlaps every alias of its host ([`SshHost::overlaps`]).
+                if let Some((other, theirs)) = self.hosts().iter().find_map(|h| {
+                    let theirs = h.settings.ssh_host.as_ref()?;
+                    (&h.name != key && theirs.overlaps(&alias)).then_some((h, theirs))
+                }) {
+                    return Err(usage(format!(
+                        "ssh_host {alias} overlaps {theirs}, set for {}, and an SSH remote \
+                         through it would name either; unset it there first ({})",
+                        other.name,
+                        crate::error::render::command(
+                            "config unset ssh_host",
+                            Some(other.name.as_str()),
+                            None
+                        )
+                    )));
+                }
+                // Another saved instance's hostname is that one's: an SSH remote on it resolves
+                // to it, alias or not. Unless this one shares the hostname (another port, a path),
+                // where an alias is how a remote on it says which.
+                let shared = key.host().eq_ignore_ascii_case(alias.host());
+                let theirs = self.hosts().iter().find(|h| {
+                    !shared && &h.name != key && h.name.host().eq_ignore_ascii_case(alias.host())
+                });
+                if let Some(other) = theirs {
+                    return Err(usage(format!(
+                        "ssh_host {alias} is the hostname of {}, saved as an instance of its own: \
+                         an SSH remote on it is that one's. Name an alias of {key}'s own",
+                        other.name
+                    )));
+                }
+                settings.ssh_host = Some(alias);
+            }
         }
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
+        }
+        // A header replaces only the one held of its name (above); any other setting, the
+        // whole of what was held for it.
+        if k != InstanceKey::Headers {
+            self.release_held(key, k);
+        }
+        // A new certificate takes the old key with it, one gea could not read as well.
+        if k == InstanceKey::ClientCert {
+            self.release_held(key, InstanceKey::ClientKey);
+        }
+        for gone in &cleared {
+            self.release_held(key, *gone);
         }
         Ok(cleared)
     }
@@ -1184,6 +1835,8 @@ impl Hosts {
             entry.settings.client_cert = Some(cert);
             entry.settings.client_key = Some(private_key);
         }
+        self.release_held(key, InstanceKey::ClientCert);
+        self.release_held(key, InstanceKey::ClientKey);
         Ok(())
     }
 
@@ -1219,6 +1872,16 @@ impl Hosts {
                 take(k, !std::mem::take(&mut settings.insecure).is_verify());
             }
             InstanceKey::SshHost => take(k, settings.ssh_host.take().is_some()),
+        }
+        // A value gea could not read goes too: unsetting is how the user says to drop it.
+        let mut released = vec![k];
+        if k == InstanceKey::ClientCert {
+            released.push(InstanceKey::ClientKey);
+        }
+        for gone in released {
+            if self.release_held(key, gone) && !removed.contains(&gone) {
+                removed.push(gone);
+            }
         }
         if !removed.is_empty() {
             self.dirty = true;
@@ -1347,6 +2010,14 @@ impl Hosts {
         self.dirty = true;
         self.settle_active();
         Ok(())
+    }
+
+    /// The login saved for `key` that `name` names, in any case (Gitea's logins are alike in any
+    /// case), under the spelling it is saved as. `None` when no login has that name. The one
+    /// reading of the environment's user, for resolving a repository and choosing a credential.
+    pub fn saved_login(&self, key: &HostKey, name: &str) -> Option<String> {
+        let entry = self.get(key)?;
+        entry.logins.iter().find(|l| l.user.eq_ignore_ascii_case(name)).map(|l| l.user.clone())
     }
 
     /// Which login to use: `--login`/`GITEA_USER` → the host's `active_login` → the only
@@ -1572,12 +2243,14 @@ impl Hosts {
                     crate::http::redact::typed(named),
                     h.name,
                     crate::http::redact::url(&h.url),
+                    // The saved address over https, credentials left out: the name need not
+                    // say all of it (a path it leaves out).
                     crate::error::render::command(
                         "auth login",
-                        Some(&format!("https://{}", h.name)),
+                        Some(&to_https(&without_credentials(&h.url))),
                         None
                     ),
-                    crate::http::redact::url(&h.url),
+                    without_credentials(&h.url),
                 )))
             }
             found => Ok(found),
@@ -2718,6 +3391,435 @@ kind = "pat"
         Hosts::load_at(&path).unwrap()
     }
 
+    /// Bug this prevents: a second save in one run (`auth login` saves twice) undoing what the
+    /// first one merged from another gea's save: the second saw the file as the first had
+    /// written it, and wrote back this run's view, without the other's change.
+    #[test]
+    fn a_second_save_keeps_what_the_first_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea saves a host meanwhile.
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.add_host("https://b.example").unwrap();
+        other.save().unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.instance_set(&a, InstanceKey::SshHost, "one", dir.path()).unwrap();
+        h.save().unwrap();
+        h.instance_set(&a, InstanceKey::Insecure, "true", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("b.example"), "{saved}");
+        assert!(
+            saved.contains("ssh_host = \"one\"") && saved.contains("insecure = true"),
+            "{saved}"
+        );
+        // And what it read again is what the file holds.
+        assert!(h.get(&HostKey::parse("b.example").unwrap()).is_some());
+    }
+
+    /// Bug this prevents: a login made while another gea logged the whole host out bringing
+    /// back the host's other logins, which that logout removed. Only this run's login returns.
+    #[test]
+    fn a_login_made_while_its_host_was_logged_out_brings_back_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.add_login(&a, "ada", Some("old".into()), vec![], None).unwrap();
+        h.add_login(&a, "bob", Some("bob-token".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea logs the host out entirely.
+        std::fs::write(&path, "").unwrap();
+        h.set_active(&a).unwrap();
+        h.logged_in(&a, "ada");
+        h.add_login(&a, "ada", Some("new".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("a.example") && saved.contains("new"), "{saved}");
+        assert!(!saved.contains("bob"), "a removed login came back:\n{saved}");
+        // The host it is active on is active again: a login racing a logout leaves one.
+        assert!(saved.contains("active = \"a.example\""), "{saved}");
+    }
+
+    /// A login made while another gea saved something else under the same login (a web
+    /// session) is merged key by key against the file as read: what this run changed (the new
+    /// token) is written, and what only the other changed stays. Replacing the entry whole, as an
+    /// earlier rule did, wrote a web sign-in's stale copy over a token refreshed meanwhile.
+    #[test]
+    fn a_login_merges_with_what_another_gea_saved_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.add_login(&a, "ada", Some("old".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea saves a web session under the same login meanwhile.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text =
+            text.replace("token = \"old\"", "token = \"old\"\nweb_session = \"stale-session\"");
+        std::fs::write(
+            &path,
+            format!("{text}\n[[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n"),
+        )
+        .unwrap();
+        h.logged_in(&a, "ada");
+        h.add_login(&a, "ada", Some("new".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("token = \"new\"") && saved.contains("b.example"), "{saved}");
+        assert!(saved.contains("web_session = \"stale-session\""), "{saved}");
+    }
+
+    /// Bug this prevents: a change to a host another gea removed meanwhile dropped without a
+    /// word, so the command said it was done. The save still leaves the host removed, and says
+    /// the change was not saved, through the note the binary prints.
+    #[test]
+    fn a_change_to_a_host_removed_meanwhile_is_said_not_saved() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        h.add_host("https://b.example").unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea removes b.
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.remove_host(&HostKey::parse("b.example").unwrap());
+        other.save().unwrap();
+        let b = HostKey::parse("b.example").unwrap();
+        h.instance_set(&b, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        h.save().unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("b.example"));
+        let said = SAID.lock().unwrap().clone();
+        assert!(
+            said.iter().any(|l| l.contains("b.example") && l.contains("not saved")),
+            "{said:?}"
+        );
+    }
+
+    /// Bug this prevents: a host saved with credentials in its name or address (which a load
+    /// reads without them) taken for removed by a merged save, which read the file as it was on
+    /// disk: this run's change to it dropped, with a warning that it was. The file is read the
+    /// same way both times.
+    #[test]
+    fn a_merged_save_reads_the_file_as_a_load_does() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let text =
+            "[[hosts]]\nname = \"https://me:pw@a.example\"\nurl = \"https://me:pw@a.example\"\n";
+        std::fs::write(&path, text).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea saves another host meanwhile, the file otherwise as it was.
+        std::fs::write(
+            &path,
+            format!("{text}\n[[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n"),
+        )
+        .unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.instance_set(&a, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("ssh_host = \"forge\"") && saved.contains("b.example"), "{saved}");
+        let said = SAID.lock().unwrap().clone();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Bug this prevents: two gea saving at once each keeping its own rule, and the merge of the
+    /// two breaking it: two entries moved to one address, or one `ssh_host` set for two
+    /// instances. The merged file is checked before it is written; a broken one is refused,
+    /// naming both entries, and the file is left as it was.
+    #[test]
+    fn a_merge_that_breaks_a_rule_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n";
+        // Two at one address: this run moves a to https, another moved b there meanwhile.
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace("url = \"https://b.example\"", "url = \"https://a.example\"");
+        std::fs::write(&path, &theirs).unwrap();
+        h.move_to_https("https://a.example").unwrap();
+        let e = h.save().unwrap_err().to_string();
+        assert!(e.contains("a.example") && e.contains("b.example"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        // One alias on two: this run sets a's, another set b's to the same meanwhile.
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace(
+            "url = \"https://b.example\"",
+            "url = \"https://b.example\"\nssh_host = \"forge\"",
+        );
+        std::fs::write(&path, &theirs).unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.instance_set(&a, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        let e = h.save().unwrap_err().to_string();
+        assert!(e.contains("a.example") && e.contains("b.example") && e.contains("forge"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    /// Bug this prevents: a save refused after the merge (the two runs' changes breaking a rule
+    /// together) still saying what it "kept" or "did not save", about a file it never wrote.
+    /// What a save says, it says once the file is written.
+    #[test]
+    fn a_refused_merge_says_nothing_about_what_it_would_have_written() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n\n\
+                     [[hosts]]\nname = \"c.example\"\nurl = \"https://c.example\"\n";
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea removes c and moves b to a's https address meanwhile.
+        let theirs = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                      [[hosts]]\nname = \"b.example\"\nurl = \"https://a.example\"\n";
+        std::fs::write(&path, theirs).unwrap();
+        let c = HostKey::parse("c.example").unwrap();
+        h.instance_set(&c, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        h.move_to_https("https://a.example").unwrap();
+        assert!(h.save().is_err(), "two at one address");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        let said = SAID.lock().unwrap().clone();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Bug this prevents: the plain-http refusal for a host saved with credentials gea cannot
+    /// read around (a `/` in the password) suggesting `auth login --host 'https://<redacted>@…'`,
+    /// a command that names no host when pasted. The suggestion leaves the credentials out.
+    #[test]
+    fn the_plain_http_remedy_names_no_redacted_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let h =
+            load_text(&dir, "[[hosts]]\nname = \"git.lan\"\nurl = \"http://me:s3/cr3t@git.lan\"\n");
+        let e = h.resolve("https://git.lan").map(|_| ()).expect_err("saved over http").to_string();
+        assert!(e.contains("gea auth login --host https://git.lan"), "{e}");
+        assert!(!e.contains("s3/cr3t"), "{e}");
+    }
+
+    /// Bug this prevents: `auth switch b` racing `auth logout --host b` in another gea, the merge
+    /// keeping this run's `active = b` with `b` gone, so every later command failed on a file
+    /// naming a host it does not have. The host the other gea left active stays, and it is said.
+    #[test]
+    fn a_merge_never_leaves_active_naming_a_host_that_is_gone() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        h.add_host("https://b.example").unwrap();
+        let (a, b) = (HostKey::parse("a.example").unwrap(), HostKey::parse("b.example").unwrap());
+        h.set_active(&a).unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.remove_host(&b);
+        other.save().unwrap();
+        h.set_active(&b).unwrap();
+        h.save().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        assert_eq!(saved.active().unwrap(), Some(&a));
+        let said = SAID.lock().unwrap().join("\n");
+        assert!(said.contains("b.example") && said.contains("a.example"), "{said}");
+        // Bug this prevents: where the other gea left no active host it saves, the first host
+        // in the file made active, one nobody chose. None is, and it is said.
+        SAID.lock().unwrap().clear();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let c = HostKey::parse("c.example").unwrap();
+        h.add_host("https://c.example").unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        std::fs::write(&path, "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n")
+            .unwrap();
+        h.set_active(&c).unwrap();
+        h.save().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        assert_eq!(saved.active().unwrap(), None, "{:?}", std::fs::read_to_string(&path));
+        let said = SAID.lock().unwrap().join("\n");
+        assert!(said.contains("no host is active"), "{said}");
+    }
+
+    /// Bug this prevents: `auth switch --login bob` racing `auth logout --login bob` in another
+    /// gea, the merge keeping this run's `active_login = "bob"` with bob gone, so the host named
+    /// a login it does not have. The login the other gea left active stays, and it is said.
+    #[test]
+    fn a_merge_never_leaves_active_login_naming_a_login_that_is_gone() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+                     active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n\n\
+                     [[hosts.logins]]\nuser = \"bob\"\n";
+        std::fs::write(&path, start).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.remove_login(&key, "bob").unwrap();
+        other.save().unwrap();
+        h.select_login(&key, "bob").unwrap();
+        h.save().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        assert_eq!(saved.get(&key).unwrap().active_login.as_deref(), Some("me"));
+        let said = SAID.lock().unwrap().join("\n");
+        assert!(said.contains("bob") && said.contains("me"), "{said}");
+    }
+
+    /// Bug this prevents: a file that already broke a rule (one alias on two instances, two
+    /// entries at one address, each warned about or refused on its own) refusing every save
+    /// made while another gea saved too, forever. Only what the merge itself brings is refused.
+    #[test]
+    fn a_merge_refuses_only_what_it_brings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        for start in [
+            "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\nssh_host = \"forge\"\n\n\
+             [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\nssh_host = \"forge\"\n",
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"https://git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://git.lan\"\n",
+        ] {
+            std::fs::write(&path, start).unwrap();
+            let mut h = Hosts::load_at(&path).unwrap();
+            // Another gea adds a host meanwhile; this run adds another.
+            std::fs::write(
+                &path,
+                format!("{start}\n[[hosts]]\nname = \"c.example\"\nurl = \"https://c.example\"\n"),
+            )
+            .unwrap();
+            h.add_host("https://d.example").unwrap();
+            h.save().unwrap_or_else(|e| panic!("{e}\n{start}"));
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("c.example") && saved.contains("d.example"), "{saved}");
+        }
+    }
+
+    /// Bug this prevents: a `hosts.toml` another program left unreadable meanwhile overwritten
+    /// by a save, losing whatever it held. The save is refused, naming why the file does not
+    /// read, and the file is left as it is.
+    #[test]
+    fn a_save_leaves_a_file_that_no_longer_reads_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        std::fs::write(&path, "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n")
+            .unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let broken = "[[hosts]\nname = \"a.example\"\n";
+        std::fs::write(&path, broken).unwrap();
+        h.add_host("https://b.example").unwrap();
+        let e = h.save().expect_err("the file does not read").to_string();
+        assert!(e.contains(&path.display().to_string()) && e.contains("not valid TOML"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    /// Bug this prevents: a login's save refused for an alias another gea set meanwhile, leaving
+    /// the credential it just made on the server saved nowhere. One alias on two instances is a
+    /// state every lookup already refuses (an SSH remote through it names neither, and a load
+    /// warns), so a login's save goes through and says how to keep it on one. Two entries at one
+    /// address are not refused by a lookup (each is found by its own name), so that merge is
+    /// still refused, login or not.
+    #[test]
+    fn a_logins_save_goes_through_an_alias_another_gea_set_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\
+                     ssh_host = \"forge\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n";
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace(
+            "url = \"https://b.example\"",
+            "url = \"https://b.example\"\nssh_host = \"forge\"",
+        );
+        std::fs::write(&path, &theirs).unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.add_login(&a, "ada", None, Vec::new(), None).unwrap();
+        h.logged_in(&a, "ada");
+        h.save().expect("a login's save goes through");
+        let saved = Hosts::load_at(&path).unwrap();
+        assert!(saved.get(&a).unwrap().login("ada").is_some(), "the login is saved");
+        // What the save says afterwards, through the note the binary prints.
+        let said = saved.keeps_its_rules(&[], true).unwrap().join("\n");
+        assert!(
+            said.contains("forge") && said.contains("a.example") && said.contains("b.example"),
+            "{said}"
+        );
+        assert!(said.contains("gea config unset ssh_host --host"), "{said}");
+        // Any other save is still refused.
+        assert!(saved.keeps_its_rules(&[], false).is_err());
+
+        // Two at one address: each found by its own name, neither refused, so still refused.
+        let both = "[[hosts]]\nname = \"git.lan\"\nurl = \"https://git.lan\"\n\n\
+                    [[hosts]]\nname = \"box\"\nurl = \"https://git.lan\"\n";
+        let read = Hosts::read(&path, Some(both.to_owned())).unwrap();
+        assert_eq!(read.find("git.lan").unwrap().unwrap().name.as_str(), "git.lan");
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n";
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let theirs = start.replace("url = \"https://b.example\"", "url = \"https://a.example\"");
+        std::fs::write(&path, &theirs).unwrap();
+        h.move_to_https("https://a.example").unwrap();
+        h.add_login(&a, "ada", None, Vec::new(), None).unwrap();
+        h.logged_in(&a, "ada");
+        assert!(h.save().is_err(), "two at one address stays refused");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
+    /// it silently went to whichever was saved first. Setting it on a second instance is
+    /// refused, naming the first; a file that already has it so is warned about on load.
+    #[test]
+    fn one_ssh_host_names_one_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        h.add_host("https://a.example").unwrap();
+        h.add_host("https://b.example").unwrap();
+        let (a, b) = (HostKey::parse("a.example").unwrap(), HostKey::parse("b.example").unwrap());
+        h.instance_set(&a, InstanceKey::SshHost, "work-forge", dir.path()).unwrap();
+        let e = h.instance_set(&b, InstanceKey::SshHost, "Work-Forge", dir.path()).unwrap_err();
+        assert!(e.to_string().contains("a.example"), "{e}");
+        assert!(h.get(&b).unwrap().settings.ssh_host.is_none());
+        // Setting it again on the one it is set for is no duplicate.
+        h.instance_set(&a, InstanceKey::SshHost, "work-forge", dir.path()).unwrap();
+        // A port-less alias matches a remote on any port of its host, so one with a port
+        // overlaps it; two ports of one host do not overlap.
+        let e = h.instance_set(&b, InstanceKey::SshHost, "work-forge:2222", dir.path());
+        assert!(e.unwrap_err().to_string().contains("a.example"));
+        h.instance_set(&a, InstanceKey::SshHost, "work-forge:22", dir.path()).unwrap();
+        // Another saved instance's hostname is that one's, and no alias for this one…
+        let e = h.instance_set(&a, InstanceKey::SshHost, "b.example", dir.path()).unwrap_err();
+        assert!(e.to_string().contains("b.example"), "{e}");
+        // …unless the two share it (two ports, a root and a path): then the alias says which.
+        h.add_host("https://a.example:8443").unwrap();
+        let a2 = HostKey::parse("a.example:8443").unwrap();
+        h.instance_set(&a2, InstanceKey::SshHost, "a.example", dir.path()).unwrap();
+        h.instance_set(&b, InstanceKey::SshHost, "work-forge:2222", dir.path()).unwrap();
+
+        let text = "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\
+                    ssh_host = \"work-forge\"\n\n[[hosts]]\nname = \"b.example\"\n\
+                    url = \"https://b.example\"\nssh_host = \"work-forge:2222\"\n";
+        let loaded = load_text(&dir, text);
+        let said: Vec<String> = loaded.warnings().iter().map(|w| format!("{w:?}")).collect();
+        assert!(
+            said.iter().any(|w| w.contains("work-forge") && w.contains("b.example")),
+            "{said:?}"
+        );
+    }
+
     /// Bug this prevents: the new instance-settings fields changing how an existing file
     /// round-trips, so the first save after an upgrade rewrites every user's hosts.toml.
     #[test]
@@ -3033,6 +4135,109 @@ kind = "pat"
         assert!(e.is_err());
     }
 
+    /// Bug this prevents: any save (a login to another host, `auth switch`) deleting a
+    /// hand-edited setting gea could not read, and a top-level key a newer gea writes, though
+    /// neither was the command's to change. They stay as written, and are only ignored; setting
+    /// one again replaces it.
+    #[test]
+    fn what_gea_cannot_read_stays_in_the_file_through_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\ninsecure = \"yes\"\nca_file = 7\nssh_host = 2222\n\n\
+             [hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n",
+        );
+        let text = format!("future_setting = 1\n{text}");
+        let mut h = load_text(&dir, &text);
+        h.add_host("https://other.example").unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        for kept in [
+            "future_setting = 1",
+            "insecure = \"yes\"",
+            "ca_file = 7",
+            "ssh_host = 2222",
+            "x-bad = 2",
+            "x-ok = \"1\"",
+            "other.example",
+        ] {
+            assert!(saved.contains(kept), "{kept} lost:\n{saved}");
+        }
+        // Still ignored, and said, when read again.
+        let again = load_text(&dir, &saved);
+        let key = HostKey::parse("git.example.org").unwrap();
+        assert!(again.get(&key).unwrap().settings.insecure.is_verify());
+        assert!(!again.warnings().is_empty());
+        // Set again, the readable value replaces the one held.
+        let mut h = again;
+        h.instance_set(&key, InstanceKey::SshHost, "work-forge", dir.path()).unwrap();
+        h.instance_unset(&key, InstanceKey::CaFile).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("ssh_host = \"work-forge\"") && !saved.contains("2222"), "{saved}");
+        assert!(!saved.contains("ca_file"), "{saved}");
+        assert!(saved.contains("insecure = \"yes\""), "{saved}");
+    }
+
+    /// Bug this prevents: a client key gea could not read, kept in the file, paired with the
+    /// certificate set after it, which it does not belong to: setting `client_cert` takes the old
+    /// key with it, the held one as a readable one.
+    #[test]
+    fn a_new_certificate_takes_a_held_key_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = tls_fixtures().join("client.pem");
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            &format!(
+                "credential_store = \"file\"\nclient_cert = {:?}\nclient_key = 7\n",
+                cert.display().to_string()
+            ),
+        );
+        let mut h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(!saved.contains("client_key"), "{saved}");
+    }
+
+    /// Bug this prevents: setting one header deleting every other header gea could not read,
+    /// and no command removing one: only the one set is replaced, and `NAME:` removes it.
+    #[test]
+    fn an_unreadable_header_goes_only_when_it_is_set_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n\
+             authorization = \"x\"\n",
+        );
+        let mut h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "x-new: 1", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        for kept in ["x-bad = 2", "authorization = \"x\"", "x-new", "x-ok"] {
+            assert!(saved.contains(kept), "{kept} lost:\n{saved}");
+        }
+        let mut h = load_text(&dir, &saved);
+        h.instance_set(&key, InstanceKey::Headers, "Authorization:", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "x-bad: 3", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(!saved.contains("authorization"), "{saved}");
+        assert!(saved.contains("x-bad = \"3\""), "{saved}");
+        // A value that ends in `:` is a value, not the removal `NAME:` is.
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\nx-bad = 2\n",
+        );
+        let mut h = load_text(&dir, &text);
+        h.instance_set(&key, InstanceKey::Headers, "x-bad: a:", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("x-bad = \"a:\""), "{saved}");
+    }
+
     /// Bug this prevents: one hand-edited setting (`insecure = "yes"`, a number for a path)
     /// making hosts.toml unloadable, so no command runs, `gea config unset` included.
     #[test]
@@ -3133,9 +4338,9 @@ kind = "pat"
                     ErrorKind::Warning { fix: WarningFix::SetCertFirst { .. }, .. } => {
                         Some("cert first".to_owned())
                     }
-                    ErrorKind::Warning { fix: WarningFix::NotConfigurable { header }, .. } => {
-                        Some(format!("not configurable {header}"))
-                    }
+                    ErrorKind::Warning {
+                        fix: WarningFix::NotConfigurable { header, .. }, ..
+                    } => Some(format!("not configurable {header}")),
                     _ => None,
                 })
                 .collect()
@@ -3196,6 +4401,68 @@ kind = "pat"
             ["not configurable authorization", "not configurable x ok", "again headers"]
         );
         builds(&h).unwrap();
+    }
+
+    /// Bug this prevents: the remedy for a header whose name holds a `:` (`config set headers
+    /// x:y:`, as the warning says) read as the header `x` set to `y:`, adding one and removing
+    /// nothing. A value ending in `:` removes everything before that last `:`.
+    #[test]
+    fn a_held_header_with_a_colon_in_its_name_is_removed_as_the_remedy_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\n\"x:y\" = \"v\"\n",
+        );
+        let mut h = load_text(&dir, &text);
+        h.instance_set(&key, InstanceKey::Headers, "x:y:", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(!saved.contains("x:y") && !saved.contains("[hosts.headers]"), "{saved}");
+    }
+
+    /// Bug this prevents: `config set headers` with a value gea refuses taking the header it
+    /// held (one it could not read) out with it, so a later save in the run dropped that header
+    /// though nothing was set. The value is checked before anything held is let go.
+    #[test]
+    fn a_refused_header_leaves_the_held_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\nauthorization = \"t\"\n",
+        );
+        let mut h = load_text(&dir, &text);
+        let refused = h.instance_set(&key, InstanceKey::Headers, "Authorization: u", dir.path());
+        assert!(refused.is_err(), "a header gea sets itself");
+        // Nor one ending in `:` that is a value all the same, not a removal.
+        let refused = h.instance_set(&key, InstanceKey::Headers, "Authorization: u:", dir.path());
+        assert!(refused.is_err(), "a header gea sets itself");
+        h.instance_set(&key, InstanceKey::Insecure, "true", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("authorization"), "{saved}");
+    }
+
+    /// Bug this prevents: this run removing a host's last header (its `[hosts.headers]` left
+    /// empty, so not written) while another gea added another header there, and the merge
+    /// dropping the whole table, the other's header with it. What the other added stays.
+    #[test]
+    fn a_header_another_gea_added_to_a_table_this_run_emptied_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let with = |headers: &str| {
+            V026.replace(
+                "credential_store = \"file\"\n",
+                &format!("credential_store = \"file\"\n\n[hosts.headers]\n{headers}"),
+            )
+        };
+        let mut h = load_text(&dir, &with("x-a = \"1\"\n"));
+        std::fs::write(dir.path().join(HOSTS_FILE), with("x-a = \"1\"\nx-b = \"2\"\n")).unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "x-a:", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("x-b") && !saved.contains("x-a"), "{saved}");
     }
 
     #[test]

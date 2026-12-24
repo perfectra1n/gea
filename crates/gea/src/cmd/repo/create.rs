@@ -311,7 +311,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         // A template's repository takes the template's format, which only the server knows.
         let target = match &args.from_template {
             Some(template) => {
-                let template = template_slug(rt, &api, template).await?;
+                let template = template_slug(rt, globals, &api, template).await?;
                 api.repo().get(&template.owner, &template.name).await?.object_format_name
             }
             None => args.object_format.clone().unwrap_or_else(|| local.clone()),
@@ -324,13 +324,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         same_object_format(source, local, &target, &advice)?;
     }
     let mut who = Me::default();
-    let slug = name_for(rt, &api, args, &mut who).await?;
+    let slug = name_for(rt, globals, &api, args, &mut who).await?;
     // Before the repository exists, so a mistyped team creates nothing.
     let team = match &args.team {
         Some(name) => Some(team_for(&api, &slug, name, &mut who).await?),
         None => None,
     };
-    let mut repo = create(rt, &api, args, &slug, &mut who, source_format).await?;
+    let mut repo = create(rt, globals, &api, args, &slug, &mut who, source_format).await?;
 
     // The repository exists from here on. The steps below are independent of each other, so a
     // failure in one does not stop the rest; what failed is reported at the end, with the
@@ -426,6 +426,7 @@ async fn team_for(api: &Api, slug: &RepoSlug, name: &str, who: &mut Me) -> Resul
 /// The one API call, and the interaction that has to happen before it.
 async fn create(
     rt: &Runtime,
+    globals: &GlobalOpts,
     api: &Api,
     args: &Args,
     slug: &RepoSlug,
@@ -453,7 +454,7 @@ async fn create(
     }
 
     if let Some(template) = &args.from_template {
-        let template = template_slug(rt, api, template).await?;
+        let template = template_slug(rt, globals, api, template).await?;
         let mut body = GenerateRepoOption {
             name: slug.name.clone(),
             owner: slug.owner.clone(),
@@ -480,11 +481,17 @@ async fn create(
 ///
 /// `owner/name`, or a URL of a repository on this instance, whose credentials are dropped; a
 /// bare name says nothing about whose template it is, so it is refused.
-async fn template_slug(rt: &Runtime, api: &Api, template: &RepoArg) -> Result<RepoSlug> {
+async fn template_slug(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    template: &RepoArg,
+) -> Result<RepoSlug> {
     if template.owner().is_none() {
         return Err(usage(format!("--from-template wants owner/name, not {template}")));
     }
-    template.complete(rt.host(), api, DefaultOwner::Me).await
+    // A template named without its host is on this runtime's, which must be no guess.
+    template.complete(rt.certain_host(globals, template.host())?, api, DefaultOwner::Me).await
 }
 
 /// Create from scratch. The owner decides the endpoint: `POST /user/repos` for your own account,
@@ -562,9 +569,18 @@ pub(crate) fn visibility(rt: &Runtime, public: bool, private: bool) -> Result<bo
 
 /// The repository to create: the argument, the `--source` directory's name, or a prompt. A bare
 /// name is in your account.
-async fn name_for(rt: &Runtime, api: &Api, args: &Args, who: &mut Me) -> Result<RepoSlug> {
+async fn name_for(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &Args,
+    who: &mut Me,
+) -> Result<RepoSlug> {
     let typed = match (&args.name, &args.source) {
-        (Some(arg), _) => return slug_for(rt.host(), api, arg, who).await,
+        // Named without its host, it is made on this runtime's, which must be no guess.
+        (Some(arg), _) => {
+            return slug_for(rt.certain_host(globals, arg.host())?, api, arg, who).await;
+        }
         // `--source .` is the common shape, and `.` has no useful basename, so the *canonical*
         // path is what gets read. Without this the repository would be called ".".
         (None, Some(source)) => match absolute(source).file_name().and_then(|s| s.to_str()) {
@@ -582,7 +598,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args, who: &mut Me) -> Result<
             )?
         }
     };
-    slug_for(rt.host(), api, &bare_name(&typed)?, who).await
+    slug_for(rt.certain_host(globals, None)?, api, &bare_name(&typed)?, who).await
 }
 
 /// A name from `--source`'s directory or the prompt: `owner/name`, or a bare name in your

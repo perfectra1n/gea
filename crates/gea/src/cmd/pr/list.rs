@@ -22,7 +22,6 @@ use clap::Args as ClapArgs;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::Result;
-use gitea_core::context::RepoSource;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_model::PullRequest;
@@ -152,7 +151,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let api = support::api(rt);
     let ctx = rt.repo(globals)?;
     if args.local {
-        local_needs_the_checkout(&ctx.source)?;
+        local_needs_the_checkout(rt, ctx).await?;
     }
     let slug = ctx.slug.clone();
 
@@ -199,16 +198,21 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 }
 
 /// `--local` matches this clone's branches against the repository's pull requests, so the
-/// repository must be the one the checkout resolves: one named by `$GEA_REPO` (or an alias of
-/// it) can be any repository, whose pull requests these branches say nothing about. `-R` is
-/// refused before the runtime, by [`Args::check`].
-fn local_needs_the_checkout(source: &RepoSource) -> Result<()> {
-    if support::resolve::from_checkout(source) {
+/// repository must be one this is a checkout of ([`support::resolve::checkout_is_of`]): one
+/// named by `$GEA_REPO` (or an alias of it) can be any repository, whose pull requests these
+/// branches say nothing about, unless it is this checkout's. `-R` is refused before the
+/// runtime, by [`Args::check`].
+async fn local_needs_the_checkout(
+    rt: &Runtime,
+    ctx: &gitea_core::context::RepoContext,
+) -> Result<()> {
+    if support::resolve::checkout_is_of(rt, ctx).await? {
         return Ok(());
     }
     Err(support::usage(format!(
-        "--local lists this clone's branches, but the repository came from {source}, not this \
-         checkout; unset it, or drop --local"
+        "--local lists this clone's branches, but the repository came from {}, not this \
+         checkout; unset it, or drop --local",
+        ctx.source
     )))
 }
 
@@ -367,6 +371,26 @@ pub(crate) fn table(prs: &[PullRequest], term: &Term) -> String {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: `GEA_REPO=other/repo gea pr list --local` matching this clone's
+    /// branches against another repository's pull requests. A repository the variable names that
+    /// this is no checkout of is refused, exit 2, naming the variable under whichever of its
+    /// names was set.
+    #[test]
+    fn local_refuses_another_repository_the_environment_names() {
+        for var in ["GEA_REPO", "GITEA_CLI_REPO"] {
+            crate::env::testing::set(&[(var, "other/repo")]);
+            let result = crate::cmd::support::testing::run_argv(
+                &["pr", "list", "--local"],
+                std::sync::Arc::new(crate::cmd::support::testing::transport()),
+                crate::cmd::support::testing::checkout,
+            );
+            crate::env::testing::clear();
+            let e = result.expect_err("another repository's");
+            assert_eq!(e.exit_code(), 2, "{var}: {e}");
+            assert!(e.to_string().contains(var), "{var}: {e}");
+        }
+    }
+
     /// Bug this prevents: `pr list --web --sort oldest --no-assignee` opening the default page
     /// as if it were the answer. Gitea's pull request page reads `sort` and `assignee=(none)`,
     /// so both are carried; it has no draft filter, so `--draft` with `--web` is refused.
@@ -405,23 +429,6 @@ mod tests {
         assert!(help.contains("newest first"), "{help}");
     }
 
-    /// Bug this prevents: `GEA_REPO=other/repo gea pr list --local` matching this clone's
-    /// branches against another repository's pull requests. Only a repository the checkout
-    /// resolved is used; the variable, under any of its names, is refused and named.
-    #[test]
-    fn local_refuses_a_repository_the_checkout_did_not_resolve() {
-        for var in ["GEA_REPO", "GITEA_CLI_REPO"] {
-            let e = local_needs_the_checkout(&RepoSource::Env { var: var.to_owned() })
-                .expect_err("not this checkout's");
-            assert_eq!(e.exit_code(), 2);
-            assert!(e.to_string().contains(var), "{e}");
-        }
-        assert!(local_needs_the_checkout(&RepoSource::Flag).is_err());
-        let remote = RepoSource::Remote { remote: "origin".to_owned(), score: 3 };
-        assert!(local_needs_the_checkout(&remote).is_ok());
-        let pinned = RepoSource::GitConfig { remote: "origin".to_owned(), value: "o/r".to_owned() };
-        assert!(local_needs_the_checkout(&pinned).is_ok());
-    }
     use gitea_core::types::ids::IssueIndex;
     use gitea_model::{PrBranchInfo, StateType, User};
 
