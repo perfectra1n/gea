@@ -1913,6 +1913,10 @@ fn a_pin_set_outside_the_checkout_is_said_to_still_apply() {
         .expect("runs");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("remote.upstream.gea-resolved"), "{said}");
+    // Where it is set, as git says: its scope, its file, and the command for that scope.
+    let file = dir.path().join("gitconfig");
+    assert!(said.contains(&file.display().to_string()), "{said}");
+    assert!(said.contains("git config --global --unset remote.upstream.gea-resolved"), "{said}");
 }
 
 /// Bug this prevents: `auth status` with `GEA_USER` naming no login on several hosts saying

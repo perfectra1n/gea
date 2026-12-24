@@ -172,20 +172,69 @@ fn pin(git: &dyn gitea_core::context::GitCtx, remote: &str, value: &str) -> Resu
             git.config_unset_local(&key)?;
         }
     }
-    // A pin set outside the checkout (the global or system git config) is no `--local` unset's
-    // to clear, and still wins where its remote ranks higher: said, naming it.
-    for (key, _) in git.config_get_regexp(&pins)? {
-        if key != mine {
-            // A remote's name is the checkout's to choose: shown defanged.
-            let key = crate::output::table::defang_line(&key);
+    // A pin set outside the checkout (the global or system git config, an included file) is no
+    // `--local` unset's to clear, and still wins where its remote ranks higher: said, naming
+    // where git reads it from and how to clear it there.
+    let left: Vec<String> =
+        git.config_get_regexp(&pins)?.into_iter().map(|(k, _)| k).filter(|k| *k != mine).collect();
+    if !left.is_empty() {
+        let found = where_set(git, &pins);
+        for key in &left {
+            let at = found.iter().find(|(k, ..)| k == key);
+            // A remote's name and a config file's path are the user's: shown defanged.
+            let shown = crate::output::table::defang_line(key);
+            // In the scope's own file, `--<scope> --unset` clears it; in a file that file
+            // includes, only an edit does.
+            let in_its_own_file = |scope: &str| {
+                git.try_run(&["config", &format!("--{scope}"), "--no-includes", "--get", key])
+                    .is_ok_and(|out| out.ok)
+            };
+            let remedy = match at {
+                Some((_, scope, file)) => match scope.as_str() {
+                    "global" | "system" | "worktree" if in_its_own_file(scope) => format!(
+                        "set in {} ({scope}); unset it with `git config --{scope} --unset {shown}`",
+                        crate::output::table::defang_line(file)
+                    ),
+                    _ => format!(
+                        "set in {} ({scope} config, by an include); edit it there",
+                        crate::output::table::defang_line(file)
+                    ),
+                },
+                None => "unset it where it is set".to_owned(),
+            };
             crate::cmd::support::warn(&format!(
-                "warning: {key} is set outside this checkout's own git config, where `repo \
-                 set-default` cannot clear it, and still applies to its remote; unset it there \
-                 (`git config --global --unset {key}`)"
+                "warning: {shown} is set outside this checkout's own git config, where `repo \
+                 set-default` cannot clear it, and still applies to its remote: {remedy}"
             ));
         }
     }
     Ok(())
+}
+
+/// Where git reads each key matching `pattern` from: `(key, scope, file)`, from `git config
+/// --show-scope --show-origin --get-regexp` (git 2.26 or later; empty where git cannot say).
+fn where_set(
+    git: &dyn gitea_core::context::GitCtx,
+    pattern: &str,
+) -> Vec<(String, String, String)> {
+    let Ok(out) =
+        git.try_run(&["config", "--show-scope", "--show-origin", "--get-regexp", pattern])
+    else {
+        return Vec::new();
+    };
+    if !out.ok {
+        return Vec::new();
+    }
+    out.stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (scope, origin, rest) = (fields.next()?, fields.next()?, fields.next()?);
+            let key = rest.split_once(' ').map_or(rest, |(k, _)| k);
+            let file = origin.strip_prefix("file:").unwrap_or(origin);
+            Some((key.to_owned(), scope.to_owned(), file.to_owned()))
+        })
+        .collect()
 }
 
 /// Every remote, with the repository its URL names, best-scoring first.
