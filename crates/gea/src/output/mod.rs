@@ -479,10 +479,39 @@ static TYPED: std::sync::OnceLock<Typed> = std::sync::OnceLock::new();
 /// environment) in everything this process writes to standard error, in every spelling a message
 /// gives them. Each message masks what it quotes; this has what no message can tell, the value as
 /// it was typed. The first call wins.
-pub fn hide_typed<S: AsRef<str>>(values: impl IntoIterator<Item = S>) {
-    let typed = Typed::of(values);
+///
+/// # Errors
+///
+/// [`MaskingUnavailable`] when what was typed could not be made ready to look for: gea then
+/// refuses to run, as it could not keep a password out of what it prints. Nothing is hidden.
+pub fn hide_typed<S: AsRef<str>>(
+    values: impl IntoIterator<Item = S>,
+) -> Result<(), MaskingUnavailable> {
+    install(Typed::of(values))
+}
+
+fn install(typed: Typed) -> Result<(), MaskingUnavailable> {
+    if typed.is_broken() {
+        return Err(MaskingUnavailable);
+    }
     if !typed.is_empty() {
         let _ = TYPED.set(typed);
+    }
+    Ok(())
+}
+
+/// What was typed could not be made ready to look for in what gea prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskingUnavailable;
+
+impl std::fmt::Display for MaskingUnavailable {
+    /// Names no value: the one thing it is about is what it cannot keep out of a message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "error: gea could not prepare to mask the passwords on its command line and in its \
+             environment, so it ran nothing; take the credentials out of the addresses typed, \
+             and give them with --token or a saved login",
+        )
     }
 }
 
@@ -624,11 +653,20 @@ fn raw_stderr() -> io::Stderr {
 pub fn styled_stderr() -> anstream::AutoStream<Box<dyn Write>> {
     let choice = anstream::AutoStream::choice(&io::stderr());
     #[cfg(windows)]
-    let choice = match STDERR_SHOWS_ESCAPES.load(std::sync::atomic::Ordering::Relaxed) {
-        true => choice,
-        false => anstream::ColorChoice::Never,
-    };
+    let choice =
+        console_choice(choice, STDERR_SHOWS_ESCAPES.load(std::sync::atomic::Ordering::Relaxed));
     anstream::AutoStream::new(stderr(), choice)
+}
+
+/// The colours to write to a Windows console that shows ANSI escapes or not (`vt`): what
+/// anstream chose, but no colours for its terminal when the console cannot show them. Colours
+/// asked for whatever the terminal (`CLICOLOR_FORCE`, `AlwaysAnsi`) are written as asked.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn console_choice(choice: anstream::ColorChoice, vt: bool) -> anstream::ColorChoice {
+    match choice {
+        anstream::ColorChoice::Always if !vt => anstream::ColorChoice::Never,
+        choice => choice,
+    }
 }
 
 /// Whether the console stderr writes to shows ANSI escapes: on Windows, whether `main` could put
@@ -1865,6 +1903,27 @@ mod tests {
         drop(out);
         let said = String::from_utf8(counted.0.borrow().1.clone()).unwrap();
         assert_eq!(said, "a <redacted> b\nnext\n");
+    }
+
+    /// **Security.** Bug this prevents: masking that could not be made ready leaving gea to run
+    /// and print what it could not mask. It refuses, saying so without naming what was typed.
+    #[test]
+    fn masking_that_cannot_be_made_ready_refuses_to_run() {
+        let broken = Typed::unbuildable(["https://u:s3cr3tpass@h.example/o/r"]);
+        let refused = install(broken).unwrap_err();
+        assert!(!refused.to_string().contains("s3cr3t"), "{refused}");
+        assert!(TYPED.get().is_none());
+    }
+
+    /// Bug this prevents: colours asked for whatever the terminal (`CLICOLOR_FORCE`) dropped on
+    /// a Windows console with no VT mode, rather than only the colours anstream chose for it.
+    #[test]
+    fn only_colours_for_a_console_are_dropped_where_it_cannot_show_them() {
+        use anstream::ColorChoice as C;
+        assert_eq!(console_choice(C::Always, false), C::Never);
+        assert_eq!(console_choice(C::AlwaysAnsi, false), C::AlwaysAnsi);
+        assert_eq!(console_choice(C::Always, true), C::Always);
+        assert_eq!(console_choice(C::Never, true), C::Never);
     }
 
     /// Bug this prevents: a long line cut where a password stood, so neither half was masked.

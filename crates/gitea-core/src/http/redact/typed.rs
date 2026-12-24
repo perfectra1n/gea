@@ -35,6 +35,19 @@ pub struct Typed {
 struct Matcher {
     automaton: Option<aho_corasick::AhoCorasick>,
     needles: Vec<Needle>,
+    /// The longest needle's length.
+    longest: usize,
+    /// Whether a needle holds a newline.
+    spans_lines: bool,
+    /// The automaton could not be built: everything is masked, and gea refuses to start.
+    broken: bool,
+}
+
+/// What builds a matcher's automaton: aho-corasick, or in a test one that fails.
+type Build = fn(&[Needle]) -> Option<aho_corasick::AhoCorasick>;
+
+fn build(needles: &[Needle]) -> Option<aho_corasick::AhoCorasick> {
+    aho_corasick::AhoCorasick::new(needles.iter().map(|n| &n.text)).ok()
 }
 
 /// One spelling looked for, and how much of each end of it is kept: `:pw@` keeps its `:` and
@@ -53,11 +66,18 @@ impl Needle {
 }
 
 impl Matcher {
-    fn of(needles: Vec<Needle>) -> Self {
-        let automaton = (!needles.is_empty())
-            .then(|| aho_corasick::AhoCorasick::new(needles.iter().map(|n| &n.text)).ok())
-            .flatten();
-        Self { automaton, needles }
+    fn of(needles: Vec<Needle>, build: Build) -> Self {
+        // A needle found inside the mask itself would mask a mask.
+        let needles: Vec<Needle> =
+            needles.into_iter().filter(|n| !contains(MASK.as_bytes(), &n.text)).collect();
+        let longest = needles.iter().map(|n| n.text.len()).max().unwrap_or(0);
+        let spans_lines = needles.iter().any(|n| n.text.contains(&b'\n'));
+        if needles.is_empty() {
+            return Self { needles, ..Self::default() };
+        }
+        let automaton = build(&needles);
+        let broken = automaton.is_none();
+        Self { automaton, needles, longest, spans_lines, broken }
     }
 
     /// `text` with every needle masked where it does not stand inside a longer word, or `None`
@@ -65,11 +85,20 @@ impl Matcher {
     /// stands inside a word hides no other; of those that stand alone, the leftmost and then the
     /// longest is masked.
     fn masked(&self, text: &[u8]) -> Option<Vec<u8>> {
+        // Fail closed: what could not be looked for is masked whole.
+        if self.broken {
+            return (!text.is_empty()).then(|| MASK.as_bytes().to_vec());
+        }
         let automaton = self.automaton.as_ref()?;
+        // What is already masked is no text to mask again.
+        let masks: Vec<std::ops::Range<usize>> = find_all(text, MASK.as_bytes());
         let mut alone: Vec<(usize, usize, &Needle)> = Vec::new();
         for found in automaton.find_overlapping_iter(text) {
             let needle = &self.needles[found.pattern().as_usize()];
             let (at, end) = (found.start(), found.end());
+            if masks.iter().any(|m| at < m.end && m.start < end) {
+                continue;
+            }
             if stands_alone(text, at, end, needle) {
                 alone.push((at, end, needle));
             }
@@ -110,7 +139,7 @@ impl Matcher {
     }
 
     fn longest(&self) -> usize {
-        self.needles.iter().map(|n| n.text.len()).max().unwrap_or(0)
+        self.longest
     }
 
     /// Where `held` may be cut at or before `cut` with no match that [`Matcher::masked`] masks
@@ -147,29 +176,97 @@ impl Matcher {
     }
 }
 
-/// Where a `%XX` escape or a terminal's escape sequence (`ESC [ … m`) that `cut` falls inside
-/// starts, or `cut`.
-fn escape_start(held: &[u8], cut: usize) -> usize {
-    let before = &held[..cut];
-    if before.ends_with(b"%") {
-        return cut - 1;
-    }
-    if let [.., b'%', hex] = before
-        && hex.is_ascii_hexdigit()
-    {
-        return cut - 2;
-    }
-    let from = cut.saturating_sub(32);
-    if let Some(esc) = before[from..].iter().rposition(|&b| b == 0x1b) {
-        let esc = from + esc;
-        let inside = &held[esc + 1..cut];
-        let open = inside.is_empty()
-            || (inside[0] == b'[' && inside[1..].iter().all(|b| b.is_ascii_digit() || *b == b';'));
-        if open {
-            return esc;
+/// The longest escape [`escape_at`] reads.
+const LONGEST_ESCAPE: usize = 32;
+
+/// The escape gea's output writes that starts at `text[i]`, its longest reading: a `%XX`
+/// percent escape, or one encoded again and again (`%25XX`, `%2525XX`); a backslash escape (`\`
+/// and a letter, `\xXX`, `\uXXXX`, `\u{…}`); a caret (`^A`, `^?`); a colour (`ESC [ … m`). One
+/// cut short by the end of `text` reaches its end. The one grammar of escapes: a word ends
+/// before one ([`ends_a_word`]), and no cut falls inside one ([`escape_start`]).
+fn escape_at(text: &[u8], i: usize) -> Option<std::ops::Range<usize>> {
+    let rest = &text[i..];
+    let hex = |b: &u8| b.is_ascii_hexdigit();
+    let end = |len: usize| Some(i..(i + len).min(text.len()));
+    match *rest.first()? {
+        b'%' => {
+            let mut len = 1;
+            while let Some(pair) = rest.get(len..len + 2) {
+                if !pair.iter().all(hex) {
+                    break;
+                }
+                len += 2;
+                // Only a `%` encoded again (`25`) goes on to another pair.
+                if pair != b"25" {
+                    break;
+                }
+            }
+            (len > 1 || rest.len() < 3).then(|| i..i + len.max(rest.len().min(3)))
         }
+        b'\\' => match rest.get(1) {
+            None => end(1),
+            Some(b'x') => rest[2..].iter().take(2).all(hex).then(|| i..(i + 4).min(text.len())),
+            Some(b'u') if rest.get(2) == Some(&b'{') => {
+                let close = rest[3..].iter().take(9).position(|&b| b == b'}');
+                match close {
+                    Some(at) if rest[3..3 + at].iter().all(hex) => end(3 + at + 1),
+                    None if rest[3..].iter().take(9).all(hex) && rest.len() < 12 => end(rest.len()),
+                    _ => None,
+                }
+            }
+            Some(b'u') => rest[2..].iter().take(4).all(hex).then(|| i..(i + 6).min(text.len())),
+            Some(c) if c.is_ascii_alphanumeric() => end(2),
+            _ => None,
+        },
+        b'^' => match rest.get(1) {
+            None => end(1),
+            Some(b'@'..=b'_' | b'?') => end(2),
+            _ => None,
+        },
+        0x1b => {
+            let params = rest
+                .get(2..)
+                .map_or(0, |p| p.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count());
+            match (rest.get(1), rest.get(2 + params)) {
+                (None, _) | (Some(b'['), None) => end(rest.len()),
+                (Some(b'['), Some(b'm')) => end(2 + params + 1),
+                _ => None,
+            }
+        }
+        _ => None,
     }
-    cut
+}
+
+/// Whether an escape that starts at `start` can end at `end`: for a percent escape, after any of
+/// its pairs (`%25` is a `%` of its own, and the start of `%253A`).
+fn escape_ends(text: &[u8], start: usize, end: usize) -> bool {
+    let Some(longest) = escape_at(text, start) else { return false };
+    if text[start] != b'%' {
+        return longest.end == end;
+    }
+    end > start + 1 && end <= longest.end && (end - start - 1).is_multiple_of(2)
+}
+
+/// Where an escape that `cut` falls inside starts ([`escape_at`]), or `cut`.
+fn escape_start(held: &[u8], cut: usize) -> usize {
+    let from = cut.saturating_sub(LONGEST_ESCAPE);
+    (from..cut).find(|&start| escape_at(held, start).is_some_and(|r| r.end > cut)).unwrap_or(cut)
+}
+
+/// Whether `needle` occurs in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Every place `needle` occurs in `hay`.
+fn find_all(hay: &[u8], needle: &[u8]) -> Vec<std::ops::Range<usize>> {
+    if hay.len() < needle.len() {
+        return Vec::new();
+    }
+    (0..=hay.len() - needle.len())
+        .filter(|&at| &hay[at..at + needle.len()] == needle)
+        .map(|at| at..at + needle.len())
+        .collect()
 }
 
 /// Whether the match of `needle` at `at..end` in `text` stands alone, as [`Matcher::masked`]
@@ -178,7 +275,7 @@ fn stands_alone(text: &[u8], at: usize, end: usize, needle: &Needle) -> bool {
     let delimited = needle.keep_before > 0;
     let starts_word = !delimited && needle.text.first().is_some_and(|&b| in_a_word(b));
     let ends_word = !delimited && needle.text.last().is_some_and(|&b| in_a_word(b));
-    (!starts_word || ends_a_word(&text[..at]))
+    (!starts_word || ends_a_word(text, at))
         && (!ends_word || starts_after_a_word(&text[end..]) || text[end..].starts_with(b"\x1b["))
 }
 
@@ -254,6 +351,18 @@ impl Typed {
     /// leading `key=` or `--flag=`, with no space anywhere in it. Nothing else in a sentence is
     /// read for a password, and a password with a space in it is one only after a `//`.
     pub fn of<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Self {
+        Self::of_with(values, build)
+    }
+
+    /// [`Typed::of`] as it is when its automata cannot be built: broken, for a test of what
+    /// refuses to run then.
+    #[doc(hidden)]
+    pub fn unbuildable<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Self {
+        Self::of_with(values, |_| None)
+    }
+
+    /// [`Typed::of`] with the automata built by `build`.
+    fn of_with<S: AsRef<str>>(values: impl IntoIterator<Item = S>, build: Build) -> Self {
         let mut found = Found::default();
         for value in values {
             let value = value.as_ref();
@@ -316,11 +425,17 @@ impl Typed {
             }
         }
         stderr.add(kept_pieces.into_iter().map(Needle::whole));
-        Self { stdout: Matcher::of(stdout.kept), stderr: Matcher::of(stderr.kept) }
+        Self { stdout: Matcher::of(stdout.kept, build), stderr: Matcher::of(stderr.kept, build) }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.stderr.is_empty() && self.stdout.is_empty()
+        !self.is_broken() && self.stderr.is_empty() && self.stdout.is_empty()
+    }
+
+    /// Whether what was collected could not be made ready to look for: then everything is
+    /// masked, and gea refuses to run rather than print what it cannot mask.
+    pub fn is_broken(&self) -> bool {
+        self.stdout.broken || self.stderr.broken
     }
 
     /// `text` with every spelling of a credential masked, and every long piece of a password:
@@ -354,7 +469,7 @@ impl Typed {
     /// Whether a credential standard error (`stderr`) or output looks for holds a newline, so a
     /// writer passing on whole lines must keep back what could be the start of one.
     pub fn spans_lines(&self, stderr: bool) -> bool {
-        self.matcher(stderr).needles.iter().any(|n| n.text.contains(&b'\n'))
+        self.matcher(stderr).spans_lines
     }
 
     /// Whether anything is masked on standard output.
@@ -432,45 +547,14 @@ fn in_a_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// Whether what `before` ends with leaves a word starting after it: nothing, no letter or digit,
-/// a `%XX` escape or a terminal's escape sequence (`ESC [ … m`).
-fn ends_a_word(before: &[u8]) -> bool {
-    let Some(&last) = before.last() else { return true };
+/// Whether a word starts at `text[at]`: nothing before it, no letter or digit, or an escape
+/// gea's output writes ([`escape_at`]) that ends there.
+fn ends_a_word(text: &[u8], at: usize) -> bool {
+    let Some(&last) = text[..at].last() else { return true };
     if !in_a_word(last) {
         return true;
     }
-    // A `%XX` escape, or one encoded again (`%25XX`).
-    if let [.., b'%', hi, lo] | [.., b'%', b'2', b'5', hi, lo] = before
-        && hi.is_ascii_hexdigit()
-        && lo.is_ascii_hexdigit()
-    {
-        return true;
-    }
-    // A backslash escape: `\n`, `\t`, `\r`, `\0`, `\xXX`, `\uXXXX` (JSON's).
-    if let [.., b'\\', b'n' | b't' | b'r' | b'0'] = before {
-        return true;
-    }
-    if let [.., b'\\', b'x', hi, lo] = before
-        && hi.is_ascii_hexdigit()
-        && lo.is_ascii_hexdigit()
-    {
-        return true;
-    }
-    if let [.., b'\\', b'u', a, b, c, d] = before
-        && [a, b, c, d].iter().all(|h| h.is_ascii_hexdigit())
-    {
-        return true;
-    }
-    if last == b'm' {
-        let params = before[..before.len() - 1]
-            .iter()
-            .rev()
-            .take_while(|b| b.is_ascii_digit() || **b == b';')
-            .count();
-        let lead = before.len() - 1 - params;
-        return before[..lead].ends_with(b"\x1b[");
-    }
-    false
+    (at.saturating_sub(LONGEST_ESCAPE)..at).any(|start| escape_ends(text, start, at))
 }
 
 /// Whether what `after` starts with leaves a word ending before it.
@@ -941,30 +1025,66 @@ const RUST: Escape = quoted;
 /// A JSON report or document (serde_json: a control character as `\u0001`, nothing beyond
 /// ASCII escaped).
 const JSON: Escape = json;
-/// A command to paste, in single quotes.
-const SHELL: Escape = |s| s.replace('\'', r"'\''");
-/// The defanging every message, cell and prompt goes through ([`crate::text`]): a control
-/// character in caret form (`^A`, `^[`, `^?`), with a name's set and with prose's.
+/// A command to paste ([`crate::dry_run::shell_word`]), without the quotes around the word.
+const SHELL: Escape = |s| unwrapped(crate::dry_run::shell_word(s), '\'');
+/// The defanging every cell, message and view goes through ([`crate::text`]): a control
+/// character in caret form (`^A`, `^[`, `^?`), the rest as `\u{…}`.
+const LINE: Escape = crate::text::defang_line;
+const PROSE_LINE: Escape = crate::text::defang_prose_line;
+const BLOCK: Escape = crate::text::defang_block;
+/// A name a message quotes ([`crate::text::defang_quoted`]), without its quotes.
+const QUOTED: Escape = |s| unwrapped(crate::text::defang_quoted(s), '"');
+const QUOTED_PROSE: Escape = |s| unwrapped(crate::text::defang_quoted_prose(s), '"');
+/// What every human view is written through last ([`crate::text::inert`]).
+const INERT: Escape = |s| crate::text::inert(s).into_owned();
+/// A printed command's and the error renderer's defanging.
 const NAME: Escape = |s| crate::text::escape_unprintable(s).into_owned();
 const PROSE: Escape = |s| crate::text::escape_unprintable_text(s).into_owned();
 
-/// The escapings output applies, in the orders it composes them, innermost first: a value as
-/// it is; quoted by a message, by a JSON report, by a command to paste; defanged; and those a
-/// JSON error report wraps a message in (a quoted value, a defanged one, a command), a JSON
-/// string inside a JSON document, a command a message quotes, and a quoted value quoted again.
-/// Nothing else stacks in gea's output, so nothing else is spelled.
+/// `s` without the `quote` around it, when it has them.
+fn unwrapped(s: String, quote: char) -> String {
+    match s.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote)) {
+        Some(inner) => inner.to_owned(),
+        None => s,
+    }
+}
+
+/// The escapings gea's output applies, as the very functions it applies them with, in the
+/// orders it composes them, innermost first: each alone; a quoted value defanged
+/// (`defang_line(&format!("{:?}", …))`, the renderer's `escape_unprintable(&format!("{:?}", …))`);
+/// a printed command (`shell_word`, then defanged); what a JSON error report or document wraps
+/// (a quoted, defanged or pasted value, a command, a JSON string); what `inert` sees after a
+/// view defanged it; a command a message quotes; a quoted value quoted again. Nothing else
+/// stacks, so nothing else is spelled.
 const CHAINS: &[&[Escape]] = &[
     &[],
     &[RUST],
     &[JSON],
     &[SHELL],
+    &[LINE],
+    &[PROSE_LINE],
+    &[BLOCK],
+    &[QUOTED],
+    &[QUOTED_PROSE],
+    &[INERT],
     &[NAME],
     &[PROSE],
+    &[RUST, LINE],
+    &[RUST, NAME],
+    &[SHELL, NAME],
     &[RUST, JSON],
     &[JSON, JSON],
+    &[QUOTED, JSON],
+    &[LINE, JSON],
+    &[PROSE_LINE, JSON],
     &[NAME, JSON],
     &[PROSE, JSON],
     &[SHELL, JSON],
+    &[SHELL, NAME, JSON],
+    &[QUOTED, INERT],
+    &[LINE, INERT],
+    &[BLOCK, INERT],
+    &[RUST, INERT],
     &[SHELL, RUST],
     &[RUST, RUST],
 ];
@@ -1655,5 +1775,95 @@ mod tests {
         // millisecond for one and 200 ms for a thousand.
         assert!(one < std::time::Duration::from_millis(20), "{one:?}");
         assert!(many < std::time::Duration::from_secs(4), "{many:?}");
+    }
+
+    /// Every escape form gea's output writes, before a password.
+    const ESCAPED: &[&str] = &[
+        "x%3As3cr3tpass y",
+        "x%253As3cr3tpass y",
+        "x%25253As3cr3tpass y",
+        "x\\ns3cr3tpass y",
+        "x\\ts3cr3tpass y",
+        "x\\x01s3cr3tpass y",
+        "x\\u0001s3cr3tpass y",
+        "x\\u{1}s3cr3tpass y",
+        "x^Is3cr3tpass y",
+        "x^?s3cr3tpass y",
+        "x\u{1b}[1;33ms3cr3tpass\u{1b}[0m y",
+    ];
+
+    /// **Security.** Bug this prevents: a password after an escape gea's output writes read as
+    /// the end of a word, or a writer's cut landing inside the escape, so it was printed. One
+    /// grammar of escapes decides both.
+    #[test]
+    fn an_escape_is_a_word_break_and_is_never_cut() {
+        let typed = Typed::of(["https://u:s3cr3tpass@h.example/o/r"]);
+        for text in ESCAPED {
+            let held = text.as_bytes();
+            for stderr in [false, true] {
+                let said = String::from_utf8(typed.masked_in(held, stderr)).unwrap();
+                assert!(!said.contains("s3cr3tpass"), "{text:?}: {said:?}");
+                for cut in 0..=held.len() {
+                    let at = typed.cut(held, cut, stderr);
+                    let (head, tail) = held.split_at(at);
+                    let said =
+                        [typed.masked_in(head, stderr), typed.masked_in(tail, stderr)].concat();
+                    let said = String::from_utf8_lossy(&said).into_owned();
+                    assert!(!said.contains("s3cr3tpass"), "{text:?} at {cut}: {said:?}");
+                }
+            }
+        }
+    }
+
+    /// **Security.** Bug this prevents: a password printed as one of gea's output functions
+    /// prints it, or as two of them composed, a spelling no chain had.
+    #[test]
+    fn every_output_function_s_spelling_is_masked() {
+        let password = "s3\"cr\\3t\u{1}pass\tword";
+        let typed = Typed::of([format!("https://u:{password}@h.example/o/r")]);
+        let debug = format!("{password:?}");
+        let outputs = [
+            crate::text::defang_quoted(password),
+            crate::text::defang_quoted_prose(password),
+            crate::text::defang_line(password),
+            crate::text::defang_prose_line(password),
+            crate::text::defang_block(password),
+            crate::text::inert(password).into_owned(),
+            crate::text::escape_unprintable(password).into_owned(),
+            crate::text::escape_unprintable_text(password).into_owned(),
+            debug.clone(),
+            serde_json::to_string(password).unwrap(),
+            crate::dry_run::shell_word(password),
+            crate::text::defang_line(&debug),
+            crate::text::escape_unprintable(&debug).into_owned(),
+            crate::text::escape_unprintable(&crate::dry_run::shell_word(password)).into_owned(),
+            serde_json::to_string(&crate::text::defang_quoted(password)).unwrap(),
+            serde_json::to_string(&crate::text::defang_line(password)).unwrap(),
+            serde_json::to_string(&debug).unwrap(),
+            crate::text::inert(&crate::text::defang_quoted(password)).into_owned(),
+        ];
+        for text in outputs {
+            let said = typed.masked(&text);
+            assert!(!said.contains("pass"), "{text} -> {said}");
+        }
+    }
+
+    /// Bug this prevents: a mask masked again, a needle found inside `<redacted>` itself.
+    #[test]
+    fn a_mask_is_never_masked() {
+        for password in ["redacted", "dacted>x", "<redact", "acted> b"] {
+            let typed = Typed::of([format!("https://u:{password}@h.example/o/r")]);
+            assert_eq!(typed.masked("a <redacted> b"), "a <redacted> b", "{password}");
+            assert_eq!(typed.masked_whole("a <redacted> b"), "a <redacted> b", "{password}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: masking that could not be set up passing everything
+    /// through unmasked. It fails closed: what could not be built is broken, and says so.
+    #[test]
+    fn a_matcher_that_cannot_be_built_is_broken() {
+        let typed = Typed::unbuildable(["https://u:s3cr3tpass@h.example/o/r"]);
+        assert!(typed.is_broken() && !typed.is_empty());
+        assert!(!Typed::of(["https://u:s3cr3tpass@h.example/o/r"]).is_broken());
     }
 }

@@ -19,6 +19,7 @@
 
 use gitea_core::error::usage;
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use gea::cli::Parsed;
@@ -42,7 +43,13 @@ fn main() -> ExitCode {
     gea::output::stderr_shows_escapes(enable_vt_on_stderr());
     // Whatever reads an address wrongly, no part of a password typed in one reaches stderr.
     let typed = argv.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned());
-    gea::output::hide_typed(typed.chain(gea::env::addresses(&gea::env::PROCESS)));
+    if let Err(refused) =
+        gea::output::hide_typed(typed.chain(gea::env::addresses(&gea::env::PROCESS)))
+    {
+        // Nothing to mask is installed, so this names nothing typed: it says only that.
+        let _ = writeln!(gea::output::stderr(), "{refused}");
+        return ExitCode::from(1);
+    }
     // A panic, too: the standard hook writes to stderr past the writer that masks it.
     if gea::output::hides_typed() {
         std::panic::set_hook(Box::new(gea::output::report_panic));
