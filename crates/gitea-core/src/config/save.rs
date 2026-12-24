@@ -19,21 +19,17 @@ use crate::error::{Result, local_failure};
 /// How long a save waits for another one, which takes milliseconds.
 pub(super) const PATIENCE: Duration = Duration::from_secs(5);
 
-/// A file's lock, until dropped; `None` where there can be none.
+/// A file's locks, until dropped; none where there can be none.
 #[derive(Debug)]
-pub(super) struct Lock(#[allow(dead_code, reason = "held, never read")] Option<File>);
+pub(super) struct Lock(#[allow(dead_code, reason = "held, never read")] Vec<File>);
 
 /// The file whose lock stands for `path`'s, which is `target` once its links are followed.
 /// `path` itself is replaced by every save, and a lock on it would be one on a file that is gone.
 ///
-/// Beside `path` either way: in gea's own directory, never beside a link's target (a dotfiles
-/// repository, which would be left a stray file). A link's is named for its target (its full
-/// path, read whole), so every link there to one file takes one lock.
+/// Beside `path`: in gea's own directory, never beside a link's target (a dotfiles repository,
+/// which would be left a stray file). Named for the file `path` leads to (its full path, read
+/// whole), link or not, so a file and every link to it in that directory take one lock.
 fn lock_file(path: &Path, target: &Path) -> PathBuf {
-    if path == target {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        return path.with_file_name(format!(".{name}.lock"));
-    }
     use sha2::{Digest, Sha256};
     let whole = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let digest = Sha256::digest(whole.as_os_str().as_encoded_bytes());
@@ -42,30 +38,52 @@ fn lock_file(path: &Path, target: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{key}.lock"))
 }
 
-/// Takes the lock for `path`, waiting up to `patience` for whoever has it.
+/// The lock an older gea took, `.NAME.lock` beside the file a path leads to, and whether it may
+/// be made: beside a file in gea's own directory it is, so a gea of each version waits for the
+/// other; beside a link's target it is taken only where an older gea made it already, never
+/// made there.
+fn older_lock_file(path: &Path, target: &Path) -> (PathBuf, bool) {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    (target.with_file_name(format!(".{name}.lock")), path == target)
+}
+
+/// Takes the locks for `path` ([`lock_file`], and [`older_lock_file`]), waiting up to `patience`
+/// for whoever has either.
 ///
-/// Where it cannot be taken at all (no locks on this file system, a directory that cannot be
+/// Where one cannot be taken at all (no locks on this file system, a directory that cannot be
 /// written) the save goes on without it: reading the file again still leaves only the moment of
 /// the save itself for another to fall in.
 pub(super) fn lock(path: &Path, patience: Duration) -> Result<Lock> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let at = lock_file(path, &super::through_links(path)?);
+    let target = super::through_links(path)?;
+    let mut held = Vec::new();
+    held.extend(take(&lock_file(path, &target), true, path, patience)?);
+    let (older, may_make) = older_lock_file(path, &target);
+    if may_make || older.exists() {
+        held.extend(take(&older, may_make, path, patience)?);
+    }
+    Ok(Lock(held))
+}
+
+/// The lock file `at`, taken (made first where `make`), waiting up to `patience`; `None` where it
+/// cannot be had at all.
+fn take(at: &Path, make: bool, path: &Path, patience: Duration) -> Result<Option<File>> {
     let mut options = File::options();
-    options.read(true).write(true).create(true).truncate(false);
+    options.read(true).write(true).create(make).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let Ok(mut file) = options.open(&at) else { return Ok(Lock(None)) };
+    let Ok(mut file) = options.open(at) else { return Ok(None) };
     let started = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => {
                 // For whoever waits in vain, and of no other use: failing to say it is nothing.
                 let _ = file.set_len(0).and_then(|()| write!(file, "{}", std::process::id()));
-                return Ok(Lock(Some(file)));
+                return Ok(Some(file));
             }
-            Err(TryLockError::Error(_)) => return Ok(Lock(None)),
+            Err(TryLockError::Error(_)) => return Ok(None),
             Err(TryLockError::WouldBlock) if started.elapsed() < patience => {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -290,17 +308,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hosts.toml");
         let held = lock(&path, PATIENCE).unwrap();
-        assert!(held.0.is_some());
+        assert!(!held.0.is_empty());
         let e = lock(&path, Duration::ZERO).unwrap_err();
         assert_eq!(e.exit_code(), 1);
         let me = format!("process {}, another gea", std::process::id());
         assert!(e.to_string().contains(&me), "{e}");
         drop(held);
-        assert!(lock(&path, Duration::ZERO).unwrap().0.is_some());
+        assert!(!lock(&path, Duration::ZERO).unwrap().0.is_empty());
 
         let none = dir.path().join("other.toml");
         std::fs::create_dir(lock_file(&none, &none)).unwrap();
-        assert!(lock(&none, PATIENCE).unwrap().0.is_none());
+        std::fs::create_dir(older_lock_file(&none, &none).0).unwrap();
+        assert!(lock(&none, PATIENCE).unwrap().0.is_empty());
     }
 
     /// Bug this prevents: the lock of a `hosts.toml` kept as a link into a dotfiles repository
@@ -320,10 +339,37 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         std::os::unix::fs::symlink(&target, &again).unwrap();
         let held = lock(&link, PATIENCE).unwrap();
-        assert!(held.0.is_some());
+        assert!(!held.0.is_empty());
         let left: Vec<_> =
             std::fs::read_dir(&dotfiles).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, [std::ffi::OsString::from("hosts.toml")], "{left:?}");
         assert!(lock(&again, Duration::ZERO).is_err(), "two links to one file share a lock");
+    }
+
+    /// Bug this prevents: a file and a link to it in gea's directory locked apart, the file by
+    /// its own name and the link by its target's, so two gea saving through each did not wait for
+    /// each other. The lock is named for the file a path leads to, link or not; an older gea's
+    /// `.NAME.lock` beside a file is taken too, so a gea of each version waits for the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_and_a_link_to_it_share_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hosts.toml");
+        std::fs::write(&file, "").unwrap();
+        let link = dir.path().join("hosts-link.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let held = lock(&file, PATIENCE).unwrap();
+        assert!(lock(&link, Duration::ZERO).is_err(), "the link waits for the file's lock");
+        drop(held);
+        // An older gea holding its lock beside the file.
+        let older = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(".hosts.toml.lock"))
+            .unwrap();
+        older.lock().unwrap();
+        assert!(lock(&file, Duration::ZERO).is_err(), "an older gea's lock is waited for");
     }
 }
