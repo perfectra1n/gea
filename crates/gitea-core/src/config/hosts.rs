@@ -147,7 +147,7 @@ impl HostKey {
 
     /// Whether the name, as written, holds credentials: a userinfo, or, in a name that does not
     /// read as a host, an `@`, which no host name has.
-    fn holds_credentials(&self) -> bool {
+    pub fn holds_credentials(&self) -> bool {
         match TypedUrl::parse(&self.0) {
             Ok(read) => read.has_credentials(),
             Err(_) => self.0.contains('@'),

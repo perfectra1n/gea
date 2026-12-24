@@ -93,8 +93,19 @@ fn by_preference(a: &Remote, b: &Remote) -> std::cmp::Ordering {
 /// The `gea-resolved` value that pins `owner/name` on the saved host `host`: `host/owner/name`,
 /// which reads back whole, an instance installed under a path (`forge.test/gitea`) included,
 /// since everything between the host and the last two segments is read as part of the host.
-pub fn pin_value(host: &HostKey, owner: &str, name: &str) -> String {
-    format!("{host}/{owner}/{name}")
+///
+/// A host saved under a name that holds credentials is refused: shown masked, the pin would name
+/// no host when read back, and written as saved it would put the password in git's config. The
+/// refusal says how to save the instance under a name without them.
+pub fn pin_value(host: &HostKey, owner: &str, name: &str) -> Result<String> {
+    if host.holds_credentials() {
+        return Err(usage(format!(
+            "{host} is saved under a name with credentials in it, which a pin cannot name; log \
+             in to it under its address without them ({}), then pin that",
+            crate::error::render::command("auth login", Some("https://HOST"), None)
+        )));
+    }
+    Ok(format!("{host}/{owner}/{name}"))
 }
 
 /// The host this checkout is on, or `None` when its remotes say nothing usable.
@@ -1014,6 +1025,22 @@ mod tests {
         assert!(!matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
     }
 
+    /// Bug this prevents: a pin written for a host saved under a name that holds credentials
+    /// (`https://me:pw@h.example`) with the name as shown, masked, which names no host when read
+    /// back, or as saved, which puts the password in git's config. Such a host is not pinned; the
+    /// refusal says how to save it under a name without them.
+    #[test]
+    fn a_host_named_with_credentials_is_never_pinned() {
+        // As an older gea saved such a name, kept as written.
+        let key = HostKey::saved("https://me:s3/pw@h.example:3000");
+        assert!(key.holds_credentials(), "{key:?}");
+        let e = pin_value(&key, "o", "r").unwrap_err().to_string();
+        assert!(!e.contains("s3/pw"), "{e}");
+        assert!(e.contains("auth login"), "{e}");
+        let plain = HostKey::parse("h.example:3000").unwrap();
+        assert_eq!(pin_value(&plain, "o", "r").unwrap(), "h.example:3000/o/r");
+    }
+
     /// Bug this prevents: a pin naming an instance installed under a path (`forge.test/gitea`)
     /// read back as the root instance on that host, so the checkout's writes went there. A pin
     /// names its instance whole, beside one at the root, and the host is found alike from the
@@ -1023,7 +1050,8 @@ mod tests {
         let hosts = hosts_with(&["https://forge.test", "https://forge.test/gitea"]);
         for (pinned, at) in [("forge.test/gitea", "forge.test/gitea"), ("forge.test", "forge.test")]
         {
-            let pin = crate::context::pin_value(&HostKey::parse(pinned).unwrap(), "o", "r");
+            let pin =
+                crate::context::pin_value(&HostKey::parse(pinned).unwrap(), "o", "r").unwrap();
             let git = FakeGit::repo()
                 .with_remote("origin", "git@forge.test:o/r.git")
                 .with_config(&resolved_key("origin"), &pin);
