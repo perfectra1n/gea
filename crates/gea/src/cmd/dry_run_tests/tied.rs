@@ -286,6 +286,12 @@ fn a_host_named_in_an_argument_settles_a_guessed_host() {
         let (_, result) = asked(argv, &[]);
         assert!(!refused(&result), "{argv:?}: {result:?}");
     }
+    // Bug this prevents: a command whose target named the host in use (`repo create HOST/o/new`)
+    // refused again for a second repository it names without one (`--from-template o/t`), the
+    // host already settled for the run.
+    let (_, result) =
+        asked(&["repo", "create", "forge.test/o/new", "--from-template", "o/t", "--private"], &[]);
+    assert!(!refused(&result), "{result:?}");
     // Bug this prevents: free text that happens to hold an instance's address (a website, a
     // description, a body) taken for the command naming that instance. Only a target does.
     for argv in [

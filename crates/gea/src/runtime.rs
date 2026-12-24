@@ -769,6 +769,13 @@ impl Runtime {
         if matches!(self.source, HostSource::Flag | HostSource::Env(_)) {
             return Ok(());
         }
+        // A target on the command line naming this very host settled it for the run.
+        let named = crate::session::named_hosts()
+            .iter()
+            .any(|h| self.host.same_host(h, gitea_core::config::HostPart::Site));
+        if named {
+            return Ok(());
+        }
         // As choosing the host found it: no resolution again.
         self.tied.as_ref().map_or(Ok(()), |tied| Err(tied.refusal()))
     }
