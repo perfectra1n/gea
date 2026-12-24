@@ -243,6 +243,21 @@ fn named_hosts(leaf: &str, matches: &ArgMatches) -> Vec<String> {
         })
         .flatten()
         .collect();
+    // `pr reply`, `resolve` and `unresolve` keep their pull request and comments as typed and
+    // read them themselves: read here by the same parsers.
+    if matches!(leaf, "pr reply" | "pr resolve" | "pr unresolve") {
+        use crate::cmd::pr::threads::CommentRef;
+        for id in ["pr", "to", "comments"] {
+            let Ok(Some(values)) = matches.try_get_many::<String>(id) else { continue };
+            for value in values {
+                let host = CommentRef::parse(value)
+                    .ok()
+                    .and_then(|c| c.named_host())
+                    .or_else(|| value.parse::<crate::args::PrSelector>().ok()?.named_host());
+                hosts.extend(host);
+            }
+        }
+    }
     if leaf == "repo rename" {
         let word = |id: &str| matches.try_get_one::<String>(id).ok().flatten().cloned();
         if let Some(first) = word("first") {

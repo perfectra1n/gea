@@ -444,6 +444,12 @@ impl CommentRef {
     }
 }
 
+impl crate::args::NamesATarget for CommentRef {
+    fn named_host(&self) -> Option<String> {
+        self.pr_url.as_ref().and_then(crate::args::NamesATarget::named_host)
+    }
+}
+
 /// The instance, repository and number a pull request URL names, once its instance is checked
 /// against `host`; `None` for a selector that is not a URL.
 fn url_of(selector: &PrSelector, host: &HostKey) -> Result<Option<OnInstance<IssueIndex>>> {

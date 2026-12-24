@@ -282,6 +282,9 @@ fn a_host_named_in_an_argument_settles_a_guessed_host() {
         &["ci", "https://forge.test:8443/o/r/pulls/1"],
         &["repo", "rename", "forge.test/o/r", "new"],
         &["repo", "rename", "forge.test:8443/o/r", "new"],
+        // A pull request's or a comment's URL, read by the command itself from its text.
+        &["pr", "reply", "https://forge.test/o/r/pulls/1#issuecomment-5", "-b", "ok"],
+        &["pr", "resolve", "https://forge.test/o/r/pulls/1#issuecomment-5"],
     ] {
         let (_, result) = asked(argv, &[]);
         assert!(!refused(&result), "{argv:?}: {result:?}");
