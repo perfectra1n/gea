@@ -70,15 +70,7 @@ impl Matcher {
         for found in automaton.find_overlapping_iter(text) {
             let needle = &self.needles[found.pattern().as_usize()];
             let (at, end) = (found.start(), found.end());
-            // A needle with its address's own delimiters around it stands alone already.
-            let delimited = needle.keep_before > 0;
-            let starts_word = !delimited && needle.text.first().is_some_and(|&b| in_a_word(b));
-            let ends_word = !delimited && needle.text.last().is_some_and(|&b| in_a_word(b));
-            let free = (!starts_word || ends_a_word(&text[..at]))
-                && (!ends_word
-                    || starts_after_a_word(&text[end..])
-                    || text[end..].starts_with(b"\x1b["));
-            if free {
+            if stands_alone(text, at, end, needle) {
                 alone.push((at, end, needle));
             }
         }
@@ -121,31 +113,57 @@ impl Matcher {
         self.needles.iter().map(|n| n.text.len()).max().unwrap_or(0)
     }
 
-    /// Where `held` may be cut at or before `cut` with no match cut in two: before the first of
-    /// those that start before the cut and end after it, again until none does.
-    fn cut(&self, held: &[u8], mut cut: usize) -> usize {
+    /// Where `held` may be cut at or before `cut` with no match that [`Matcher::masked`] masks
+    /// cut in two: before the run of overlapping ones that straddles the cut. It moves back once,
+    /// and no further than twice the longest needle, so a line of nothing but matches (`------`)
+    /// is still passed on in parts.
+    fn cut(&self, held: &[u8], cut: usize) -> usize {
         let Some(automaton) = self.automaton.as_ref() else { return cut };
-        loop {
-            let from = cut.saturating_sub(self.longest());
-            let straddling = automaton
-                .find_overlapping_iter(&held[from..])
-                .map(|m| (from + m.start(), from + m.end()))
-                .filter(|&(start, end)| start < cut && end > cut)
-                .map(|(start, _)| start)
-                .min();
-            match straddling {
-                Some(start) => cut = start,
-                None => return cut,
+        let floor = cut.saturating_sub(2 * self.longest());
+        let mut found: Vec<(usize, usize)> = automaton
+            .find_overlapping_iter(&held[floor..])
+            .map(|m| (floor + m.start(), floor + m.end(), &self.needles[m.pattern().as_usize()]))
+            .filter(|&(at, end, needle)| stands_alone(held, at, end, needle))
+            .map(|(at, end, _)| (at, end))
+            .collect();
+        found.sort_unstable();
+        let mut run: Option<(usize, usize)> = None;
+        for (at, end) in found {
+            run = match run {
+                Some((start, last)) if at < last => Some((start, last.max(end))),
+                _ if at >= cut => break,
+                _ => Some((at, end)),
+            };
+            if let Some((start, last)) = run
+                && start < cut
+                && last > cut
+            {
+                // The run may go on past this match; its start is where to cut.
+                let _ = last;
+                return start.max(floor);
             }
         }
+        cut
     }
+}
+
+/// Whether the match of `needle` at `at..end` in `text` stands alone, as [`Matcher::masked`]
+/// masks it: not inside a longer word, unless its address's own delimiters are around it.
+fn stands_alone(text: &[u8], at: usize, end: usize, needle: &Needle) -> bool {
+    let delimited = needle.keep_before > 0;
+    let starts_word = !delimited && needle.text.first().is_some_and(|&b| in_a_word(b));
+    let ends_word = !delimited && needle.text.last().is_some_and(|&b| in_a_word(b));
+    (!starts_word || ends_a_word(&text[..at]))
+        && (!ends_word || starts_after_a_word(&text[end..]) || text[end..].starts_with(b"\x1b["))
 }
 
 /// A needle for `secret` inside its own address alone, `:secret@` and `%3Asecret%40`: its
 /// delimiters kept.
-fn in_its_address(secret: &str) -> [Needle; 2] {
+fn in_its_address(secret: &str) -> [Needle; 3] {
+    let encoded = format!("%3A{}%40", every_byte(secret));
     [
         Needle { text: format!(":{secret}@").into_bytes(), keep_before: 1, keep_after: 1 },
+        Needle { text: lower_hex(&encoded).into_bytes(), keep_before: 3, keep_after: 3 },
         Needle {
             text: format!("%3A{}%40", every_byte(secret)).into_bytes(),
             keep_before: 3,
@@ -209,7 +227,8 @@ impl Typed {
         passwords.dedup();
         let mut stdout = Needles::default();
         let mut stderr = Needles::default();
-        let mut pieces = Vec::new();
+        // Each password's pieces, longest first.
+        let mut pieces: Vec<Vec<String>> = Vec::new();
         for (index, secret) in passwords.iter().enumerate() {
             let length = secret.chars().count();
             if length < SHORTEST_NEEDLE || secret.bytes().all(|b| b.is_ascii_digit()) {
@@ -220,11 +239,12 @@ impl Typed {
             if length < SHORTEST_ON_STDOUT {
                 stdout.must.extend(in_its_address(secret));
             }
+            let mut own: Vec<String> = Vec::new();
             for (variant_rank, variant) in variants(secret).into_iter().enumerate() {
                 let long = |p: &&str| {
                     p.chars().count() >= SHORTEST_PIECE && !p.bytes().all(|b| b.is_ascii_digit())
                 };
-                pieces.extend(variant.split(SPLITS).filter(long).map(str::to_owned));
+                own.extend(variant.split(SPLITS).filter(long).map(str::to_owned));
                 for (spelling_rank, (primary, spelled)) in
                     spellings(&variant).into_iter().enumerate()
                 {
@@ -232,18 +252,35 @@ impl Typed {
                     let rank = (spelling_rank, variant_rank, index);
                     // Its own spelling, as typed and as decoded, and its primary encodings, of
                     // every credential, whatever the cap.
-                    let must = primary && variant_rank < 2;
+                    let must = primary && (variant_rank == 0 || variant_rank == DECODED);
                     if length >= SHORTEST_ON_STDOUT {
                         stdout.add(must, rank, needle.clone());
                     }
                     stderr.add(must, rank, needle);
                 }
             }
+            own.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            own.dedup();
+            own.retain(|p| p != MASK);
+            pieces.push(own);
         }
-        pieces.retain(|p| p != MASK);
-        pieces.sort();
-        pieces.dedup();
-        pieces.truncate(MOST_NEEDLES);
+        // Round and round the passwords, each one's longest left first, to the cap: no
+        // password's pieces take every place.
+        let mut kept_pieces: Vec<String> = Vec::new();
+        let longest_list = pieces.iter().map(Vec::len).max().unwrap_or(0);
+        'all: for round in 0..longest_list {
+            for own in &pieces {
+                if kept_pieces.len() == MOST_NEEDLES {
+                    break 'all;
+                }
+                if let Some(piece) = own.get(round)
+                    && !kept_pieces.contains(piece)
+                {
+                    kept_pieces.push(piece.clone());
+                }
+            }
+        }
+        let pieces = kept_pieces;
         let mut stderr = stderr.kept();
         for piece in pieces.into_iter().map(Needle::whole) {
             if !stderr.contains(&piece) {
@@ -513,7 +550,7 @@ fn span(value: &str, start: usize, at: usize, out: &mut Found) {
     let rest = &value[start..];
     // A host follows the `@`: what stands before it is a login and a password, even when it
     // reads as a host and a port too (`john.doe:2024/pass@h.example`).
-    let logs_in = host_follows(&value[at + 1..], false);
+    let logs_in = host_follows(&value[at + 1..]);
     // `https://h.example/src/a@b`: what follows the `//` is a host, and the `@` is in a path.
     // `// ask @bob` is a comment.
     if (opens_with_a_host(rest) && !logs_in) || rest.starts_with(char::is_whitespace) {
@@ -521,7 +558,7 @@ fn span(value: &str, start: usize, at: usize, out: &mut Found) {
     }
     let span = &value[start..at];
     // A password with a space in it: a host follows, or it is prose.
-    if span.contains(char::is_whitespace) && !host_follows(&value[at + 1..], false) {
+    if span.contains(char::is_whitespace) && !host_follows(&value[at + 1..]) {
         return;
     }
     let mut colons = 0;
@@ -597,9 +634,21 @@ fn host_name(after: &str) -> Option<(&str, Option<char>)> {
     named.then(|| (name, head[end..].chars().next()))
 }
 
+/// Whether `name` can only be a host: a dotted name, a bracketed address, or this machine. A
+/// word alone (`@scope/pkg`, `@types/x`) is a path's.
+fn is_a_host(name: &str) -> bool {
+    let dotted = name.contains('.') && !name.starts_with('.') && !name.ends_with('.');
+    dotted
+        || (name.starts_with('[') && name.ends_with(']'))
+        || name.eq_ignore_ascii_case("localhost")
+}
+
 /// Whether `after`, what follows an `@`, is a host and a path: `h.example/o/r`, `h:3000/o/r`.
 fn host_and_path_follow(after: &str) -> bool {
     let Some((name, next)) = host_name(after) else { return false };
+    if !is_a_host(name) {
+        return false;
+    }
     match next {
         Some('/') => true,
         Some(':') => {
@@ -611,15 +660,9 @@ fn host_and_path_follow(after: &str) -> bool {
     }
 }
 
-/// Whether `after`, what follows an `@`, starts with a host: a name with a dot in it, or one a
-/// path or a port follows, or one that ends a value that is an address whole (`u:pw@h`).
-fn host_follows(after: &str, whole: bool) -> bool {
-    let Some((name, next)) = host_name(after) else { return false };
-    name.contains('.')
-        || name.starts_with('[')
-        || name.eq_ignore_ascii_case("localhost")
-        || matches!(next, Some('/' | ':'))
-        || (whole && next.is_none())
+/// Whether `after`, what follows an `@`, starts with a host ([`is_a_host`]).
+fn host_follows(after: &str) -> bool {
+    host_name(after).is_some_and(|(name, _)| is_a_host(name))
 }
 
 /// Whether the `:` between `before` and `after` is a scheme's, a port's or an IPv6 address's
@@ -648,7 +691,12 @@ fn is_no_password(before: &str, after: &str, port: bool) -> bool {
         return true;
     }
     let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-    let port = port
+    // `localhost:3000/…`, `127.0.0.1:3000/…`, `[::1]:3000/…` are a host and a port whatever
+    // follows: no login is spelled so. A dotted name is one only when no host follows the `@`.
+    let machine = segment.eq_ignore_ascii_case("localhost")
+        || segment.ends_with(']')
+        || (!segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    let port = (port || machine)
         && digits > 0
         && matches!(after.as_bytes().get(digits), None | Some(b'/' | b'?' | b'#'));
     let host = segment.contains('.')
@@ -697,6 +745,9 @@ fn opens_with_a_host(rest: &str) -> bool {
 
 /// `secret`, and what a reader may have made of it before printing: decoded, a `\` read as a
 /// `/`, spaces turned into `-` as a wiki page's title has them.
+/// Where [`variants`] puts the decoded spelling, after the four of the one as typed.
+const DECODED: usize = 4;
+
 fn variants(secret: &str) -> Vec<String> {
     let decoded = super::percent_decoded(secret).into_owned();
     let mut out = Vec::new();
@@ -719,7 +770,11 @@ fn spellings(s: &str) -> Vec<(bool, String)> {
         (true, s.to_owned()),
         (true, every_byte(s)),
         (true, every_byte(s).replace("%2F", "/")),
+        // A percent escape is read in either case: `%2f` is `%2F`.
+        (true, lower_hex(&every_byte(s))),
+        (true, lower_hex(&every_byte(s)).replace("%2f", "/")),
         (false, encode::form(s)),
+        (false, lower_hex(&encode::form(s))),
         (false, as_a_url_has_it(s)),
     ];
     let mut out = Vec::new();
@@ -736,6 +791,24 @@ fn spellings(s: &str) -> Vec<(bool, String)> {
         out.push((false, quoted(&quoted_once)));
         out.push((false, json(&json_once)));
         out.push((false, quoted(&shell)));
+    }
+    out
+}
+
+/// `s` with the hex digits of its percent escapes in lower case.
+fn lower_hex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut escape = 0;
+    for c in s.chars() {
+        if c == '%' {
+            escape = 2;
+            out.push(c);
+        } else if escape > 0 {
+            escape -= 1;
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -1135,5 +1208,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Bug this prevents: a path with an `@scope` in it read as a login and a password, the
+    /// port and the path before it masked: after an `@`, only a real host makes an address.
+    #[test]
+    fn a_path_with_an_at_is_no_address() {
+        for text in [
+            "http://localhost:3000/api/v1/repos/o/r/contents/packages/@scope/pkg/package.json",
+            "C:/proj/node_modules/@types/x.tgz",
+            "--file=C:/proj/node_modules/@types/x.tgz",
+            "https://127.0.0.1:3000/api/v1/@scope.io/pkg",
+            "http://localhost:3000/a/@b.example/c",
+        ] {
+            let typed = Typed::of([text]);
+            assert!(typed.is_empty(), "{text}: {typed:?}");
+        }
+        let typed = Typed::of(["john.doe:2024/pass@h.example/o/r"]);
+        assert_eq!(typed.masked_whole("john.doe:2024/pass@h"), "john.doe:<redacted>@h");
+    }
+
+    /// Bug this prevents: a password masked as one percent-encoding spells it and not as
+    /// another, `%2f` for `%2F`.
+    #[test]
+    fn a_percent_escape_is_read_in_either_case() {
+        let typed = Typed::of(["https://u:s3cr3t/z9tail@h.example/o/r"]);
+        for text in ["u%3as3cr3t%2fz9tail%40h", "u%3As3cr3t%2Fz9tail%40h"] {
+            let said = typed.masked_whole(text);
+            assert!(!said.contains("z9tail"), "{text}: {said}");
+        }
+        let typed = Typed::of(["https://u:pw1@h.example/o/r"]);
+        assert_eq!(typed.masked("u%3apw1%40h"), "u%3a<redacted>%40h");
+    }
+
+    /// **Security.** Bug this prevents: the pieces of one password, many and long, taking every
+    /// place under the cap, so another's were not looked for on stderr at all.
+    #[test]
+    fn every_password_keeps_its_longest_pieces_under_the_cap() {
+        let many: Vec<String> = (0..70).map(|k| format!("aaaa{k:02}xx")).collect();
+        let mut values = vec![format!("https://u:{}@h.example/o/r", many.join(","))];
+        values.extend((0..40).map(|i| format!("https://u:zzpiece{i:02},b@h.example/o/r")));
+        let typed = Typed::of(&values);
+        for i in 0..40 {
+            let piece = format!("zzpiece{i:02}");
+            assert_eq!(typed.masked(&format!("said {piece} here")), "said <redacted> here", "{i}");
+        }
+    }
+
+    /// Bug this prevents: a cut that moves back before one match only to land inside another,
+    /// and so on to the start: a line of `-` held whole however long it grew.
+    #[test]
+    fn a_cut_moves_back_once() {
+        let typed = Typed::of(["https://u:------,abcdefgh@h.example/o/r"]);
+        let held = vec![b'-'; 4096];
+        let cut = typed.cut(&held, 4000, true);
+        assert!(cut >= 4000 - 2 * typed.longest(true), "{cut}");
     }
 }

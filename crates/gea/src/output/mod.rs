@@ -800,11 +800,15 @@ impl Write for Masking<'_> {
             self.to.write_all(buf)?;
             return Ok(buf.len());
         }
-        if !self.stderr && buf.contains(&0) {
-            // Binary from here on: what was held is text, and masked whole first.
-            self.binary = true;
+        if !self.stderr
+            && let Some(nul) = buf.iter().position(|&b| b == 0)
+        {
+            // Binary from its first NUL on: what was held, and what came before the NUL, is
+            // text, and masked first.
+            self.held.extend_from_slice(&buf[..nul]);
             self.pass(self.held.len())?;
-            self.to.write_all(buf)?;
+            self.binary = true;
+            self.to.write_all(&buf[nul..])?;
             return Ok(buf.len());
         }
         let before = self.held.len();
@@ -1777,6 +1781,33 @@ mod tests {
             counted.0.borrow().1,
             b"line one\npartial <redacted>\x00PK s3cr3t,z9tail".to_vec()
         );
+    }
+
+    /// **Security.** Bug this prevents: the text in the write that turned output binary, before
+    /// its NUL, passed through unmasked with the rest.
+    #[test]
+    fn output_turning_binary_masks_the_text_before_the_nul() {
+        let typed = Typed::of(["https://u:s3cr3t,z9tail@h.example/o/r"]);
+        let counted = Counting::default();
+        let mut out = Masking::output(&typed, Box::new(counted.clone()));
+        out.write_all(b"head s3cr3t,z9tail\x00PK s3cr3t,z9tail").unwrap();
+        drop(out);
+        assert_eq!(counted.0.borrow().1, b"head <redacted>\x00PK s3cr3t,z9tail".to_vec());
+    }
+
+    /// Bug this prevents: a long line made of nothing but matches (`------`, a piece of a
+    /// password) held whole, every cut moving back before another match to the start.
+    #[test]
+    fn a_line_of_matches_is_still_passed_on_in_parts() {
+        let typed = Typed::of(["https://u:------,abcdefgh@h.example/o/r"]);
+        let counted = Counting::default();
+        let mut out = Masking::message(Some(&typed), Box::new(counted.clone())).holding(64 * 1024);
+        let chunk = vec![b'-'; 64 * 1024];
+        for _ in 0..32 {
+            out.write_all(&chunk).unwrap();
+            assert!(out.held.len() < 3 * 64 * 1024, "{}", out.held.len());
+        }
+        assert!(counted.0.borrow().0 > 1);
     }
 
     /// Bug this prevents: a long line cut where a password stood, so neither half was masked.

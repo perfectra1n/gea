@@ -196,6 +196,9 @@ fn reaches(code: &str, aliases: &[String]) -> Vec<(usize, String)> {
 /// indicatif's ways to draw on the terminal, and to label what it draws.
 const INDICATIF: &[&str] = &[
     "indicatif::ProgressBar::",
+    "ProgressStyle",
+    ".finish_with_message(",
+    ".abandon_with_message(",
     "ProgressDrawTarget",
     "MultiProgress",
     ".set_message(",
@@ -293,7 +296,10 @@ fn offenders_in(rel: &str, source: &str) -> Vec<String> {
     let spawns_a_process = shipping.contains("process::Command") || shipping.contains("process::{");
     for (line, item) in use_items(&code) {
         let (imports, named) = reads_use(&item);
-        if imports {
+        // indicatif's types under their own names draw on the terminal as `indicatif::…` does.
+        if imports
+            || item.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "indicatif")
+        {
             importing.push(line);
         }
         aliases.extend(named);
@@ -325,7 +331,11 @@ fn offenders_in(rel: &str, source: &str) -> Vec<String> {
             offenders.push(format!("{rel}:{}: {how}: {}", n + 1, line.trim()));
         }
         if importing.contains(&n) {
-            offenders.push(format!("{rel}:{}: a use of std::io's stderr: {}", n + 1, line.trim()));
+            offenders.push(format!(
+                "{rel}:{}: a use of stderr or indicatif: {}",
+                n + 1,
+                line.trim()
+            ));
         }
         for (_, how) in reaches(line, &aliases) {
             offenders.push(format!("{rel}:{}: {how}: {}", n + 1, line.trim()));
@@ -439,4 +449,74 @@ fn the_scan_knows_indicatif_draws_on_the_terminal() {
     assert!(caught("b.set_message(name);\n"));
     assert!(caught("let t = ProgressDrawTarget::stderr();\n"));
     assert!(caught("let m = indicatif::MultiProgress::new();\n"));
+    assert!(caught("let s = indicatif::ProgressStyle::with_template(\"{prefix}\");\n"));
+    assert!(caught("use indicatif::ProgressStyle;\nlet s = ProgressStyle::default_bar();\n"));
+    assert!(caught("use indicatif::{ProgressBar, ProgressStyle};\nlet b = ProgressBar::new(1);\n"));
+    assert!(caught("b.finish_with_message(name);\n"));
+    assert!(caught("b.abandon_with_message(name);\n"));
+    assert!(caught("use indicatif::ProgressBar;\nfn f() { let b = ProgressBar::new(1); }\n"));
+    assert!(caught("use indicatif as bars;\nfn f() { let b = bars::ProgressBar::new(1); }\n"));
+    assert!(!caught("let b = crate::cmd::support::ProgressBar::for_transfer(&t, n, None);\n"));
+}
+
+/// The keys a progress bar's template may draw: counters and bars, and `{msg}`, which only the
+/// one bar sets, through `bar_label`, which masks what was typed.
+const TEMPLATE_KEYS: &[&str] = &[
+    "msg",
+    "bar",
+    "wide_bar",
+    "spinner",
+    "bytes",
+    "total_bytes",
+    "bytes_per_sec",
+    "binary_bytes",
+    "binary_total_bytes",
+    "binary_bytes_per_sec",
+    "pos",
+    "len",
+    "percent",
+    "elapsed",
+    "elapsed_precise",
+    "eta",
+    "eta_precise",
+    "duration",
+    "per_sec",
+];
+
+/// The keys each `{…}` in `template` names, its style (`:30`, `.cyan`) left out.
+fn template_keys(template: &str) -> Vec<&str> {
+    template
+        .split('{')
+        .skip(1)
+        .filter_map(|part| part.split_once('}').map(|(key, _)| key))
+        .map(|key| key.split([':', '.', '!']).next().unwrap_or_default())
+        .collect()
+}
+
+/// **Security.** Bug this prevents: a progress bar's template drawing a name gea did not mask
+/// (`{prefix}`, `{wide_msg}` set from what was typed), past the masking writer.
+#[test]
+fn every_progress_template_draws_only_what_is_masked() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates directory");
+    let mut templates = Vec::new();
+    for krate in ["gea", "gitea-core", "gea-raw"] {
+        let mut files = Vec::new();
+        rust_files(&crates.join(krate).join("src"), &mut files);
+        for path in files {
+            let source = std::fs::read_to_string(&path).expect("a source file");
+            for (at, _) in source.match_indices("with_template(") {
+                let rest = &source[at..];
+                let Some(open) = rest.find('"') else { continue };
+                let Some(close) = rest[open + 1..].find('"') else { continue };
+                templates.push((path.clone(), rest[open + 1..open + 1 + close].to_owned()));
+            }
+        }
+    }
+    assert!(!templates.is_empty(), "the scan found the transfer bar's template");
+    for (path, template) in &templates {
+        for key in template_keys(template) {
+            assert!(TEMPLATE_KEYS.contains(&key), "{}: {{{key}}} in {template:?}", path.display());
+        }
+    }
+    assert_eq!(template_keys("{prefix} {bar:30.cyan} {msg}"), ["prefix", "bar", "msg"]);
 }
