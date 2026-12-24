@@ -325,7 +325,9 @@ async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext, here: bool) -
         return Ok(Ref::None);
     }
     let api = support::api(rt);
-    let candidates = checkout_branches(rt.git());
+    // The checked-out branch says something only about the checkout's own repository: another
+    // one's page is shown at its default branch.
+    let candidates = if here { checkout_branches(rt.git()) } else { Vec::new() };
     for candidate in &candidates {
         match support::resolve::branch_exists(&api, &ctx.slug, candidate).await {
             Ok(true) => return Ok(Ref::Branch(candidate.clone())),
@@ -1048,6 +1050,31 @@ mod output_contract {
         let (result, printed) = t::run_captured(&["browse", "-n", "./x.md"], fake, fork);
         result.expect("browsed");
         assert!(printed.ends_with("/x.md\n"), "{printed}");
+    }
+
+    /// Bug this prevents: `browse x.md -R x/y` in a checkout of another repository asking x/y
+    /// for the checked-out branch, which says nothing about x/y and may well be one of its own
+    /// by chance: the page shown at a branch nobody meant. Outside a checkout of the
+    /// repository, its default branch is the answer.
+    #[test]
+    fn another_repositorys_page_is_not_shown_at_the_checkouts_branch() {
+        let checkout = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/o/r.git")
+        };
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/x/y",
+            gitea_core::http::transport::Canned::json(200, r#"{"default_branch":"main"}"#),
+        ));
+        let (result, printed) =
+            t::run_captured(&["browse", "-n", "x.md", "-R", "x/y"], fake.clone(), checkout);
+        result.expect("browsed");
+        assert!(printed.contains("/src/branch/main/x.md"), "{printed}");
+        let asked = fake.calls().iter().filter(|c| c.path.contains("/branches/feature")).count();
+        assert_eq!(asked, 0);
     }
 
     /// Bug this prevents: browse asking the server whether a pinned fork is a checkout of its
