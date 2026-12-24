@@ -1977,6 +1977,55 @@ fn a_guessed_host_is_refused_before_its_session_is_renewed() {
     assert!(heads(&active_seen).is_empty(), "{:?}", heads(&active_seen));
 }
 
+/// Bug this prevents: the credential helper renewing an OAuth session that another gea logged
+/// out while the renewal was in flight, and then handing git the old token anyway, a credential
+/// of a login that is gone. Nothing is answered.
+#[test]
+fn the_helper_answers_nothing_for_a_login_logged_out_during_its_renewal() {
+    let dir = tmp();
+    let path = dir.path().join("hosts.toml");
+    let path_for_server = path.clone();
+    let (base, _) = recording_host_routing(move |line| {
+        if line.starts_with("POST /login/oauth/access_token") {
+            // Another gea logs the login out while the renewal is in flight.
+            let text = std::fs::read_to_string(&path_for_server).unwrap_or_default();
+            let cut = text.find("[[hosts.logins]]").unwrap_or(text.len());
+            let _ = std::fs::write(&path_for_server, &text[..cut]);
+            (
+                "200 OK",
+                String::new(),
+                r#"{"access_token":"new","refresh_token":"rt2","token_type":"bearer","expires_in":3600}"#,
+            )
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let session = format!(
+        concat!(
+            r#"{{"v":1,"kind":"oauth2","access_token":"old","refresh_token":"rt","#,
+            r#""expires_at":"2000-01-01T00:00:00Z","#,
+            r#""client_id":"a4792ccc-144e-407e-86c9-5e7d8d9c3269","#,
+            r#""token_endpoint":"{}/login/oauth/access_token"}}"#,
+        ),
+        base
+    );
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"me\"\n\
+         credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"me\"\nkind = \"oauth2\"\n\
+         token = '{session}'\n\n"
+    );
+    write_hosts(dir.path(), Some(&name), &[entry]);
+    let out = cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["auth", "git-credential", "get"])
+        .write_stdin(format!("protocol=http\nhost={name}\n\n"))
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!said.contains("password="), "answered: {said}");
+}
+
 /// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the
 /// environment (no saved login at all) failing every command as an unknown login, where the
 /// job's token was the answer. The variable selects among saved logins; with none, the

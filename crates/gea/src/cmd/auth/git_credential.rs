@@ -428,6 +428,18 @@ fn lookup(
             });
             match refreshed {
                 Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
+                // Logged out by another gea while the renewal ran: the login is gone, and so is
+                // any credential of it. Nothing is answered, the old token least of all.
+                Err(e) if matches!(e.kind(), ErrorKind::NotAuthenticated { .. }) => {
+                    say(
+                        format!(
+                            "{} was logged out of {key} meanwhile; gea answers nothing",
+                            crate::output::table::defang_line(&login)
+                        ),
+                        Remedy::None,
+                    );
+                    return None;
+                }
                 Err(e) => {
                     warn_refresh_failed(&e);
                     credential
