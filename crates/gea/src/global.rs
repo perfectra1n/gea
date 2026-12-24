@@ -225,14 +225,23 @@ impl GlobalOpts {
         };
         match hosts.saved_login(key, &user) {
             Some(saved) => LoginChoice { login: Some(saved), by: Some(var), note: None },
-            None => LoginChoice {
-                login: None,
-                by: None,
-                note: Some(format!(
-                    "note: {var} names {}, which is no login on {key}; using {key}'s own login",
-                    crate::output::table::defang_line(&user)
-                )),
-            },
+            None => {
+                // Said with what is used instead: the host's own login, or none at all.
+                let instead = match hosts.resolve_login(key, None) {
+                    Ok(own) => {
+                        format!("using its own login {}", crate::output::table::defang_line(&own))
+                    }
+                    Err(_) => "no login was chosen".to_owned(),
+                };
+                LoginChoice {
+                    login: None,
+                    by: None,
+                    note: Some(format!(
+                        "note: {var} names {}, which is no login on {key}; {instead}",
+                        crate::output::table::defang_line(&user)
+                    )),
+                }
+            }
         }
     }
 

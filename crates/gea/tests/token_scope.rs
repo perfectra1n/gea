@@ -2377,6 +2377,8 @@ fn an_environment_user_not_saved_here_leaves_the_active_login() {
     assert!(out.status.success(), "{said}");
     assert!(heads(&seen).iter().all(|h| h.contains("me-token")), "{:?}", heads(&seen));
     assert!(said.contains("GEA_USER") && said.contains("bob"), "{said}");
+    // Naming the login used in its place, as the host saves it.
+    assert!(said.contains("using its own login me"), "{said}");
     let out =
         cmd(dir.path()).args(["--login", "bob", "api", "user", "--no-retry"]).output().unwrap();
     assert!(!out.status.success());
