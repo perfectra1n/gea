@@ -182,6 +182,28 @@ fn every_command_is_refused_on_a_guessed_instance() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Bug this prevents: `repo set-default` reading only a remote's first URL, so a remote whose
+/// SSH fetch URL is on either instance but whose push URL names one plainly was refused as on
+/// several. Every URL is read, as resolution reads them: one plain URL settles it.
+#[test]
+fn set_default_reads_every_url_of_a_remote() {
+    seam::tie();
+    let fake = Arc::new(transport(&[]));
+    let split = || {
+        FakeGit::repo().with_branch("feature").with_split_remote(
+            "origin",
+            "git@forge.test:o/r.git",
+            "https://forge.test/o/r.git",
+        )
+    };
+    let (result, _) =
+        run_argv_withholding(&["repo", "set-default", "o/r", "--dry-run"], fake, split);
+    assert!(
+        !result.as_ref().is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. })),
+        "{result:?}"
+    );
+}
+
 /// What names nobody's data (the instance's version and settings, the signed-in user) still
 /// goes to the active instance, as it does anywhere.
 #[test]

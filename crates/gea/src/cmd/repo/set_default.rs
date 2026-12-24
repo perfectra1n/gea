@@ -64,6 +64,8 @@ pub(crate) struct Candidate {
     pub remote: String,
     pub slug: Option<RepoSlug>,
     pub url: String,
+    /// Every URL of the remote (fetch and push), read as resolution reads them.
+    pub urls: Vec<String>,
     pub score: u8,
 }
 
@@ -248,7 +250,14 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
             remote_url::Resolution::Matched { slug, .. } => Some(slug),
             _ => None,
         });
-        out.push(Candidate { score: remote_score(&remote.name), remote: remote.name, slug, url });
+        let urls = remote.urls().map(str::to_owned).collect();
+        out.push(Candidate {
+            score: remote_score(&remote.name),
+            remote: remote.name,
+            slug,
+            url,
+            urls,
+        });
     }
     // Same ordering as the resolver's, so the picker's first entry is the one that would have been
     // chosen automatically. A picker that offered them in a different order would quietly teach the
@@ -269,11 +278,13 @@ fn record_on(
     // a hostname several saved instances share is on either, and `base` would settle nothing.
     let targets = rt.remote_targets();
     let plainly_here = |c: &Candidate| {
-        matches!(
-            gitea_core::context::remote_url::resolve(&c.url, &targets),
-            gitea_core::context::remote_url::Resolution::Matched { host: on, slug: named }
-                if on == host && named.same_repo(slug)
-        )
+        c.urls.iter().any(|url| {
+            matches!(
+                gitea_core::context::remote_url::resolve(url, &targets),
+                gitea_core::context::remote_url::Resolution::Matched { host: on, slug: named }
+                    if on == host && named.same_repo(slug)
+            )
+        })
     };
     // On that remote itself: another naming the same repository may be the one on several.
     if let Some(c) = candidates.iter().find(|c| plainly_here(c)) {
@@ -309,7 +320,14 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
     use gitea_core::context::remote_url::{Resolution, resolve};
     let targets = rt.remote_targets();
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
-        if let Resolution::Ambiguous { url, hosts } = resolve(&c.url, &targets) {
+        // On several only when no URL of the remote names one instance plainly.
+        let plain =
+            c.urls.iter().any(|u| matches!(resolve(u, &targets), Resolution::Matched { .. }));
+        let several = c.urls.iter().find_map(|u| match resolve(u, &targets) {
+            Resolution::Ambiguous { url, hosts } => Some((url, hosts)),
+            _ => None,
+        });
+        if let Some((url, hosts)) = several.filter(|_| !plain) {
             if !matches!(rt.host_source(), crate::runtime::HostSource::Flag) {
                 return Err(gitea_core::context::ambiguous_remote(&c.remote, &url, &hosts));
             }
@@ -420,6 +438,7 @@ mod tests {
             remote: "orig\u{200b}in".to_owned(),
             slug: None,
             url: "https://git.example.org/x\u{1b}]0;t\u{7}".to_owned(),
+            urls: Vec::new(),
             score: 0,
         };
         let label = c.label();
@@ -432,6 +451,7 @@ mod tests {
             remote: remote.to_owned(),
             slug: slug.map(|s| s.parse().expect("a slug")),
             url: format!("https://git.example.org/{}", slug.unwrap_or("weird/thing")),
+            urls: Vec::new(),
             score: remote_score(remote),
         }
     }
