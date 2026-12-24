@@ -361,3 +361,30 @@ fn what_a_check_says_is_masked_where_it_is_shown_and_said_once() {
     assert_eq!(checks[0].status, super::check::Status::Ok, "{account}");
     assert!(!connection.contains("s3cr3t"), "{connection}");
 }
+
+/// Bug this prevents: a warning left out of the report because it masks to what a check
+/// already says, though it is another: two passwords mask alike, and what they are about does
+/// not. Warnings are told apart as they are, and masked only where they are shown.
+#[test]
+fn a_warning_is_told_apart_from_what_a_check_says_before_masking() {
+    use super::check::{Check, CheckName, Status};
+    use crate::runtime::{About, Warned};
+    let typed = gitea_core::http::redact::Typed::of([
+        "https://u:passwordone@h.example/o/r",
+        "https://u:passwordtwo@h.example/o/r",
+    ]);
+    crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
+    let mut checks = vec![Check::ok(
+        CheckName::Account,
+        "fine; cannot reach https://u:passwordone@h.example/o/r",
+    )];
+    let headline = "cannot reach https://u:passwordtwo@h.example/o/r".to_owned();
+    super::online::absorb(
+        &mut checks,
+        &[Warned { about: About::Credential, headline, remedy: None }],
+    );
+    let shown = checks[0].shown_detail();
+    crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = None);
+    assert_eq!(checks[0].status, Status::Warning, "{shown}");
+    assert!(!shown.contains("password"), "{shown}");
+}

@@ -34,8 +34,11 @@ const HEAD: &str = "s3cr3t";
 const TAIL: &str = "z9tail";
 
 /// What may stand between the halves, each a character some reading of an address stops at.
-const BETWEEN: &[&str] =
-    &["", " ", "/", "?", "#", ",", "\\", "%2F", "%40", "\"", "'", "://", ":", "@", "-", "&", ";"];
+/// A control character among them: a message shows one in caret form (`^A`, `^[`, `^?`).
+const BETWEEN: &[&str] = &[
+    "", " ", "/", "?", "#", ",", "\\", "%2F", "%40", "\"", "'", "://", ":", "@", "-", "&", ";",
+    "\u{1}", "\u{1b}", "\u{7f}",
+];
 
 /// Where the password is typed. `PW` is replaced by it.
 const SHAPES: &[&str] = &[

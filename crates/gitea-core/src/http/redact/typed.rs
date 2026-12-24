@@ -230,6 +230,12 @@ const MOST_STARTS: usize = 4;
 const SPLITS: &[char] =
     &[' ', ',', '/', '\\', '?', '#', ';', '&', '"', '\'', ':', '@', '=', '\t', '%', '+'];
 
+/// Whether a reader may split a password at `c`: one of [`SPLITS`], or a control character (C0,
+/// DEL, C1), which a message shows escaped, in caret form.
+fn splits(c: char) -> bool {
+    SPLITS.contains(&c) || c.is_control()
+}
+
 impl Typed {
     /// The credentials in `values`: arguments as typed, and the addresses the environment holds.
     ///
@@ -269,7 +275,7 @@ impl Typed {
                 let long = |p: &&str| {
                     p.chars().count() >= SHORTEST_PIECE && !p.bytes().all(|b| b.is_ascii_digit())
                 };
-                own.extend(variant.split(SPLITS).filter(long).map(str::to_owned));
+                own.extend(variant.split(splits).filter(long).map(str::to_owned));
                 for (spelling_rank, (primary, spelled)) in
                     spellings(&variant).into_iter().enumerate()
                 {
@@ -345,6 +351,12 @@ impl Typed {
     /// `bytes` masked as standard error (`stderr`) or standard output masks them.
     pub fn masked_in(&self, bytes: &[u8], stderr: bool) -> Vec<u8> {
         self.matcher(stderr).masked(bytes).unwrap_or_else(|| bytes.to_vec())
+    }
+
+    /// Whether a credential standard error (`stderr`) or output looks for holds a newline, so a
+    /// writer passing on whole lines must keep back what could be the start of one.
+    pub fn spans_lines(&self, stderr: bool) -> bool {
+        self.matcher(stderr).needles.iter().any(|n| n.text.contains(&b'\n'))
     }
 
     /// Whether anything is masked on standard output.
@@ -823,9 +835,11 @@ fn variants(secret: &str) -> Vec<String> {
 
 /// How `s` is spelled where a message, a request's path, a JSON report or a shell prints it.
 ///
-/// Each with whether it is primary: as typed, quoted as Rust and JSON quote it, shell-quoted, and
-/// percent-encoded as a path segment and as a path. Those come first, and every credential has
-/// them whatever the cap.
+/// Each with whether it is primary. Every encoding of it (as typed, percent-encoded as a path
+/// segment and as a path, in either case of hex, as a form and as a URL has it) is escaped by
+/// each of [`ESCAPES`], the very functions output escapes text with, once and then twice over:
+/// a new escaping added there is a new spelling here. Once over a primary encoding is primary,
+/// and every credential has those whatever the cap.
 fn spellings(s: &str) -> Vec<(bool, String)> {
     let encodings = [
         (true, s.to_owned()),
@@ -840,21 +854,31 @@ fn spellings(s: &str) -> Vec<(bool, String)> {
     ];
     let mut out = Vec::new();
     for (primary, encoded) in encodings {
-        let quoted_once = quoted(&encoded);
-        let shell = encoded.replace('\'', r"'\''");
-        // serde_json escapes otherwise than Rust does: a control character as `\u0001`, and
-        // nothing beyond ASCII.
-        let json_once = json(&encoded);
-        out.push((primary, encoded.clone()));
-        out.push((primary, quoted_once.clone()));
-        out.push((primary, json_once.clone()));
-        out.push((primary, shell.clone()));
-        out.push((false, quoted(&quoted_once)));
-        out.push((false, json(&json_once)));
-        out.push((false, quoted(&shell)));
+        let once: Vec<String> = ESCAPES.iter().map(|(_, escape)| escape(&encoded)).collect();
+        out.extend(once.iter().map(|spelled| (primary, spelled.clone())));
+        for spelled in &once {
+            out.extend(ESCAPES.iter().map(|(_, escape)| (false, escape(spelled))));
+        }
     }
     out
 }
+
+/// One way output escapes text it prints.
+type Escape = fn(&str) -> String;
+
+/// Every way output escapes text it prints: a message quoting a value as Rust does (`{:?}`), a
+/// JSON report (serde_json, which escapes a control character as `\u0001` and nothing beyond
+/// ASCII), a command to paste in single quotes, and the defanging every message, cell and
+/// prompt goes through ([`crate::text`]: a control character in caret form, `^A`, `^[`, `^?`;
+/// a name's and prose's sets). As typed first.
+const ESCAPES: &[(&str, Escape)] = &[
+    ("as typed", str::to_owned),
+    ("Rust", quoted),
+    ("JSON", json),
+    ("shell", |s| s.replace('\'', r"'\''")),
+    ("a name, defanged", |s| crate::text::escape_unprintable(s).into_owned()),
+    ("prose, defanged", |s| crate::text::escape_unprintable_text(s).into_owned()),
+];
 
 /// `s` with the hex digits of its percent escapes in lower case.
 fn lower_hex(s: &str) -> String {
@@ -1410,5 +1434,28 @@ mod tests {
         let typed = Typed::of(["ssh://u:s3cr3t\\z9tail@h.example/o/r"]);
         let said = typed.masked("\"ssh://u:s3cr3tz9tail@h.example/o/r\" is not a command");
         assert!(!said.contains("s3cr3tz9tail"), "{said}");
+    }
+
+    /// **Security.** Bug this prevents: a password with a control character in it printed on
+    /// stderr, where every message is defanged first and the character shows in caret form
+    /// (`^A`, `^[`, `^?`), a spelling no needle had.
+    #[test]
+    fn a_password_with_a_control_character_is_masked_as_defanged() {
+        for control in ['\u{1}', '\u{1b}', '\u{7f}', '\u{85}'] {
+            let password = format!("s3cr3t{control}z9tail");
+            let typed = Typed::of([format!("https://u:{password}@h.example/o/r")]);
+            let name = crate::text::escape_unprintable(&password).into_owned();
+            let prose = crate::text::escape_unprintable_text(&password).into_owned();
+            for text in
+                [name.clone(), prose, format!("{name:?}"), json(&name), format!("{:?}", password)]
+            {
+                for said in [typed.masked(&text), typed.masked_whole(&text)] {
+                    assert!(
+                        !said.contains("z9tail") && !said.contains("s3cr3t"),
+                        "{control:?}: {text} -> {said}"
+                    );
+                }
+            }
+        }
     }
 }

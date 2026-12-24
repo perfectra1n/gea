@@ -55,6 +55,11 @@ jaq-core.workspace = true
 jaq-json.workspace = true
 jaq-std.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# The console's VT mode, for colours written through gea's own stderr writer, which anstream
+# cannot translate for a console it does not see; already in the tree through anstream.
+anstyle-query = "1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # The effective uid, which a credential's `--output` file must be owned by, and a descriptor's

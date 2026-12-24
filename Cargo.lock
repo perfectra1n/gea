@@ -1460,6 +1460,7 @@ version = "0.3.0"
 dependencies = [
  "anstream",
  "anstyle",
+ "anstyle-query",
  "assert_cmd",
  "bytes",
  "clap",

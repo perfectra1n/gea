@@ -590,8 +590,11 @@ thread_local! {
 /// Standard error: the one way anything reaches it (a source scan, `tests/source_stderr.rs`,
 /// keeps it that way), with what was typed masked ([`hide_typed`]).
 ///
-/// What is written is held a line at a time, since a credential is never split across lines but
-/// may be across writes, and the rest is passed on when the writer is flushed or dropped.
+/// The whole message is held until the writer is flushed or dropped, and then passed on in one
+/// write, so a block of lines is never interleaved with another thread's ([`Masking::message`]);
+/// past 1 MiB it is passed on in parts. So nothing reaches the terminal before that: a caller
+/// that waits on something after writing (a prompt, a browser, a server) flushes or drops the
+/// writer first, as every caller does.
 pub fn stderr() -> Box<dyn Write> {
     Box::new(Masking::message(TYPED.get(), Box::new(raw_stderr())))
 }
@@ -613,8 +616,18 @@ fn raw_stderr() -> io::Stderr {
 
 /// [`stderr`] for text styled with ANSI escapes, which are dropped where stderr is no terminal
 /// that shows them, as anstream decides for the process's stderr.
+///
+/// On Windows the console is put in its VT mode first, where colours are wanted: the writer is
+/// no console of its own, so anstream cannot translate the escapes for one, and passes them on.
 pub fn styled_stderr() -> anstream::AutoStream<Box<dyn Write>> {
-    anstream::AutoStream::new(stderr(), anstream::AutoStream::choice(&io::stderr()))
+    let choice = anstream::AutoStream::choice(&io::stderr());
+    #[cfg(windows)]
+    let choice = match choice {
+        anstream::ColorChoice::Never => choice,
+        _ if anstyle_query::windows::enable_ansi_colors() == Some(true) => choice,
+        _ => anstream::ColorChoice::Never,
+    };
+    anstream::AutoStream::new(stderr(), choice)
 }
 
 /// The process's standard output for text styled with ANSI escapes (clap's `--help`), dropped
@@ -816,7 +829,19 @@ impl Write for Masking<'_> {
         if self.lines
             && let Some(last) = buf.iter().rposition(|&b| b == b'\n')
         {
-            self.pass(before + last + 1)?;
+            let line_end = before + last + 1;
+            let cut = match self.typed {
+                // A credential may hold a newline: keep back what could be the start of one,
+                // and cut before any that would straddle the end of the lines.
+                Some(typed) if typed.spans_lines(self.stderr) => {
+                    let keep = typed.longest(self.stderr).saturating_sub(1);
+                    let upto = line_end.min(self.held.len().saturating_sub(keep));
+                    typed.cut(&self.held, upto, self.stderr)
+                }
+                Some(typed) => typed.cut(&self.held, line_end, self.stderr),
+                None => line_end,
+            };
+            self.pass(cut)?;
         }
         if self.held.len() > self.hold {
             self.pass_safely()?;
@@ -1808,6 +1833,20 @@ mod tests {
             assert!(out.held.len() < 3 * 64 * 1024, "{}", out.held.len());
         }
         assert!(counted.0.borrow().0 > 1);
+    }
+
+    /// **Security.** Bug this prevents: a password with a newline in it passed on a line at a
+    /// time, so neither line held it whole and neither was masked.
+    #[test]
+    fn output_never_passes_a_line_that_ends_inside_a_password() {
+        let typed = Typed::of(["https://u:s3cr3t\nz9tail@h.example/o/r"]);
+        let counted = Counting::default();
+        let mut out = Masking::output(&typed, Box::new(counted.clone()));
+        out.write_all(b"a s3cr3t\n").unwrap();
+        out.write_all(b"z9tail b\nnext\n").unwrap();
+        drop(out);
+        let said = String::from_utf8(counted.0.borrow().1.clone()).unwrap();
+        assert_eq!(said, "a <redacted> b\nnext\n");
     }
 
     /// Bug this prevents: a long line cut where a password stood, so neither half was masked.
