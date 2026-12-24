@@ -4444,6 +4444,27 @@ kind = "pat"
         assert!(saved.contains("authorization"), "{saved}");
     }
 
+    /// Bug this prevents: this run removing a host's last header (its `[hosts.headers]` left
+    /// empty, so not written) while another gea added another header there, and the merge
+    /// dropping the whole table, the other's header with it. What the other added stays.
+    #[test]
+    fn a_header_another_gea_added_to_a_table_this_run_emptied_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let with = |headers: &str| {
+            V026.replace(
+                "credential_store = \"file\"\n",
+                &format!("credential_store = \"file\"\n\n[hosts.headers]\n{headers}"),
+            )
+        };
+        let mut h = load_text(&dir, &with("x-a = \"1\"\n"));
+        std::fs::write(dir.path().join(HOSTS_FILE), with("x-a = \"1\"\nx-b = \"2\"\n")).unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "x-a:", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("x-b") && !saved.contains("x-a"), "{saved}");
+    }
+
     #[test]
     fn login_debug_never_prints_the_token() {
         let l = Login {

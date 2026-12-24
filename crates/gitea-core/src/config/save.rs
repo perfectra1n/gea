@@ -156,9 +156,18 @@ fn one(
     }
 }
 
-/// What is left of an entry this run removed: a host another gea has logged in to meanwhile keeps
-/// that login.
+/// What is left of a value this run removed: a host another gea has logged in to meanwhile keeps
+/// that login; a table (a host's headers, left empty and so not written) keeps what another gea
+/// added to it, every key the file as read did not have. A plain value this run removed stays
+/// removed.
 fn left(base: Option<&Value>, mut theirs: Value) -> Option<Value> {
+    if name(&theirs).is_none()
+        && let Value::Table(table) = &mut theirs
+    {
+        let before = base.and_then(Value::as_table);
+        table.retain(|k, _| before.is_none_or(|b| !b.contains_key(k)));
+        return (!table.is_empty()).then_some(theirs);
+    }
     let logins = |v: &Value| v.get("logins").and_then(Value::as_array).cloned().unwrap_or_default();
     let before = base.map(&logins).unwrap_or_default();
     let mut since = logins(&theirs);
