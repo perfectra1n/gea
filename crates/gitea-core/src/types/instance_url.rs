@@ -76,30 +76,7 @@ fn credentials(raw: &str, how: Sureness) -> bool {
         let Some((user, password)) = userinfo.split_once(':') else { return false };
         // A user name of RFC 3986's userinfo characters (unreserved, sub-delims, `%` escapes),
         // or none, a token's usual shape (`:TOKEN@host/…`).
-        let plausible = |u: &str| {
-            u.bytes().all(|b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(
-                        b,
-                        b'.' | b'-'
-                            | b'_'
-                            | b'~'
-                            | b'%'
-                            | b'!'
-                            | b'$'
-                            | b'&'
-                            | b'\''
-                            | b'('
-                            | b')'
-                            | b'*'
-                            | b'+'
-                            | b','
-                            | b';'
-                            | b'='
-                    )
-            })
-        };
-        if !plausible(user)
+        if !is_plausible_user(user)
             || password.is_empty()
             || userinfo.chars().any(|c| c.is_whitespace() || c == '/')
         {
@@ -171,6 +148,40 @@ pub fn unwrapped(raw: &str) -> &str {
     &raw[start..end.max(start)]
 }
 
+/// Whether `user` is a user name of RFC 3986's userinfo characters (unreserved, sub-delims,
+/// `%` escapes), or none, a token's usual shape (`:TOKEN@host/…`): what [`carries_credentials`]
+/// and `http::redact::Typed` read as the login of an address.
+pub(crate) fn is_plausible_user(user: &str) -> bool {
+    user.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'-'
+                    | b'_'
+                    | b'~'
+                    | b'%'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
+    })
+}
+
+/// Whether `h` is a host name of any shape, one word (`gitea`), `_` in a label (`gitea_web`),
+/// dotted or an IPv4 address: letters, digits, `.`, `-` and `_`. What [`carries_credentials`]
+/// and `http::redact::Typed` read after an `@` where an authority starts.
+pub(crate) fn is_host_name(h: &str) -> bool {
+    !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 /// Whether `authority` is surely a host, with `path` after it or not: a dotted name ending in an
 /// alphabetic top-level domain or an IPv4 address, with a path after it; or a name, address or
 /// `[…]` IPv6 address with a `:PORT`, a bracketed one with a path too.
@@ -181,10 +192,7 @@ fn real_host(authority: &str, path: bool) -> bool {
             !inside.is_empty() && (port || (path && after.is_empty()))
         });
     }
-    let name = |h: &str| {
-        !h.is_empty()
-            && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    };
+    let name = is_host_name;
     let labels: Vec<&str> = authority.split('.').collect();
     let ipv4 = labels.len() == 4 && labels.iter().all(|l| digits(l) && l.len() <= 3);
     let tld = labels.len() > 1

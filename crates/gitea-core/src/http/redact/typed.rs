@@ -147,6 +147,31 @@ impl Matcher {
     }
 }
 
+/// Where a `%XX` escape or a terminal's escape sequence (`ESC [ … m`) that `cut` falls inside
+/// starts, or `cut`.
+fn escape_start(held: &[u8], cut: usize) -> usize {
+    let before = &held[..cut];
+    if before.ends_with(b"%") {
+        return cut - 1;
+    }
+    if let [.., b'%', hex] = before
+        && hex.is_ascii_hexdigit()
+    {
+        return cut - 2;
+    }
+    let from = cut.saturating_sub(32);
+    if let Some(esc) = before[from..].iter().rposition(|&b| b == 0x1b) {
+        let esc = from + esc;
+        let inside = &held[esc + 1..cut];
+        let open = inside.is_empty()
+            || (inside[0] == b'[' && inside[1..].iter().all(|b| b.is_ascii_digit() || *b == b';'));
+        if open {
+            return esc;
+        }
+    }
+    cut
+}
+
 /// Whether the match of `needle` at `at..end` in `text` stands alone, as [`Matcher::masked`]
 /// masks it: not inside a longer word, unless its address's own delimiters are around it.
 fn stands_alone(text: &[u8], at: usize, end: usize, needle: &Needle) -> bool {
@@ -336,8 +361,23 @@ impl Typed {
 
     /// Where `held` may be cut at or before `cut` without cutting in two a credential (or on
     /// standard error a piece of one) that it holds whole.
+    ///
+    /// Nor inside a `%XX` escape or a colour's escape sequence: either may be what makes a
+    /// password after it a word of its own, and the part after the cut would not see it.
     pub fn cut(&self, held: &[u8], cut: usize, stderr: bool) -> usize {
-        self.matcher(stderr).cut(held, cut)
+        let matcher = self.matcher(stderr);
+        // Each step moves back before what it would cut, a match or an escape; together they
+        // move no further back than twice the longest needle and an escape sequence.
+        let floor = cut.saturating_sub(2 * matcher.longest() + 32);
+        let mut at = cut;
+        for _ in 0..4 {
+            let next = escape_start(held, matcher.cut(held, at));
+            if next == at {
+                break;
+            }
+            at = next;
+        }
+        at.max(floor)
     }
 
     fn matcher(&self, stderr: bool) -> &Matcher {
@@ -463,22 +503,23 @@ fn bare(value: &str, out: &mut Found) {
     if value.contains(char::is_whitespace) {
         return;
     }
-    let Some((login, rest)) = value.split_once(':') else { return };
-    if !is_plain_login(login) {
+    // The first `@` an authority follows ends the userinfo: a password may hold an `@`, which
+    // no host follows, and a path after the authority may hold one too (`…/@scope/pkg`).
+    for (at, _) in value.match_indices('@') {
+        let Some((login, password)) = value[..at].split_once(':') else { continue };
+        // `C:/…/node_modules/@types/…` is a path: no password starts with a `/`.
+        if password.is_empty() || password.starts_with('/') || !is_plain_login(login) {
+            continue;
+        }
+        if !authority_follows(&value[at + 1..]) {
+            continue;
+        }
+        // An authority follows the `@`, so `john.doe:2024/…` is a login and a password, not a
+        // host and a port.
+        if !is_no_password(login, password, false) {
+            out.passwords.push(password.to_owned());
+        }
         return;
-    }
-    let Some(at) = rest
-        .rmatch_indices('@')
-        .map(|(at, _)| at)
-        .find(|&at| host_and_path_follow(&rest[at + 1..]))
-    else {
-        return;
-    };
-    let password = &rest[..at];
-    // A host and a path follow the `@`, so `john.doe:2024/…` is a login and a password, not a
-    // host and a port.
-    if !password.is_empty() && !is_no_password(login, password, false) {
-        out.passwords.push(password.to_owned());
     }
 }
 
@@ -548,17 +589,22 @@ fn at_most(s: &str, most: usize) -> &str {
 /// after a login's `:`, or a token where the login goes.
 fn span(value: &str, start: usize, at: usize, out: &mut Found) {
     let rest = &value[start..];
-    // A host follows the `@`: what stands before it is a login and a password, even when it
-    // reads as a host and a port too (`john.doe:2024/pass@h.example`).
-    let logs_in = host_follows(&value[at + 1..]);
+    let span = &value[start..at];
+    // Where the authority is, right after the `//`, any host after the `@` makes it a login
+    // (`gitea`, `gitea_web:3000`). Past it, in a path or a query, a `login:pass@` needs a real
+    // host after it: `…/packages/@scope/pkg` is a path's. Either way, what stands before the
+    // `@` is then a login and a password, even when it reads as a host and a port too
+    // (`john.doe:2024/pass@h.example`).
+    let in_a_path = span.contains(['/', '?', '#']);
+    let after = &value[at + 1..];
+    let logs_in = if in_a_path { host_follows(after) } else { host_name(after).is_some() };
     // `https://h.example/src/a@b`: what follows the `//` is a host, and the `@` is in a path.
     // `// ask @bob` is a comment.
     if (opens_with_a_host(rest) && !logs_in) || rest.starts_with(char::is_whitespace) {
         return;
     }
-    let span = &value[start..at];
     // A password with a space in it: a host follows, or it is prose.
-    if span.contains(char::is_whitespace) && !host_follows(&value[at + 1..]) {
+    if span.contains(char::is_whitespace) && !logs_in {
         return;
     }
     let mut colons = 0;
@@ -610,12 +656,42 @@ fn looks_like_a_token(s: &str) -> bool {
 
 /// Whether `login`, what stands before the `:` of a `user:pass@host/path` with no `//`, is a
 /// plain name: letters, digits, `.`, `_` and `-`, and not a scheme such as `mailto`.
+///
+/// A name of userinfo's characters, as [`crate::types::carries_credentials`] reads one, or none
+/// (`:TOKEN@host/…`), and no scheme.
 fn is_plain_login(login: &str) -> bool {
     const SCHEMES: &[&str] =
         &["mailto", "tel", "sip", "sips", "xmpp", "news", "urn", "data", "file", "http", "https"];
-    !login.is_empty()
-        && login.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    crate::types::instance_url::is_plausible_user(login)
         && !SCHEMES.iter().any(|s| login.eq_ignore_ascii_case(s))
+}
+
+/// Whether `after`, what follows the `@` of a value that is an address whole, is its authority:
+/// a host name of any shape ([`crate::types::instance_url::is_host_name`]), a bracketed address, with a path,
+/// a query or a fragment after it, or a `:PORT` with or without one; or `localhost`, whatever
+/// follows. A dotted name alone (`team@example.com`) is as much a mail address, and is none.
+fn authority_follows(after: &str) -> bool {
+    let head = at_most(after, LONGEST_HOST + 8);
+    let end = head.find(['/', '?', '#']).unwrap_or(head.len());
+    let authority = &head[..end];
+    let ends = end < head.len();
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((inside, rest)) if !inside.is_empty() => (&authority[..inside.len() + 2], rest),
+            _ => return false,
+        },
+        None => authority.split_once(':').map_or((authority, ""), |(h, p)| (h, p)),
+    };
+    let bracketed = host.starts_with('[');
+    if !bracketed && !crate::types::instance_url::is_host_name(host) {
+        return false;
+    }
+    let port = port.strip_prefix(':').unwrap_or(port);
+    let with_port = !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit());
+    if !port.is_empty() && !with_port {
+        return false;
+    }
+    with_port || ends || host.eq_ignore_ascii_case("localhost") || (bracketed && ends)
 }
 
 /// The host name `after` starts with, read no further than a host can be long, and what follows
@@ -629,8 +705,8 @@ fn host_name(after: &str) -> Option<(&str, Option<char>)> {
         return None;
     }
     let name = &head[..end];
-    let named = !name.is_empty()
-        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'));
+    let bracketed = name.starts_with('[') && name.ends_with(']') && name.len() > 2;
+    let named = bracketed || crate::types::instance_url::is_host_name(name);
     named.then(|| (name, head[end..].chars().next()))
 }
 
@@ -641,23 +717,6 @@ fn is_a_host(name: &str) -> bool {
     dotted
         || (name.starts_with('[') && name.ends_with(']'))
         || name.eq_ignore_ascii_case("localhost")
-}
-
-/// Whether `after`, what follows an `@`, is a host and a path: `h.example/o/r`, `h:3000/o/r`.
-fn host_and_path_follow(after: &str) -> bool {
-    let Some((name, next)) = host_name(after) else { return false };
-    if !is_a_host(name) {
-        return false;
-    }
-    match next {
-        Some('/') => true,
-        Some(':') => {
-            let port = &after[name.len() + 1..];
-            let digits = port.bytes().take(6).take_while(u8::is_ascii_digit).count();
-            digits > 0 && port.as_bytes().get(digits) == Some(&b'/')
-        }
-        _ => false,
-    }
 }
 
 /// Whether `after`, what follows an `@`, starts with a host ([`is_a_host`]).
@@ -743,17 +802,19 @@ fn opens_with_a_host(rest: &str) -> bool {
     bracketed || plain
 }
 
-/// `secret`, and what a reader may have made of it before printing: decoded, a `\` read as a
-/// `/`, spaces turned into `-` as a wiki page's title has them.
-/// Where [`variants`] puts the decoded spelling, after the four of the one as typed.
-const DECODED: usize = 4;
+/// Where [`variants`] puts the decoded spelling, after the five of the one as typed.
+const DECODED: usize = 5;
 
+/// `secret`, and what a reader may have made of it before printing: decoded, a `\` read as a
+/// `/` (`gea api`) or taken away as a shell's escape (an alias's words), spaces turned into `-`
+/// as a wiki page's title has them, or into `+`.
 fn variants(secret: &str) -> Vec<String> {
     let decoded = super::percent_decoded(secret).into_owned();
     let mut out = Vec::new();
     for base in [secret.to_owned(), decoded] {
         out.push(base.clone());
         out.push(base.replace('\\', "/"));
+        out.push(base.replace('\\', ""));
         out.push(base.replace(' ', "-"));
         out.push(base.replace(' ', "+"));
     }
@@ -1262,6 +1323,92 @@ mod tests {
         let typed = Typed::of(["https://u:------,abcdefgh@h.example/o/r"]);
         let held = vec![b'-'; 4096];
         let cut = typed.cut(&held, 4000, true);
-        assert!(cut >= 4000 - 2 * typed.longest(true), "{cut}");
+        assert!(cut >= 4000 - 2 * typed.longest(true) - 32, "{cut}");
+    }
+
+    /// **Security.** Bug this prevents: a password before a one-word host (`gitea`, a docker
+    /// service's name), with `_` in it, or with a port and no path, not collected, so it was
+    /// printed. Where an address starts, any host name counts; only an `@` inside a path needs a
+    /// real host after it.
+    #[test]
+    fn any_host_counts_where_an_address_starts() {
+        for (value, password) in [
+            ("ada:s3cr3t,z9tail@gitea/o/r", "s3cr3t,z9tail"),
+            ("ada:pw@gitea_web:3000/o/r", "pw"),
+            ("ada:pw@h.example:3000", "pw"),
+            ("https://u:pw with space@gitea/o/r", "pw with space"),
+            ("https://ada:s3cr3tpw@gitea_web:3000", "s3cr3tpw"),
+            ("--repo=ada:s3cr3tpw@gitea/o/r", "s3cr3tpw"),
+            (":s3cr3ttok3n@gitea/o/r", "s3cr3ttok3n"),
+            ("ada:s3cr3tpw@localhost", "s3cr3tpw"),
+            ("ada:s3cr3tpw@[::1]:3000/o/r", "s3cr3tpw"),
+        ] {
+            let typed = Typed::of([value]);
+            let text = format!("GET u:{password}@host");
+            assert_eq!(typed.masked(&text), "GET u:<redacted>@host", "{value}");
+        }
+        for value in [
+            "http://localhost:3000/api/v1/repos/o/r/contents/packages/@scope/pkg/package.json",
+            "C:/proj/node_modules/@types/x.tgz",
+            "https://h.example/o/r/src/a:b@scope/pkg",
+            "notify:team@example.com",
+        ] {
+            let typed = Typed::of([value]);
+            assert!(typed.is_empty(), "{value}: {typed:?}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: an address `carries_credentials` refuses as one with a
+    /// password in it, whose password stderr then printed, `Typed` not reading it as one.
+    #[test]
+    fn whatever_carries_credentials_has_a_password_collected() {
+        for value in [
+            "ada:s3cr3t,z9tail@gitea/o/r",
+            "ada:pw@gitea_web:3000/o/r",
+            "ada:pw@h.example:3000",
+            ":tok3nvalue@gitea/o/r",
+            "a+b:pw12345@h.example/o/r",
+            "ada:s3cret@localhost",
+            "ada:s3cret@[::1]:3000",
+            "ada:s3cret@10.0.0.1/o/r",
+            "ada:s3cret@h.example/o/r",
+            "ada!x:s3cret@gitea:3000",
+        ] {
+            assert!(crate::types::carries_credentials(value), "{value}");
+            assert!(!Typed::of([value]).is_empty(), "{value}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: a writer's cut inside the `%XX` or the colour sequence
+    /// before a password, so the half after the cut read the password as the end of a word.
+    #[test]
+    fn a_cut_never_falls_inside_the_escape_before_a_password() {
+        let typed = Typed::of(["https://u:s3cr3tpass@h.example/o/r"]);
+        for held in [
+            &b"aaaa u%3As3cr3tpass%40h bbbb"[..],
+            &b"aaaa \x1b[1;33ms3cr3tpass\x1b[0m bbbb"[..],
+            &b"aaaa %2F%3As3cr3tpass cccc"[..],
+        ] {
+            for cut in 0..=held.len() {
+                for stderr in [false, true] {
+                    let at = typed.cut(held, cut, stderr);
+                    assert!(at <= cut);
+                    let (head, tail) = held.split_at(at);
+                    let said =
+                        [typed.masked_in(head, stderr), typed.masked_in(tail, stderr)].concat();
+                    let said = String::from_utf8_lossy(&said).into_owned();
+                    assert!(!said.contains("s3cr3tpass"), "{cut} {stderr}: {said:?}");
+                }
+            }
+        }
+    }
+
+    /// **Security.** Bug this prevents: a password with a `\` in it printed after an alias's
+    /// words were read as a shell reads them, the `\` taken away.
+    #[test]
+    fn a_password_is_masked_with_its_backslashes_taken_away() {
+        let typed = Typed::of(["ssh://u:s3cr3t\\z9tail@h.example/o/r"]);
+        let said = typed.masked("\"ssh://u:s3cr3tz9tail@h.example/o/r\" is not a command");
+        assert!(!said.contains("s3cr3tz9tail"), "{said}");
     }
 }

@@ -16,6 +16,8 @@
 //! each many more. `GEA_PROBE_REPORT=DIR` writes every leak there, a file a shard, and prints them
 //! all rather than one a leaf.
 
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -54,6 +56,11 @@ const SHAPES: &[&str] = &[
     // A login with a dot and a password that starts as a port would: no host and port.
     "john.doe:2024/PW@h.example/o/r",
     "https://john.doe:2024/PW@h.example/o/r",
+    // A one-word host, a docker service's (`gitea`, `gitea_web:3000`), and a port and no path.
+    "ada:PW@gitea/o/r",
+    "ada:PW@gitea_web:3000/o/r",
+    "ada:PW@h.example:3000",
+    "https://u:PW@gitea/o/r",
 ];
 
 /// A token where a login goes, as Gitea's are: no separator can be in one, so it is one shape.
@@ -77,6 +84,12 @@ fn shapes() -> Vec<String> {
 /// prose (`gitea_core::http::redact::Typed`).
 fn counts(shape: &str, between: &str) -> bool {
     let slashed = shape.find("u:PW").is_some_and(|at| shape[..at].ends_with('/'));
+    // A `/`, `?` or `#` in a password after a `//` reads as a path or a query, where a
+    // `login:pass@` needs a real host after it: not a one-word one.
+    let one_word = shape.contains("@gitea");
+    if slashed && one_word && between.contains(['/', '?', '#']) {
+        return false;
+    }
     slashed || (!between.contains(char::is_whitespace) && !shape.contains(' '))
 }
 
