@@ -1453,6 +1453,7 @@ fn the_callers_repository_is_left_alone() {
         "a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it",
         "a_guessed_host_is_refused_before_its_session_is_renewed",
         "a_new_pin_clears_every_older_one",
+        "completion_and_doctor_ask_no_guessed_instance",
         "local_pull_requests_take_the_checkouts_own_repository_however_named",
         "a_pin_marks_the_remote_that_names_the_repository_on_its_host",
         "a_pin_records_no_host_the_environment_named",
@@ -2024,6 +2025,41 @@ fn the_helper_answers_nothing_for_a_login_logged_out_during_its_renewal() {
         .expect("runs");
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(!said.contains("password="), "answered: {said}");
+}
+
+/// Bug this prevents: shell completion and `gea doctor` in a checkout whose remote may be on
+/// either of two saved instances asking the one in use, a guess: completion offered another
+/// instance's issues, doctor checked a repository that may not be this one. Completion offers
+/// nothing, doctor says why, and neither asks either instance anything.
+#[test]
+fn completion_and_doctor_ask_no_guessed_instance() {
+    let (active, active_seen) = recording_host();
+    let (other, other_seen) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("GEA_COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", "3")
+        .env("_CLAP_IFS", "\n")
+        .args(["--", "gea", "issue", "view", ""])
+        .output()
+        .expect("runs");
+    let offered = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        heads(&active_seen).is_empty(),
+        "completion asked: {:?} {offered}",
+        heads(&active_seen)
+    );
+    let out = cmd(dir.path()).current_dir(&clone).args(["doctor"]).output().expect("runs");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("more than one saved instance"), "{said}");
+    assert!(heads(&active_seen).is_empty(), "{:?}", heads(&active_seen));
+    assert!(heads(&other_seen).is_empty(), "{:?}", heads(&other_seen));
 }
 
 /// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the

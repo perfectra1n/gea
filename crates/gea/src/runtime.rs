@@ -371,9 +371,15 @@ impl Runtime {
         crate::session::begin_inspect();
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(seam, globals);
+            let rt = testing::runtime(seam, globals)?;
+            refuse_a_tie(rt.tied.as_ref(), &rt.source)?;
+            return Ok(rt);
         }
-        Self::build(globals, Self::stage(globals)?, Mode::Inspect(how))
+        // A host only guessed is asked nothing, as by any command: doctor reports why instead,
+        // and completion offers nothing.
+        let staged = Self::stage(globals)?;
+        refuse_a_tie(staged.selection.tied.as_ref(), &staged.selection.source)?;
+        Self::build(globals, staged, Mode::Inspect(how))
     }
 
     /// [`Runtime::inspect`], if `gate` lets it go on once the configuration and the selection
@@ -389,15 +395,18 @@ impl Runtime {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
             let staged = testing::staged()?;
-            return match gate(&staged) {
-                true => testing::runtime(seam, globals).map(Some),
-                false => Ok(None),
-            };
+            if !gate(&staged) {
+                return Ok(None);
+            }
+            let rt = testing::runtime(seam, globals)?;
+            refuse_a_tie(rt.tied.as_ref(), &rt.source)?;
+            return Ok(Some(rt));
         }
         let staged = Self::stage(globals)?;
         if !gate(&staged) {
             return Ok(None);
         }
+        refuse_a_tie(staged.selection.tied.as_ref(), &staged.selection.source)?;
         Self::build(globals, staged, Mode::Inspect(how)).map(Some)
     }
 
