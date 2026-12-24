@@ -67,6 +67,10 @@ const SHAPES: &[&str] = &[
     // A host and a port, read as a login and a password before a host and a path.
     "john.doe:2024/PW@gitea/o/r",
     "https://john.doe:2024/PW@gitea/o/r",
+    // A login that is a mail address, and a dotted host with nothing after it.
+    "alice@corp.com:PW@h.example/o/r",
+    "https://alice@corp.com:PW@h.example/o/r",
+    "u:PW@h.example",
 ];
 
 /// A token where a login goes, as Gitea's are: no separator can be in one, so it is one shape.
@@ -108,6 +112,8 @@ fn per_argument() -> (usize, usize, usize, usize) {
 struct Run {
     argv: Vec<String>,
     env: Vec<(String, String)>,
+    /// An alias `probed` saved with this expansion, which the run's argv names.
+    alias: Option<String>,
 }
 
 /// One place a value goes: a positional, by its position among them, or a flag.
@@ -244,7 +250,7 @@ fn runs() -> Vec<Run> {
     let mut next = |count: usize, runs: &mut Vec<Run>, make: &dyn Fn(&str, bool) -> Vec<String>| {
         for _ in 0..count {
             let value = &shapes[turn % shapes.len()];
-            runs.push(Run { argv: make(value, turn % 2 == 1), env: Vec::new() });
+            runs.push(Run { argv: make(value, turn % 2 == 1), env: Vec::new(), alias: None });
             turn += 1;
         }
     };
@@ -324,9 +330,16 @@ fn runs() -> Vec<Run> {
                 }
                 let value = shape.replace("PW", &format!("{HEAD}{between}{TAIL}"));
                 let argv = argv.iter().map(|w| w.replace("{}", &value)).collect();
-                runs.push(Run { argv, env: Vec::new() });
+                runs.push(Run { argv, env: Vec::new(), alias: None });
             }
         }
+    }
+    // Through an alias: the address is in the expansion, not on the command line.
+    for (n, value) in shapes.iter().enumerate().filter(|(n, _)| n % 5 == 0) {
+        let leaf = ["api", "pr view", "repo view", "issue list --repo"][n % 4];
+        // The expansion is split as a shell splits words: one word, in single quotes.
+        let expansion = format!("{leaf} '{}'", value.replace('\'', ""));
+        runs.push(Run { argv: vec!["probed".to_owned()], env: Vec::new(), alias: Some(expansion) });
     }
     let variables = [
         "GEA_HOST",
@@ -352,7 +365,7 @@ fn runs() -> Vec<Run> {
             let step = shapes.len().div_ceil(per_variable);
             for value in shapes.iter().skip(turn % step).step_by(step) {
                 let argv = leaf.iter().map(|w| (*w).to_owned()).collect();
-                runs.push(Run { argv, env: vec![(var.to_owned(), value.clone())] });
+                runs.push(Run { argv, env: vec![(var.to_owned(), value.clone())], alias: None });
                 turn += 1;
             }
         }
@@ -481,6 +494,10 @@ enum Said {
 /// What a run printed of the password, or `None` when it printed nothing of it. A run that does
 /// not end in time is a failure too: what it would have said is not known.
 fn leaked(home: &Path, port: u16, run: &Run, said: Said) -> Option<String> {
+    if let Some(expansion) = &run.alias {
+        let saved = format!("[aliases]\nprobed = {}\n", toml_string(expansion));
+        std::fs::write(home.join("config.toml"), saved).expect("the alias is saved");
+    }
     let mut c = gea_testenv::command(env!("CARGO_BIN_EXE_gea"));
     common_env(&mut c, home, port);
     match said {
@@ -572,6 +589,21 @@ fn a_short_password_is_no_word_of_what_stdout_says() {
     let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
     assert!(status.is_some_and(|s| s.success()), "{out}{err}");
     assert_eq!(out, "admin\n", "{err}");
+}
+
+/// `s` as a TOML basic string.
+fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// How many tests the runs are dealt out to, so that each ends well within a test's time limit

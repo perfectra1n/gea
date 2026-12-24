@@ -905,15 +905,22 @@ impl Write for Masking<'_> {
         Ok(buf.len())
     }
 
+    /// A message is passed on whole. A command's output only as far as no credential is cut:
+    /// what could be the start of one is kept back until the next write, or the end.
     fn flush(&mut self) -> io::Result<()> {
-        self.pass(self.held.len())?;
+        match self.lines {
+            true => self.pass_safely()?,
+            false => self.pass(self.held.len())?,
+        }
         self.to.flush()
     }
 }
 
 impl Drop for Masking<'_> {
+    /// Everything held is passed on at the end.
     fn drop(&mut self) {
-        let _ = self.flush();
+        let _ = self.pass(self.held.len());
+        let _ = self.to.flush();
     }
 }
 
@@ -1924,6 +1931,21 @@ mod tests {
         assert_eq!(console_choice(C::AlwaysAnsi, false), C::AlwaysAnsi);
         assert_eq!(console_choice(C::Always, true), C::Always);
         assert_eq!(console_choice(C::Never, true), C::Never);
+    }
+
+    /// **Security.** Bug this prevents: a flush of a command's output passing on what it held up
+    /// to its end, so a password that the next write finished was printed in two halves.
+    #[test]
+    fn a_flush_of_output_keeps_back_what_could_start_a_password() {
+        let typed = Typed::of(["https://u:s3cr3tpasswd,z9@h.example/o/r"]);
+        let counted = Counting::default();
+        let mut out = Masking::output(&typed, Box::new(counted.clone()));
+        out.write_all(b"a s3cr3tpa").unwrap();
+        out.flush().unwrap();
+        out.write_all(b"sswd,z9 b\n").unwrap();
+        drop(out);
+        let said = String::from_utf8(counted.0.borrow().1.clone()).unwrap();
+        assert_eq!(said, "a <redacted> b\n");
     }
 
     /// Bug this prevents: a long line cut where a password stood, so neither half was masked.

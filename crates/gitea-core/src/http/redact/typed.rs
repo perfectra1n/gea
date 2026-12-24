@@ -91,12 +91,20 @@ impl Matcher {
         }
         let automaton = self.automaton.as_ref()?;
         // What is already masked is no text to mask again.
+        // Matches come in order of their ends, and the masks in order: a cursor walks them.
         let masks: Vec<std::ops::Range<usize>> = find_all(text, MASK.as_bytes());
+        let mut mask = 0;
         let mut alone: Vec<(usize, usize, &Needle)> = Vec::new();
         for found in automaton.find_overlapping_iter(text) {
             let needle = &self.needles[found.pattern().as_usize()];
             let (at, end) = (found.start(), found.end());
-            if masks.iter().any(|m| at < m.end && m.start < end) {
+            // Masks wholly before this match are behind every later one too, as the longest
+            // needle is shorter than any gap the cursor skips back over.
+            while masks.get(mask).is_some_and(|m| m.end + self.longest <= end) {
+                mask += 1;
+            }
+            let overlaps = masks[mask..].iter().take_while(|m| m.start < end).any(|m| at < m.end);
+            if overlaps {
                 continue;
             }
             if stands_alone(text, at, end, needle) {
@@ -596,7 +604,7 @@ fn bare(value: &str, out: &mut Found) {
     // The first `@` an authority follows ends the userinfo: a password may hold an `@`, which
     // no host follows, and a path after the authority may hold one too (`…/@scope/pkg`).
     for (at, _) in value.match_indices('@') {
-        let Some((login, password)) = value[..at].split_once(':') else { continue };
+        let Some((login, password)) = split_userinfo(&value[..at]) else { continue };
         // `C:/…/node_modules/@types/…` is a path: no password starts with a `/`.
         if password.is_empty() || password.starts_with('/') || !is_plain_login(login) {
             continue;
@@ -605,9 +613,14 @@ fn bare(value: &str, out: &mut Found) {
         let port_shaped = digits > 0 && password.as_bytes().get(digits) == Some(&b'/');
         let after = &value[at + 1..];
         // `name:digits/…@X` reads as a host and a port too: a login only before a host and a
-        // path (`gitea:3000/o/r/issues?q=@me` is none).
-        let authority =
-            if port_shaped { host_and_path_follow(after) } else { authority_follows(after) };
+        // path (`gitea:3000/o/r/issues?q=@me` is none). Anything else is a login before an
+        // authority, or before a dotted host with nothing after it: the `:` is what no mail
+        // address has (`user:pass@h.example`, where `name@h.example` is none).
+        let authority = if port_shaped {
+            host_and_path_follow(after)
+        } else {
+            authority_follows(after) || bare_host(after)
+        };
         if !authority {
             continue;
         }
@@ -618,6 +631,24 @@ fn bare(value: &str, out: &mut Found) {
         }
         return;
     }
+}
+
+/// `userinfo` as a login and a password: at the first `:` after the login's last `@`, so a
+/// login may be a mail address (`alice@corp.com:pass`), or at its first `:` when none follows
+/// one, as a password may hold an `@` (`u:pa@ss`).
+fn split_userinfo(userinfo: &str) -> Option<(&str, &str)> {
+    if let Some(last_at) = userinfo.rfind('@')
+        && let Some(colon) = userinfo[last_at..].find(':')
+    {
+        let colon = last_at + colon;
+        return Some((&userinfo[..colon], &userinfo[colon + 1..]));
+    }
+    userinfo.split_once(':')
+}
+
+/// Whether `after` is a dotted host name, a real one ([`is_a_host`]), with nothing after it.
+fn bare_host(after: &str) -> bool {
+    host_name(after).is_some_and(|(name, next)| next.is_none() && is_a_host(name))
 }
 
 /// Every credential after a `//` in `value`: for each `@`, read from a few places a `//` (or the
@@ -781,21 +812,30 @@ fn looks_like_a_token(s: &str) -> bool {
 }
 
 /// Whether `login`, what stands before the `:` of a `user:pass@host/path` with no `//`, is a
-/// plain name: letters, digits, `.`, `_` and `-`, and not a scheme such as `mailto`.
-///
-/// A name of userinfo's characters, as [`crate::types::carries_credentials`] reads one, or none
-/// (`:TOKEN@host/…`), and no scheme.
+/// login: a name of userinfo's characters, as [`crate::types::carries_credentials`] reads one,
+/// or none (`:TOKEN@host/…`), or a mail address (`alice@corp.com`); and no scheme (`mailto`).
 fn is_plain_login(login: &str) -> bool {
     const SCHEMES: &[&str] =
         &["mailto", "tel", "sip", "sips", "xmpp", "news", "urn", "data", "file", "http", "https"];
-    crate::types::instance_url::is_plausible_user(login)
+    let name = match login.split_once('@') {
+        Some((name, host)) => {
+            let mail = !name.is_empty() && host.contains('.') && is_a_host(host);
+            if !mail || !crate::types::instance_url::is_host_name(host) {
+                return false;
+            }
+            name
+        }
+        None => login,
+    };
+    crate::types::instance_url::is_plausible_user(name)
         && !SCHEMES.iter().any(|s| login.eq_ignore_ascii_case(s))
 }
 
 /// Whether `after`, what follows the `@` of a value that is an address whole, is its authority:
 /// a host name of any shape ([`crate::types::instance_url::is_host_name`]), a bracketed address, with a path,
 /// a query or a fragment after it, or a `:PORT` with or without one; or `localhost`, whatever
-/// follows. A dotted name alone (`team@example.com`) is as much a mail address, and is none.
+/// follows. A dotted name alone (`team@example.com`) is as much a mail address, and is none
+/// here: [`bare_host`] takes it after a login and a password.
 fn authority_follows(after: &str) -> bool {
     let head = at_most(after, LONGEST_HOST + 8);
     let end = head.find(['/', '?', '#']).unwrap_or(head.len());
@@ -1326,10 +1366,8 @@ mod tests {
         for text in [
             "mailto:alice@corp.example",
             "write to mailto:alice@corp.example/x",
-            "Label:name@host.example",
             "cc: bob@x.example, dd: carol@y.example",
-            "Reviewed-by:alice@corp.example",
-            "ref:main@h.example",
+            "see Label:name@host.example in the log",
         ] {
             let typed = Typed::of([text]);
             assert!(typed.is_empty(), "{text}: {typed:?}");
@@ -1589,7 +1627,7 @@ mod tests {
             "http://localhost:3000/api/v1/repos/o/r/contents/packages/@scope/pkg/package.json",
             "C:/proj/node_modules/@types/x.tgz",
             "https://h.example/o/r/src/a:b@scope/pkg",
-            "notify:team@example.com",
+            "team@example.com",
         ] {
             let typed = Typed::of([value]);
             assert!(typed.is_empty(), "{value}: {typed:?}");
@@ -1865,5 +1903,42 @@ mod tests {
         let typed = Typed::unbuildable(["https://u:s3cr3tpass@h.example/o/r"]);
         assert!(typed.is_broken() && !typed.is_empty());
         assert!(!Typed::of(["https://u:s3cr3tpass@h.example/o/r"]).is_broken());
+    }
+
+    /// **Security.** Bug this prevents: a login that is a mail address
+    /// (`alice@corp.com:pass@h/o/r`), or a login and password before a dotted host with nothing
+    /// after it (`user:pass@h.example`), not read as one, so the password was printed. A `:`
+    /// before the `@` is what no plain mail address has.
+    #[test]
+    fn a_mail_address_login_and_a_bare_host_hold_a_password() {
+        for (value, password) in [
+            ("alice@corp.com:s3cr3tpass@h.example/o/r", "s3cr3tpass"),
+            ("alice@corp.com:s3cr@tpass@h.example/o/r", "s3cr@tpass"),
+            ("https://alice@corp.com:s3cr3tpass@h.example/o/r", "s3cr3tpass"),
+            ("u:s3cr3tpass@h.example", "s3cr3tpass"),
+            ("--host=u:s3cr3tpass@h.example", "s3cr3tpass"),
+            ("Label:name1234@host.example", "name1234"),
+        ] {
+            let typed = Typed::of([value]);
+            let text = format!("GET u:{password}@host");
+            assert_eq!(typed.masked(&text), "GET u:<redacted>@host", "{value}");
+        }
+        for value in ["name@h.example", "alice@corp.com", "u@h.example/o/r"] {
+            assert!(Typed::of([value]).is_empty(), "{value}");
+        }
+    }
+
+    /// Bug this prevents: masking a document full of masks and of matches, each match compared
+    /// with every mask, slow enough to stall a command's output.
+    #[test]
+    fn many_masks_and_matches_are_masked_quickly() {
+        let typed = Typed::of(["https://u:s3cr3tpass@h.example/o/r"]);
+        let text = "<redacted> s3cr3tpass ".repeat(20_000);
+        let started = std::time::Instant::now();
+        let said = typed.masked(&text);
+        let took = started.elapsed();
+        assert!(!said.contains("s3cr3tpass"));
+        eprintln!("masked in {took:?}");
+        assert!(took < std::time::Duration::from_millis(250), "{took:?}");
     }
 }

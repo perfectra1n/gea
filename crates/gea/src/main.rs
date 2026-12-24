@@ -41,10 +41,19 @@ fn main() -> ExitCode {
     }
     #[cfg(windows)]
     gea::output::stderr_shows_escapes(enable_vt_on_stderr());
+    // User aliases are expanded first, printing nothing, so that the words an alias puts on the
+    // command line are read for credentials with the ones typed. See `gea::cmd::alias`.
+    let (expanded, shadowed) = gea::cmd::alias::expand_quietly(&argv);
     // Whatever reads an address wrongly, no part of a password typed in one reaches stderr.
-    let typed = argv.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    let words = |argv: &[OsString]| -> Vec<String> {
+        argv.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect()
+    };
+    let mut typed = words(&argv);
+    if let Ok(expanded) = &expanded {
+        typed.extend(words(expanded));
+    }
     if let Err(refused) =
-        gea::output::hide_typed(typed.chain(gea::env::addresses(&gea::env::PROCESS)))
+        gea::output::hide_typed(typed.into_iter().chain(gea::env::addresses(&gea::env::PROCESS)))
     {
         // Nothing to mask is installed, so this names nothing typed: it says only that.
         let _ = writeln!(gea::output::stderr(), "{refused}");
@@ -54,7 +63,10 @@ fn main() -> ExitCode {
     if gea::output::hides_typed() {
         std::panic::set_hook(Box::new(gea::output::report_panic));
     }
-    exit::report(dispatch(&argv))
+    if let Some(warning) = &shadowed {
+        gea::cmd::alias::say_shadowed(warning);
+    }
+    exit::report(expanded.map_err(Fail::from).and_then(|expanded| dispatch(&expanded)))
 }
 
 /// Restore `SIGPIPE` to its default disposition.
@@ -114,14 +126,10 @@ fn forget_completion_request() {
     }
 }
 
+/// Run `argv`, its aliases already expanded: **before** either parse phase, because `gea prs` is
+/// not a subcommand either root knows about, and the alias table is only readable once
+/// `config.toml` has been (see `main`).
 fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
-    // User aliases are expanded **before** either parse phase, because `gea prs` is not a
-    // subcommand either root knows about — the alias table is only readable once `config.toml`
-    // has been. Returns `argv` unchanged, and reads nothing, when the first command word is not an
-    // alias. See `gea::cmd::alias`.
-    let expanded = gea::cmd::alias::expand(argv).map_err(Fail::from)?;
-    let argv: &[OsString] = &expanded;
-
     // Nanoseconds, no allocation, and no layer-2 `Command` for anything that is not layer 2.
     if let Some(peeked) = gea_raw::peek(argv) {
         return layer2(argv, peeked.group, peeked.leaf);
