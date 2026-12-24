@@ -101,6 +101,34 @@ pub fn fallback_host_from(env: &dyn Env) -> Option<(&'static str, String)> {
     gitea_core::config::secrets::env_fallback_instance(env)
 }
 
+/// What the variables that name an instance or a repository hold, each of which may be an
+/// address with credentials in it: what [`crate::output::hide_typed`] looks for besides the
+/// command line.
+pub fn addresses(env: &dyn Env) -> impl Iterator<Item = String> {
+    let named = [
+        "GEA_HOST",
+        "GITEA_HOST",
+        "GITEA_CLI_HOST",
+        "GEA_REPO",
+        "GITEA_REPO",
+        "GITEA_CLI_REPO",
+        "GITEA_INSTANCE_URL",
+        "GITEA_SERVER_URL",
+        // The proxies every request goes through, each an address that a message about the
+        // connection quotes. (gea reads no download address from the environment: `gt`'s
+        // `GITEA_CLI_DOWNLOAD_URL` is ignored, and `gea upgrade` takes none.)
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+    named.into_iter().filter_map(|name| env.get(name))
+}
+
 /// One value from the real environment, fallbacks applied. **An empty variable counts as
 /// unset**, so an empty `GEA_HOST` falls through to `GITEA_CLI_HOST`.
 pub fn var(key: &str) -> Option<String> {
@@ -130,6 +158,27 @@ fn switch_in(env: &dyn Env, key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// **Security.** Bug this prevents: a password in a proxy's address, which a message about
+    /// the connection quotes, not looked for on stderr.
+    #[test]
+    fn the_addresses_a_password_may_be_in_include_the_proxies() {
+        let mut env = MapEnv::new();
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            env = env.with(name, &format!("http://u:pw-{name}@proxy.example"));
+        }
+        let found: Vec<String> = addresses(&env).collect();
+        assert_eq!(found.len(), 8, "{found:?}");
+    }
+
     use super::*;
     use gitea_core::config::MapEnv;
 

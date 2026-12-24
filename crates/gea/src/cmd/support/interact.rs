@@ -750,7 +750,7 @@ pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
         return Ok(());
     }
     // A discarded write rather than `eprintln!`, which panics when stderr is a closed pipe.
-    let _ = writeln!(std::io::stderr(), "Opening {url} in your browser.");
+    let _ = writeln!(crate::output::stderr(), "Opening {url} in your browser.");
     let result = open_in(browser, url);
     result.map_err(|e| {
         usage(format!(
@@ -809,15 +809,18 @@ pub fn select(needed: Needed<'_>, prompt: &str, options: &[Cell]) -> Result<usiz
 /// the prompt writes to the terminal itself, past the output filter, and what it says often
 /// quotes the server (a job's title). A name in it is the caller's to defang as a name
 /// ([`crate::output::table::defang_line`]); what that leaves, prose leaves as it is.
+///
+/// What was typed is masked in it as on stderr ([`crate::output::as_stderr_says`]): a default
+/// or a question may quote it.
 fn shown(text: &str) -> String {
-    crate::output::table::defang_prose_line(text)
+    crate::output::as_stderr_says(&crate::output::table::defang_prose_line(text))
 }
 
 /// A picker's choices as they are drawn, each [as its kind is](Cell::shown). The picker answers
 /// with an index, so what is drawn can differ from the value it stands for.
 fn shown_choices(options: &[Cell]) -> Vec<String> {
     let term = crate::output::Term::tty(80);
-    options.iter().map(|o| o.shown(&term)).collect()
+    options.iter().map(|o| crate::output::as_stderr_says(&o.shown(&term))).collect()
 }
 
 /// One-of-many, as a picker on a terminal and a usage error naming `flag` otherwise.
@@ -1065,6 +1068,19 @@ pub fn strip_one_newline(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// **Security.** Bug this prevents: a prompt, drawn on the terminal past gea's stderr,
+    /// quoting a password typed on the command line in its question, its help or its choices.
+    #[test]
+    fn a_prompt_masks_what_was_typed() {
+        let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t,z9tail@h.example/o/r"]);
+        crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
+        let question = shown("Use u:s3cr3t,z9tail@h.example/o/r as the head?");
+        let choices = shown_choices(&[Cell::Prose("u:s3cr3t,z9tail@h.example/o/r".into())]);
+        crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = None);
+        assert_eq!(question, "Use u:<redacted>@h.example/o/r as the head?");
+        assert!(choices.iter().all(|c| !c.contains("s3cr3t")), "{choices:?}");
+    }
+
     use super::*;
 
     /// Bug this prevents: `gea branch delete a b c` asking one line with `^J`s in it, because

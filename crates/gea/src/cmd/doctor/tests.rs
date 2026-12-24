@@ -338,3 +338,53 @@ fn a_token_without_read_user_is_not_checked_and_not_failed() {
     assert_eq!(status_of(&rows, "repository"), "ok", "{out}");
     assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/o/r").len(), 1);
 }
+
+/// **Security.** Bug this prevents: a warning that the account check already said, with a typed
+/// password in it, said again, because the check's detail was masked and the warning's headline
+/// was not, so they no longer matched; and a detail or a fix reaching the report unmasked by a
+/// path that built it past the constructors.
+#[test]
+fn what_a_check_says_is_masked_where_it_is_shown_and_said_once() {
+    use super::check::{Check, CheckName};
+    use crate::runtime::{About, Warned};
+    let typed = gitea_core::http::redact::Typed::of(["u:s3cr3t,z9tail@h.example/o/r"]);
+    crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
+    let headline = "cannot reach u:s3cr3t,z9tail@h.example/o/r".to_owned();
+    let mut checks = vec![Check::ok(CheckName::Account, format!("fine; {headline}"))];
+    let warned = Warned { about: About::Credential, headline: headline.clone(), remedy: None };
+    super::online::absorb(&mut checks, &[warned]);
+    let mut built = Check::ok(CheckName::Connection, "ok");
+    built.detail = headline;
+    let (account, connection) = (checks[0].shown_detail(), built.shown_detail());
+    crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = None);
+    assert_eq!(account.matches("<redacted>").count(), 1, "{account}");
+    assert_eq!(checks[0].status, super::check::Status::Ok, "{account}");
+    assert!(!connection.contains("s3cr3t"), "{connection}");
+}
+
+/// Bug this prevents: a warning left out of the report because it masks to what a check
+/// already says, though it is another: two passwords mask alike, and what they are about does
+/// not. Warnings are told apart as they are, and masked only where they are shown.
+#[test]
+fn a_warning_is_told_apart_from_what_a_check_says_before_masking() {
+    use super::check::{Check, CheckName, Status};
+    use crate::runtime::{About, Warned};
+    let typed = gitea_core::http::redact::Typed::of([
+        "https://u:passwordone@h.example/o/r",
+        "https://u:passwordtwo@h.example/o/r",
+    ]);
+    crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = Some(typed));
+    let mut checks = vec![Check::ok(
+        CheckName::Account,
+        "fine; cannot reach https://u:passwordone@h.example/o/r",
+    )];
+    let headline = "cannot reach https://u:passwordtwo@h.example/o/r".to_owned();
+    super::online::absorb(
+        &mut checks,
+        &[Warned { about: About::Credential, headline, remedy: None }],
+    );
+    let shown = checks[0].shown_detail();
+    crate::output::TYPED_IN_TEST.with(|t| *t.borrow_mut() = None);
+    assert_eq!(checks[0].status, Status::Warning, "{shown}");
+    assert!(!shown.contains("password"), "{shown}");
+}

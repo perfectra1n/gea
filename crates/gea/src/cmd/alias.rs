@@ -554,6 +554,20 @@ pub fn expand(argv: &[OsString]) -> Result<Vec<OsString>> {
     expand_with(argv, |shadowed| common::warn(&shadowed))
 }
 
+/// [`expand`], printing nothing: the warning for an alias a command shadows is handed back, to
+/// be said once what the expansion holds is masked (`main` collects the credentials in the
+/// expanded words before anything is printed), with [`say_shadowed`].
+pub fn expand_quietly(argv: &[OsString]) -> (Result<Vec<OsString>>, Option<Error>) {
+    let mut warning = None;
+    let expanded = expand_with(argv, |shadowed| warning = Some(shadowed));
+    (expanded, warning)
+}
+
+/// Say the warning [`expand_quietly`] handed back.
+pub fn say_shadowed(warning: &Error) {
+    common::warn(warning);
+}
+
 /// [`expand`], handing `shadowed` the warning for a user alias that has a command's name rather
 /// than printing it: shell completion, whose stderr lands on the prompt, says nothing.
 ///

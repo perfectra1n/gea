@@ -311,12 +311,20 @@ impl std::fmt::Display for Fix {
     }
 }
 
+/// A detail or a fix as the report has it: on standard output, where nothing else masks what was
+/// typed ([`crate::output::without_typed`]). Called where they are shown, never where they are
+/// built, so a path that builds one cannot skip it.
+fn shown(text: impl Into<String>) -> String {
+    crate::output::without_typed(text.into())
+}
+
 /// One check, as the report shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub name: CheckName,
     pub status: Status,
-    /// One line, for a person. Never a secret: names and places only.
+    /// One line, for a person. Never a secret: names and places only. Masked where it is
+    /// shown ([`Check::shown_detail`]).
     pub detail: String,
     /// What to run, for a check that is not `ok`.
     pub fix: Option<Fix>,
@@ -325,11 +333,19 @@ pub struct Check {
 impl Check {
     /// The detail as the report shows it: with the fix's advice after it (`… ; to do: …`), since
     /// advice is never in `fix`.
+    ///
+    /// The one place a detail leaves for the report, so what was typed is masked here
+    /// ([`shown`]), whichever path built it.
     pub fn shown_detail(&self) -> String {
-        match self.fix.as_ref().and_then(Fix::advice_text) {
+        shown(match self.fix.as_ref().and_then(Fix::advice_text) {
             Some(advice) => format!("{}; to do: {advice}", self.detail),
             None => self.detail.clone(),
-        }
+        })
+    }
+
+    /// The fix's commands as the report shows them, masked as [`Check::shown_detail`] is.
+    pub fn shown_fix(&self) -> Option<String> {
+        self.fix.as_ref().and_then(Fix::command_text).map(shown)
     }
 
     pub fn ok(name: CheckName, detail: impl Into<String>) -> Self {
@@ -366,7 +382,7 @@ impl Serialize for Check {
         st.serialize_field("name", self.name.as_str())?;
         st.serialize_field("status", self.status.as_str())?;
         st.serialize_field("detail", &self.shown_detail())?;
-        st.serialize_field("fix", &self.fix.as_ref().and_then(Fix::command_text))?;
+        st.serialize_field("fix", &self.shown_fix())?;
         st.end()
     }
 }
@@ -401,12 +417,12 @@ pub fn show(emit: &mut Emit, checks: &[Check]) -> Result<()> {
 fn draw(table: &mut Table, checks: &[Check], term: &Term) {
     for check in checks {
         if !term.tty {
-            let fix = check.fix.as_ref().and_then(Fix::command_text).unwrap_or_default();
+            let fix = check.shown_fix().unwrap_or_default();
             table.name_row([
                 check.status.as_str(),
                 check.name.as_str(),
                 &check.shown_detail(),
-                fix,
+                &fix,
             ]);
             continue;
         }
@@ -417,12 +433,11 @@ fn draw(table: &mut Table, checks: &[Check], term: &Term) {
             Cell::name(check.name.as_str()),
             Cell::prose(detail),
         ]);
-        let commands = check.fix.as_ref().and_then(Fix::command_text);
-        if let Some(fix) = commands.filter(|_| check.status != Status::Ok) {
+        if let Some(fix) = check.shown_fix().filter(|_| check.status != Status::Ok) {
             table.row([
                 Cell::name(String::new()),
                 Cell::name(String::new()),
-                Cell::name(format!("→ {}", defang(fix))),
+                Cell::name(format!("→ {}", defang(&fix))),
             ]);
         }
     }

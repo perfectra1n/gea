@@ -275,7 +275,7 @@ pub fn empty_note(term: &Term, what: &str) {
 /// the server sent.
 pub fn note(term: &Term, message: &str) {
     if term.tty {
-        let _ = writeln!(std::io::stderr(), "{}", crate::output::table::inert(message));
+        let _ = writeln!(crate::output::stderr(), "{}", crate::output::table::inert(message));
     }
 }
 
@@ -291,7 +291,7 @@ pub fn aside(message: &str) {
         return;
     }
     if crate::output::tty::stream_is_terminal(crate::output::Stream::Stderr) {
-        let _ = writeln!(std::io::stderr(), "{}", crate::output::table::inert(message));
+        let _ = writeln!(crate::output::stderr(), "{}", crate::output::table::inert(message));
     }
 }
 
@@ -315,7 +315,7 @@ pub fn warn(message: &str) {
     if testing::warned(message) {
         return;
     }
-    let _ = writeln!(std::io::stderr(), "{}", crate::output::table::inert(message));
+    let _ = writeln!(crate::output::stderr(), "{}", crate::output::table::inert(message));
 }
 
 /// How a `gea` command printed in a hint or a retry reaches the instance and the identity this

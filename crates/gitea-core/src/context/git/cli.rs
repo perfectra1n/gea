@@ -394,6 +394,11 @@ impl GitCtx for GitCli {
                 // Deliberately *not* `LC_ALL=C`: this is `clone` and `fetch`, whose progress
                 // meter the user reads. Forcing the C locale would un-translate it for
                 // everyone who set a locale, to no benefit — nothing parses it.
+                //
+                // git's own text goes straight to the terminal, past gea's masking of what was
+                // typed (`http::redact::Typed`): git masks a URL's userinfo itself, gea puts no
+                // typed credential in an address it hands git (a credential reaches git through
+                // its helper), and what follows `--` is git's own.
                 let status = cmd
                     .stdout(Stdio::inherit())
                     .stderr(Stdio::inherit())

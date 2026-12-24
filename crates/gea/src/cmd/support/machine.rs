@@ -48,6 +48,17 @@ impl Triad {
     /// The one place such a list is split, so the callers cannot disagree about what bare
     /// `--json` means (they did: one projected everything away and printed `{}`).
     pub fn untabled(globals: &GlobalOpts) -> Result<Self> {
+        // Any key is taken as typed, and printed back as a key or a column's name: never one
+        // holding a password.
+        if let Some(list) = globals.json.as_deref()
+            && (gitea_core::types::holds_unreadable_url(list)
+                || !gitea_core::http::redact::Typed::of([list]).is_empty())
+        {
+            return Err(super::usage(
+                "a field in that list holds an address with an '@', which may hide a password; a \
+                 field is a key of the response, as in --json id,name",
+            ));
+        }
         let fields = globals.json.as_deref().map(split_fields).filter(|f| !f.is_empty());
         if globals.encoding == crate::output::Encoding::Csv && fields.is_none() {
             return Err(super::usage(

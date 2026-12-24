@@ -143,6 +143,8 @@ fn anonymous_instance(globals: &GlobalOpts) -> Check {
 pub fn absorb(checks: &mut [Check], warnings: &[Warned]) {
     for warning in warnings.iter().filter(|w| w.about != About::Local) {
         let headline = &warning.headline;
+        // Compared as they are: two warnings may mask alike, and are still two. Masked only
+        // where the report shows them (`Check::shown_detail`).
         if checks.iter().any(|c| c.detail.contains(headline.as_str())) {
             continue;
         }

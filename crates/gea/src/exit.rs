@@ -85,7 +85,8 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
     let code = match settled {
         Settled::Quiet(code) => code,
         Settled::Help(e) => {
-            let _ = e.print();
+            // `--help` and `--version`, on stdout, coloured as clap colours them.
+            let _ = write!(crate::output::styled_process_stdout(), "{}", e.render().ansi());
             0
         }
         // Only a failure that is about to be printed reads `GEA_ERROR_FORMAT`, so a bad value
@@ -137,7 +138,7 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
             if crate::output::tty::stderr_is_terminal() {
                 // Not "nothing was sent": the reads were, and so was any OAuth token refresh or
                 // web sign-in the reads needed.
-                let _ = writeln!(io::stderr(), "Dry run: no write was sent.");
+                let _ = writeln!(crate::output::stderr(), "Dry run: no write was sent.");
             }
             Settled::Quiet(0)
         }
@@ -154,13 +155,9 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
 fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -> u8 {
     match (failure, format) {
         (Printed::Clap(e), ErrorFormat::Text) => {
-            if clap_text(e) == e.render().to_string() {
-                let _ = e.print();
-            } else {
-                // Masked, its styling kept; anstream drops the colours where stderr has none.
-                let mut err = anstream::stderr();
-                let _ = write!(err, "{}", clap_styled(e));
-            }
+            // Masked, its styling kept; anstream drops the colours where stderr has none, as
+            // clap's own printing would.
+            let _ = write!(crate::output::styled_stderr(), "{}", clap_styled(e));
             2
         }
         (Printed::Clap(e), ErrorFormat::Json) => {
@@ -168,7 +165,7 @@ fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -
             2
         }
         (Printed::Run(e), ErrorFormat::Text) => {
-            let _ = writeln!(io::stderr(), "{}", render::render(e, color));
+            let _ = writeln!(crate::output::stderr(), "{}", render::render(e, color));
             u8::try_from(e.exit_code()).unwrap_or(1)
         }
         (Printed::Run(e), ErrorFormat::Json) => {
@@ -337,7 +334,7 @@ fn clap_json(e: &clap::Error) -> serde_json::Value {
 }
 
 fn write_json_line(v: &serde_json::Value) {
-    let _ = writeln!(io::stderr(), "{v}");
+    let _ = writeln!(crate::output::stderr(), "{v}");
 }
 
 /// Report a non-fatal problem: a keyring we could not reach, an unreadable `hosts.toml` entry,
@@ -348,7 +345,7 @@ fn write_json_line(v: &serde_json::Value) {
 /// label differs, and it is replaced by dropping `render`'s first line and writing our own,
 /// rather than by styling a second copy of the message.
 pub fn warn(warning: &Error, color: render::Color) {
-    let _ = write!(io::stderr().lock(), "{}", warning_text(warning, color));
+    let _ = write!(crate::output::stderr(), "{}", warning_text(warning, color));
 }
 
 /// `label headline`, then the advice [`render`] gives `warning`, if it has its own, each line
@@ -448,7 +445,7 @@ fn notes(color: render::Color) {
             format!("{}note:{}", s.render(), s.render_reset())
         }
     };
-    let mut err = io::stderr().lock();
+    let mut err = crate::output::stderr();
     let (null_rows, newer): (Vec<_>, Vec<_>) =
         notes.iter().partition(|n| matches!(n, compat::Note::NullRows { .. }));
     if !newer.is_empty() {
