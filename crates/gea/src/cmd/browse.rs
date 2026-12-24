@@ -295,9 +295,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let dotted =
             matches!(&args.target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
         let asks = needs_ref(args) && ref_flag(args).is_none() || dotted;
-        // An address to open needs no answer from the server: one that refuses the question
-        // (a token it rejects) leaves the pin counting, as one that cannot answer does.
-        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await.unwrap_or(true);
+        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await?;
         let cwd = working_dir(rt, here, args.target.as_ref())?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
         let url = build_url(root, args, &resolve_ref(rt, args, &ctx, here).await?, &cwd)?;
@@ -1030,9 +1028,9 @@ mod output_contract {
         assert!(asked.iter().filter(|p| p.contains("/repos/me/r")).count() <= 1, "{asked:?}");
     }
 
-    /// Bug this prevents: browse failing for a pinned fork whose server refuses the token
-    /// (401) on the question of whether the fork is its upstream's checkout: an address to
-    /// open needs no answer from the server, and the pin counts where it cannot say.
+    /// Bug this prevents: browse failing for a pinned fork whose own repository the server will
+    /// not show (403) on the question of whether the fork is its upstream's checkout: an answer
+    /// that says no more than a 404, so the pin counts, as it does for every command.
     #[test]
     fn a_refused_question_about_the_checkout_still_browses() {
         let fork = || {
@@ -1045,7 +1043,7 @@ mod output_contract {
             t::transport(),
             "GET",
             "/api/v1/repos/me/r",
-            gitea_core::http::transport::Canned::json(401, r#"{"message":"token is required"}"#),
+            gitea_core::http::transport::Canned::json(403, r#"{"message":"forbidden"}"#),
         ));
         let (result, printed) = t::run_captured(&["browse", "-n", "./x.md"], fake, fork);
         result.expect("browsed");

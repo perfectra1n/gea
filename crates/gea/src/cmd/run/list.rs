@@ -551,6 +551,39 @@ mod tests {
         assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
     }
 
+    /// Bug this prevents: a 403 for the remote's own repository (a copy the token may not see)
+    /// failing the command as a refused token, where it says no more than a 404: the server
+    /// cannot say, and the pin counts. Only a 401, a token the server refuses, is the error.
+    #[test]
+    fn a_403_on_the_pinned_forks_own_repository_leaves_the_pin_counting() {
+        let hidden = on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/r",
+            Canned::json(403, r#"{"message":"forbidden"}"#),
+        );
+        let fake = Arc::new(on(
+            hidden,
+            "GET",
+            RUNS,
+            Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9}]}"#),
+        ));
+        let (result, _) = testing::run_captured(
+            &["run", "list", "--commit", "HEAD", "--json", "id"],
+            Arc::clone(&fake),
+            || {
+                gitea_core::context::git::FakeGit::repo()
+                    .with_branch("feature")
+                    .with_remote("origin", "https://forge.test/me/r.git")
+                    .with_config("remote.origin.gea-resolved", "o/r")
+                    .with_response(gitea_core::context::git::GitOutput::success().with_stdout(SHA))
+            },
+        );
+        result.expect("the local HEAD, the pin counting");
+        let runs = testing::calls(&fake, "GET", RUNS);
+        assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
+    }
+
     /// Bug this prevents: asking the server whether a pinned fork is a checkout of its upstream
     /// for an answer nothing then uses: `run list` with no `--commit`, a full commit id (which
     /// needs no git to read), and the same in `commit pr` and `gea ci`. The question costs a

@@ -1091,10 +1091,10 @@ pub async fn in_checkout_of(
 /// - `repo` itself, or a fork of it: tied;
 /// - another repository, a fork of something else or of nothing: not tied (`set-default p/q`
 ///   in a checkout of `o/r` does not make what is checked out here p/q's);
-/// - not shown (a 404: a copy pushed somewhere the token cannot see, or not pushed at all), or
-///   not answered (the server down): tied, on purpose, since the user said this checkout is
-///   the repository's and nothing the server said contradicts it;
-/// - refused (401, 403): the token is bad, and that is the command's error.
+/// - not shown (a 404, or a 403: a copy pushed somewhere the token cannot see, or not pushed at
+///   all), or not answered (the server down): tied, on purpose, since the user said this
+///   checkout is the repository's and nothing the server said contradicts it;
+/// - refused (401): the token is bad, and that is the command's error, at every caller alike.
 ///
 /// Git that cannot be run is no checkout.
 pub async fn checkout_is_of(
@@ -1109,8 +1109,8 @@ pub async fn checkout_is_of(
 
 /// Whether `repo` is pinned on a remote whose repository, on `rt`'s instance, the server says
 /// is a fork of `repo`. A remote gea cannot place ties nothing. `None` when the server cannot
-/// say (down, or no such repository to show), for a pin on a remote gea can place; a refused
-/// token (401, 403) is the error.
+/// say (down, or a repository it does not show, 404 or 403), for a pin on a remote gea can
+/// place; a refused token (401) is the error.
 async fn fork_of_pinned(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
@@ -1132,8 +1132,9 @@ async fn fork_of_pinned(
     let api = super::api(rt);
     let there = match api.repo().get(&own.owner, &own.name).await {
         Ok(there) => there,
-        // A token the server refuses is the command's to say, not "the server cannot say".
-        Err(e) if matches!(e.ctx.status, Some(401 | 403)) => return Err(e),
+        // A token the server refuses (401) is the command's to say, not "the server cannot say";
+        // a 403, a repository the token may not see, says no more than a 404.
+        Err(e) if e.ctx.status == Some(401) => return Err(e),
         Err(_) => return Ok(None),
     };
     Ok(Some(there.parent.as_deref().is_some_and(|parent| {

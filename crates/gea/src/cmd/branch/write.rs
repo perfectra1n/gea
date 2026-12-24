@@ -119,6 +119,9 @@ pub async fn rename(
     let ctx = rt.repo(globals)?;
     let slug = ctx.slug.clone();
     let api = support::api(rt);
+    // Asked before the rename: the checkout's branch config is about the repository only when
+    // this is a checkout of it, and a token the server refuses fails before anything changes.
+    let here = resolve::checkout_is_of(rt, ctx).await?;
     let default = resolve::default_branch(&api, &slug).await?;
     let option = RenameBranchRepoOption { name: a.to.to_string() };
     api.repo()
@@ -129,8 +132,6 @@ pub async fn rename(
     if a.from.as_str() == default {
         support::note(rt.term(), &format!("{} is now the default branch of {slug}", a.to));
     }
-    // The checkout's branch config is about the repository only when this is a checkout of it.
-    let here = resolve::checkout_is_of(rt, ctx).await.unwrap_or(false);
     let remote = shell_word(&tracked_remote(rt.git(), &ctx.source, here, a.from.as_str()));
     let (from, to) = (shell_word(a.from.as_str()), shell_word(a.to.as_str()));
     support::note(
