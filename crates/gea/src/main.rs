@@ -38,6 +38,8 @@ fn main() -> ExitCode {
             gea::cmd::completion::engine::answer(&shell, &argv).map_err(Fail::from),
         );
     }
+    #[cfg(windows)]
+    gea::output::stderr_shows_escapes(enable_vt_on_stderr());
     // Whatever reads an address wrongly, no part of a password typed in one reaches stderr.
     let typed = argv.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned());
     gea::output::hide_typed(typed.chain(gea::env::addresses(&gea::env::PROCESS)));
@@ -60,8 +62,8 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
-    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request` below,
-    // this is the binary's only `unsafe`: `lib.rs` carries `forbid(unsafe_code)` and is a
+    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request` and, on
+    // Windows, `enable_vt_on_stderr` below, this is the binary's only `unsafe`: `lib.rs` carries `forbid(unsafe_code)` and is a
     // separate crate root, so nothing else can follow this precedent by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -70,6 +72,29 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
+
+/// Put the console stderr writes to in its VT mode, so the colours gea writes through its own
+/// stderr writer show as colours: on stderr's own handle, whatever stdout is (a file, a pipe).
+/// `false` when stderr is no console, or the console would not.
+#[cfg(windows)]
+fn enable_vt_on_stderr() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
+    };
+    let handle = std::io::stderr().as_raw_handle();
+    if handle.is_null() {
+        return false;
+    }
+    let mut mode: CONSOLE_MODE = 0;
+    // SAFETY: `handle` is this process's stderr handle, valid for its life, and `mode` a live
+    // local the call writes; both functions only read and set the console's mode, and fail
+    // (returning 0) for a handle that is no console.
+    unsafe {
+        GetConsoleMode(handle.cast(), &mut mode) != 0
+            && SetConsoleMode(handle.cast(), mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
 
 /// Take `GEA_COMPLETE` out of the environment once the shell it names has been read, as clap's
 /// own engine does, so no program completion runs (git) and no `gea` it might start answers as a

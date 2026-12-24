@@ -461,9 +461,25 @@ fn ends_a_word(before: &[u8]) -> bool {
     if !in_a_word(last) {
         return true;
     }
-    if let [.., b'%', hi, lo] = before
+    // A `%XX` escape, or one encoded again (`%25XX`).
+    if let [.., b'%', hi, lo] | [.., b'%', b'2', b'5', hi, lo] = before
         && hi.is_ascii_hexdigit()
         && lo.is_ascii_hexdigit()
+    {
+        return true;
+    }
+    // A backslash escape: `\n`, `\t`, `\r`, `\0`, `\xXX`, `\uXXXX` (JSON's).
+    if let [.., b'\\', b'n' | b't' | b'r' | b'0'] = before {
+        return true;
+    }
+    if let [.., b'\\', b'x', hi, lo] = before
+        && hi.is_ascii_hexdigit()
+        && lo.is_ascii_hexdigit()
+    {
+        return true;
+    }
+    if let [.., b'\\', b'u', a, b, c, d] = before
+        && [a, b, c, d].iter().all(|h| h.is_ascii_hexdigit())
     {
         return true;
     }
@@ -523,7 +539,14 @@ fn bare(value: &str, out: &mut Found) {
         if password.is_empty() || password.starts_with('/') || !is_plain_login(login) {
             continue;
         }
-        if !authority_follows(&value[at + 1..]) {
+        let digits = password.bytes().take_while(u8::is_ascii_digit).count();
+        let port_shaped = digits > 0 && password.as_bytes().get(digits) == Some(&b'/');
+        let after = &value[at + 1..];
+        // `name:digits/…@X` reads as a host and a port too: a login only before a host and a
+        // path (`gitea:3000/o/r/issues?q=@me` is none).
+        let authority =
+            if port_shaped { host_and_path_follow(after) } else { authority_follows(after) };
+        if !authority {
             continue;
         }
         // An authority follows the `@`, so `john.doe:2024/…` is a login and a password, not a
@@ -601,24 +624,12 @@ fn at_most(s: &str, most: usize) -> &str {
 /// after a login's `:`, or a token where the login goes.
 fn span(value: &str, start: usize, at: usize, out: &mut Found) {
     let rest = &value[start..];
-    let span = &value[start..at];
-    // Where the authority is, right after the `//`, any host after the `@` makes it a login
-    // (`gitea`, `gitea_web:3000`). Past it, in a path or a query, a `login:pass@` needs a real
-    // host after it: `…/packages/@scope/pkg` is a path's. Either way, what stands before the
-    // `@` is then a login and a password, even when it reads as a host and a port too
-    // (`john.doe:2024/pass@h.example`).
-    let in_a_path = span.contains(['/', '?', '#']);
-    let after = &value[at + 1..];
-    let logs_in = if in_a_path { host_follows(after) } else { host_name(after).is_some() };
-    // `https://h.example/src/a@b`: what follows the `//` is a host, and the `@` is in a path.
     // `// ask @bob` is a comment.
-    if (opens_with_a_host(rest) && !logs_in) || rest.starts_with(char::is_whitespace) {
+    if rest.starts_with(char::is_whitespace) {
         return;
     }
-    // A password with a space in it: a host follows, or it is prose.
-    if span.contains(char::is_whitespace) && !logs_in {
-        return;
-    }
+    let span = &value[start..at];
+    let after = &value[at + 1..];
     let mut colons = 0;
     // Where the login before each `:` starts, and whether it holds a space: from the last `//`.
     let mut login_start = 0;
@@ -646,13 +657,54 @@ fn span(value: &str, start: usize, at: usize, out: &mut Found) {
         let trimmed = !password.is_empty()
             && !password.starts_with(char::is_whitespace)
             && !password.ends_with(char::is_whitespace);
-        if trimmed && !spaced_login && !is_no_password(&span[..i], password, !logs_in) {
+        if trimmed && !spaced_login && logs_in(&span[..i], password, after) {
             out.passwords.push(password.to_owned());
         }
     }
     // A token where a login goes: `https://TOKEN@h`. A login alone is no secret.
     if colons == 0 && !is_ssh(&value[..start]) && looks_like_a_token(span) {
         out.passwords.push(span.to_owned());
+    }
+}
+
+/// Whether `login:password@after`, read from right after a `//`, is a login and a password.
+///
+/// - A `/`, `?` or `#` before the `:` puts it in a path or a query, where it needs a real host
+///   after the `@` ([`host_follows`]): `…/packages/@scope/pkg` is a path's.
+/// - Where the address starts, `name:digits/…@X` reads as a host and a port too: it is a login
+///   and a password only when a host and a path follow the `@`, any host, one word included
+///   (`john.doe:2024/pass@gitea/o/r`); else it is a host and a port and holds none
+///   (`gitea:3000/o/r/issues?q=@me`, `registry:5000/img@sha256:…`).
+/// - Anything else there is a login and a password before any host name.
+fn logs_in(login: &str, password: &str, after: &str) -> bool {
+    let in_a_path = login.contains(['/', '?', '#']);
+    let digits = password.bytes().take_while(u8::is_ascii_digit).count();
+    let port_shaped = digits > 0 && password.as_bytes().get(digits) == Some(&b'/');
+    let host = if in_a_path {
+        host_follows(after)
+    } else if port_shaped {
+        host_and_path_follow(after)
+    } else {
+        host_name(after).is_some()
+    };
+    // A host follows the `@`, so `john.doe:2024/…` is no host and port, but `localhost:3000/…`
+    // and an IP's are whatever follows ([`is_no_password`]).
+    host && (!password.contains(char::is_whitespace) || host_name(after).is_some())
+        && !is_no_password(login, password, false)
+}
+
+/// Whether `after`, what follows an `@`, is a host of any shape and a path after it
+/// (`gitea/o/r`, `gitea:3000/o/r`).
+fn host_and_path_follow(after: &str) -> bool {
+    let Some((name, next)) = host_name(after) else { return false };
+    match next {
+        Some('/') => true,
+        Some(':') => {
+            let port = &after[name.len() + 1..];
+            let digits = port.bytes().take(6).take_while(u8::is_ascii_digit).count();
+            digits > 0 && port.as_bytes().get(digits) == Some(&b'/')
+        }
+        _ => false,
     }
 }
 
@@ -875,6 +927,8 @@ const ESCAPES: &[(&str, Escape)] = &[
     ("as typed", str::to_owned),
     ("Rust", quoted),
     ("JSON", json),
+    // A path segment encoded again: `%2520` for a space.
+    ("percent-encoded", every_byte),
     ("shell", |s| s.replace('\'', r"'\''")),
     ("a name, defanged", |s| crate::text::escape_unprintable(s).into_owned()),
     ("prose, defanged", |s| crate::text::escape_unprintable_text(s).into_owned()),
@@ -1456,6 +1510,50 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Bug this prevents: `name:digits/…@X` read one way where it starts an address and another
+    /// in its path. A host and a port, read as a login and a password only when a host and a
+    /// path follow the `@` (any host, one word included); a `:` after a `/` is a path's.
+    #[test]
+    fn a_host_and_a_port_is_a_login_only_before_a_host_and_a_path() {
+        for (value, password) in [
+            ("https://john.doe:2024/s3cr3tpw@gitea/o/r", "2024/s3cr3tpw"),
+            ("https://u:pw x/yzlongpw@gitea/o/r", "pw x/yzlongpw"),
+            ("john.doe:2024/s3cr3tpw@gitea/o/r", "2024/s3cr3tpw"),
+        ] {
+            let typed = Typed::of([value]);
+            let text = format!("GET u:{password}@host");
+            assert_eq!(typed.masked(&text), "GET u:<redacted>@host", "{value}");
+        }
+        for value in [
+            "http://gitea:3000/o/r/issues?q=@me",
+            "http://gitea:3000/o/r/src/branch/feat@v2",
+            "docker://registry:5000/img@sha256:abc",
+            "gitea:3000/o/r/issues?q=@me",
+            "registry:5000/img@sha256:abc",
+        ] {
+            let typed = Typed::of([value]);
+            assert!(typed.is_empty(), "{value}: {typed:?}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: a password percent-encoded twice (`%2520`), or after a
+    /// backslash escape (`\n`, `\t`, `\u0001`, `\x01`) or a doubly encoded escape (`%253A`),
+    /// printed: no needle spelled it so, or its edge read as a letter of a word.
+    #[test]
+    fn a_password_is_masked_encoded_twice_and_after_an_escape() {
+        let typed = Typed::of(["https://u:s3cr3t z9tail@h.example/o/r"]);
+        for text in [
+            "GET /u%253As3cr3t%2520z9tail%2540h",
+            "\"line\\ns3cr3t z9tail\"",
+            "\"tab\\ts3cr3t z9tail\"",
+            "\"\\u0001s3cr3t z9tail\"",
+            "\"\\x01s3cr3t z9tail\"",
+        ] {
+            let said = typed.masked_whole(text);
+            assert!(!said.contains("z9tail"), "{text} -> {said}");
         }
     }
 }

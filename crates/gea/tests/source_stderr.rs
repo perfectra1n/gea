@@ -19,6 +19,11 @@ use std::path::{Path, PathBuf};
 /// `(file, function)`: the body of the function may name the raw handle.
 const ALLOWED_FUNCTIONS: &[(&str, &str, &str)] = &[
     (
+        "gea/src/main.rs",
+        "fn enable_vt_on_stderr(",
+        "sets the console mode of stderr's handle on Windows, and writes nothing",
+    ),
+    (
         "gea/src/output/pager.rs",
         "fn spawn(cmd: &mut Command)",
         "the pager's own messages, on the terminal it pages to; it is handed only gea's stdout",

@@ -64,6 +64,9 @@ const SHAPES: &[&str] = &[
     "ada:PW@gitea_web:3000/o/r",
     "ada:PW@h.example:3000",
     "https://u:PW@gitea/o/r",
+    // A host and a port, read as a login and a password before a host and a path.
+    "john.doe:2024/PW@gitea/o/r",
+    "https://john.doe:2024/PW@gitea/o/r",
 ];
 
 /// A token where a login goes, as Gitea's are: no separator can be in one, so it is one shape.
@@ -87,12 +90,6 @@ fn shapes() -> Vec<String> {
 /// prose (`gitea_core::http::redact::Typed`).
 fn counts(shape: &str, between: &str) -> bool {
     let slashed = shape.find("u:PW").is_some_and(|at| shape[..at].ends_with('/'));
-    // A `/`, `?` or `#` in a password after a `//` reads as a path or a query, where a
-    // `login:pass@` needs a real host after it: not a one-word one.
-    let one_word = shape.contains("@gitea");
-    if slashed && one_word && between.contains(['/', '?', '#']) {
-        return false;
-    }
     slashed || (!between.contains(char::is_whitespace) && !shape.contains(' '))
 }
 

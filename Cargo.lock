@@ -1460,7 +1460,6 @@ version = "0.3.0"
 dependencies = [
  "anstream",
  "anstyle",
- "anstyle-query",
  "assert_cmd",
  "bytes",
  "clap",
@@ -1496,6 +1495,7 @@ dependencies = [
  "terminal_size",
  "tokio",
  "unicode-width",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

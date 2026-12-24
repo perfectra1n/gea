@@ -56,9 +56,10 @@ jaq-json.workspace = true
 jaq-std.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# The console's VT mode, for colours written through gea's own stderr writer, which anstream
-# cannot translate for a console it does not see; already in the tree through anstream.
-anstyle-query = "1"
+# The console's VT mode on stderr's own handle, for colours written through gea's own stderr
+# writer, which anstream cannot translate for a console it does not see; already in the tree,
+# at this version, through anstream.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

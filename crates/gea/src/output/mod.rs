@@ -600,10 +600,11 @@ pub fn stderr() -> Box<dyn Write> {
 }
 
 /// Where a command's own output goes when it is moved to standard error (a dry run's JSON report
-/// owns stdout, or `--output` names the report's file): masked as stdout is, whole credentials
-/// only, streamed rather than held, and a binary one passed through as it is ([`Masking::output`]).
+/// owns stdout, or `--output` names the report's file): masked as everything on stderr is, pieces
+/// of a password included, streamed by lines rather than held, and a binary one passed through as
+/// it is ([`Masking::output`]).
 pub fn redirected_stdout() -> Box<dyn Write> {
-    match TYPED.get().filter(|typed| typed.masks_whole()) {
+    match TYPED.get() {
         Some(typed) => Box::new(Masking::output(typed, Box::new(raw_stderr()))),
         None => Box::new(raw_stderr()),
     }
@@ -617,17 +618,33 @@ fn raw_stderr() -> io::Stderr {
 /// [`stderr`] for text styled with ANSI escapes, which are dropped where stderr is no terminal
 /// that shows them, as anstream decides for the process's stderr.
 ///
-/// On Windows the console is put in its VT mode first, where colours are wanted: the writer is
-/// no console of its own, so anstream cannot translate the escapes for one, and passes them on.
+/// On Windows colours are written only when `main` put stderr's console in its VT mode
+/// ([`stderr_shows_escapes`]): the writer is no console of its own, so anstream cannot translate
+/// the escapes for one, and passes them on.
 pub fn styled_stderr() -> anstream::AutoStream<Box<dyn Write>> {
     let choice = anstream::AutoStream::choice(&io::stderr());
     #[cfg(windows)]
-    let choice = match choice {
-        anstream::ColorChoice::Never => choice,
-        _ if anstyle_query::windows::enable_ansi_colors() == Some(true) => choice,
-        _ => anstream::ColorChoice::Never,
+    let choice = match STDERR_SHOWS_ESCAPES.load(std::sync::atomic::Ordering::Relaxed) {
+        true => choice,
+        false => anstream::ColorChoice::Never,
     };
     anstream::AutoStream::new(stderr(), choice)
+}
+
+/// Whether the console stderr writes to shows ANSI escapes: on Windows, whether `main` could put
+/// that console (stderr's own handle, whatever stdout is) in its VT mode
+/// ([`stderr_shows_escapes`]). Elsewhere a terminal always does.
+#[cfg(windows)]
+static STDERR_SHOWS_ESCAPES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether stderr's console shows ANSI escapes, for [`styled_stderr`]: `main` says so
+/// once it has asked the console for its VT mode.
+pub fn stderr_shows_escapes(shows: bool) {
+    #[cfg(windows)]
+    STDERR_SHOWS_ESCAPES.store(shows, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(windows))]
+    let _ = shows;
 }
 
 /// The process's standard output for text styled with ANSI escapes (clap's `--help`), dropped
@@ -726,12 +743,12 @@ fn panic_text(
 /// - A message ([`Masking::message`]) is held until it is flushed or dropped and passed on in
 ///   one write, so a block of lines is never interleaved with another thread's, masked as
 ///   standard error masks it, pieces of a password included.
-/// - A command's output ([`Masking::output`]) is passed on a line at a time, masked as standard
-///   output masks it, whole credentials only; output with a NUL byte in it is binary, and from
-///   there on passed through unchanged, what was held before it masked first.
+/// - A command's output moved to stderr ([`Masking::output`]) is passed on a line at a time,
+///   masked as stderr masks; output with a NUL byte in it is binary, and from its first NUL on
+///   passed through unchanged, what came before it masked first.
 ///
-/// Past `hold` bytes held, either passes on all it can without cutting a credential (or, for a
-/// message, a piece of one) in two: it keeps back as much as the longest needle less one, and
+/// Past `hold` bytes held, either passes on all it can without cutting a credential or a piece
+/// of one in two: it keeps back as much as the longest needle less one, and
 /// cuts before any match that would straddle the cut ([`Typed::cut`]). Nothing is held whole.
 struct Masking<'a> {
     typed: Option<&'a Typed>,
@@ -766,7 +783,8 @@ impl<'a> Masking<'a> {
     fn output(typed: &'a Typed, to: Box<dyn Write>) -> Self {
         Self {
             typed: Some(typed),
-            stderr: false,
+            // It is on stderr, and masked as everything there is.
+            stderr: true,
             lines: true,
             hold: Self::OUTPUT_HOLD,
             held: Vec::new(),
@@ -813,7 +831,7 @@ impl Write for Masking<'_> {
             self.to.write_all(buf)?;
             return Ok(buf.len());
         }
-        if !self.stderr
+        if self.lines
             && let Some(nul) = buf.iter().position(|&b| b == 0)
         {
             // Binary from its first NUL on: what was held, and what came before the NUL, is
@@ -1744,10 +1762,10 @@ mod tests {
     }
 
     /// Bug this prevents: a command's output moved to stderr under a dry run's JSON report held
-    /// whole in memory until the end, a download included, masked as a message is (a piece of a
-    /// password out of a document), and a binary file changed by it.
+    /// whole in memory until the end, a download included, masked otherwise than everything else
+    /// on stderr is (a piece of a password left in it), and a binary file changed by it.
     #[test]
-    fn redirected_output_streams_masks_whole_passwords_and_passes_binary() {
+    fn redirected_output_streams_masks_as_stderr_does_and_passes_binary() {
         let typed = Typed::of(["https://u:s3cr3t,z9tail@h.example/o/r"]);
         let counted = Counting::default();
         let mut out = Masking::output(&typed, Box::new(counted.clone()));
@@ -1757,8 +1775,8 @@ mod tests {
         out.write_all(b" s3cr3t,z9tail and z9tail\n").unwrap();
         drop(out);
         let said = String::from_utf8(counted.0.borrow().1.clone()).unwrap();
-        assert!(said.ends_with(" <redacted> and z9tail\n"), "{}", &said[said.len() - 40..]);
-        assert_eq!(said.len(), long.len() + " <redacted> and z9tail\n".len());
+        assert!(said.ends_with(" <redacted> and <redacted>\n"), "{}", &said[said.len() - 40..]);
+        assert_eq!(said.len(), long.len() + " <redacted> and <redacted>\n".len());
 
         let counted = Counting::default();
         let mut out = Masking::output(&typed, Box::new(counted.clone()));
