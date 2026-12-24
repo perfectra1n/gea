@@ -432,6 +432,12 @@ async fn endpoint_path(
     // Read as the URL parser will, before anything judges it: `https:\\h\x` is a URL too.
     let endpoint = &backslashes_as_slashes(endpoint);
     refuse_a_url(endpoint)?;
+    // On a host that is only a guess, judged as typed, before any placeholder is filled in: none
+    // of the few requests that name nobody's data has one.
+    let raw = strip_api_prefix(endpoint.split(['?', '#']).next().unwrap_or_default());
+    if !names_nobody(method, &raw) {
+        rt.refuse_a_guessed_host(globals)?;
+    }
     let substituted = substitute(endpoint, rt, globals).await?;
     let trimmed = substituted.trim();
     if trimmed.is_empty() {
@@ -452,10 +458,6 @@ async fn endpoint_path(
         None => (trimmed, Vec::new()),
     };
     let path = strip_api_prefix(&as_sent(path)?);
-    // On a host that is only a guess, only what names nobody's data goes anywhere.
-    if !names_nobody(method, &path) {
-        rt.refuse_a_guessed_host(globals)?;
-    }
     Ok((path, query))
 }
 

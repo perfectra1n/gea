@@ -182,6 +182,22 @@ fn every_command_is_refused_on_a_guessed_instance() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Bug this prevents: `gea api` filling in its placeholders (`{branch}` from the checkout,
+/// `{owner}` from resolution) for a request it then refused on a host only guessed, so a
+/// placeholder's own failure was what was said. The request is judged as typed, first.
+#[test]
+fn api_refuses_a_guessed_host_before_filling_in_placeholders() {
+    seam::tie();
+    let fake = Arc::new(transport(&[]));
+    let detached = || FakeGit::repo().with_remote("origin", "git@forge.test:o/r.git");
+    let (result, _) =
+        run_argv_withholding(&["api", "repos/x/y/branches/{branch}", "--dry-run"], fake, detached);
+    assert!(
+        result.as_ref().is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. })),
+        "{result:?}"
+    );
+}
+
 /// Bug this prevents: `repo set-default` reading only a remote's first URL, so a remote whose
 /// SSH fetch URL is on either instance but whose push URL names one plainly was refused as on
 /// several. Every URL is read, as resolution reads them: one plain URL settles it.
