@@ -91,6 +91,30 @@ pub(crate) fn unicode_samples() -> Vec<String> {
     out
 }
 
+/// A command-line value that names what a command acts on (a repository, a pull request, a run),
+/// and with it, maybe, the instance it is on: what settles a host only guessed
+/// ([`crate::runtime::Runtime::new`]). Every type a target is parsed into implements it, and
+/// [`crate::cli`] reads the host of each value of such a type; free text never names one.
+pub trait NamesATarget {
+    /// The instance the value names (`HOST` of `HOST/owner/name`, a URL's `host[/subpath]`).
+    fn named_host(&self) -> Option<String>;
+}
+
+impl NamesATarget for RepoArg {
+    fn named_host(&self) -> Option<String> {
+        self.host().map(str::to_owned)
+    }
+}
+
+impl NamesATarget for PrSelector {
+    fn named_host(&self) -> Option<String> {
+        match self.named() {
+            PrRef::Url(url) => url.site().map(str::to_owned),
+            PrRef::Number(_) | PrRef::Branch(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Bug this prevents: an address whose password holds spaces refused with the value quoted,

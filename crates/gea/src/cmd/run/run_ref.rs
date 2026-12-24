@@ -128,6 +128,15 @@ impl std::fmt::Display for RunRef {
     }
 }
 
+impl crate::args::NamesATarget for RunRef {
+    fn named_host(&self) -> Option<String> {
+        match self {
+            Self::Url(url) => url.site().map(str::to_owned),
+            Self::Bare(_) | Self::Number(_) => None,
+        }
+    }
+}
+
 impl FromStr for RunRef {
     type Err = Refusal;
 

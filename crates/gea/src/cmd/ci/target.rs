@@ -85,6 +85,15 @@ pub enum Target {
     Branch(String),
 }
 
+impl crate::args::NamesATarget for Target {
+    fn named_host(&self) -> Option<String> {
+        match self {
+            Self::Pr(pr) => pr.named_host(),
+            Self::Commit(_) | Self::Branch(_) => None,
+        }
+    }
+}
+
 impl FromStr for Target {
     type Err = Refusal;
 

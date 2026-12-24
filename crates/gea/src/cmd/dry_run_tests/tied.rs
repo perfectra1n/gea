@@ -251,6 +251,19 @@ fn a_host_named_in_an_argument_settles_a_guessed_host() {
         let (_, result) = asked(argv, &[]);
         assert!(refused(&result), "{argv:?}: {result:?}");
     }
+    // Bug this prevents: a target wrapped in a type of its own (`ci`'s pull request, commit or
+    // branch; `repo rename`'s positionals, parsed by the command) not seen, so naming the
+    // instance there settled nothing. Neither is refused for the guess, whichever instance it
+    // names (the command's own check then compares it with the one in use).
+    for argv in [
+        &["ci", "https://forge.test/o/r/pulls/1"][..],
+        &["ci", "https://forge.test:8443/o/r/pulls/1"],
+        &["repo", "rename", "forge.test/o/r", "new"],
+        &["repo", "rename", "forge.test:8443/o/r", "new"],
+    ] {
+        let (_, result) = asked(argv, &[]);
+        assert!(!refused(&result), "{argv:?}: {result:?}");
+    }
     // Bug this prevents: free text that happens to hold an instance's address (a website, a
     // description, a body) taken for the command naming that instance. Only a target does.
     for argv in [

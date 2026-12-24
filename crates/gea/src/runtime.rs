@@ -335,39 +335,17 @@ impl Runtime {
     /// let one after another through. The few commands that decide request by request what may
     /// go to such a host, or that name nobody, build theirs with [`Runtime::deciding_for_itself`].
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
-        let rt = Self::deciding_for_itself(globals)?;
-        // A host the command line names among its values (`repo clone HOST/x/y`, a pull
-        // request's URL on an instance) settles the guess: the command itself then checks the
-        // host it names against this one, as it does anywhere.
-        if !rt.named_in_the_arguments() {
-            rt.refuse_a_guessed_host(globals)?;
+        #[cfg(test)]
+        if let Some(seam) = testing::installed() {
+            let rt = testing::runtime(seam, globals)?;
+            refuse_a_tie(rt.tied.as_ref(), &rt.source)?;
+            return Ok(rt);
         }
-        Ok(rt)
-    }
-
-    /// Whether a value of the command line names one of the instances the checkout's remote may
-    /// be on: `HOST/owner/name` with that host, or a URL at that instance's address.
-    fn named_in_the_arguments(&self) -> bool {
-        let Some(tied) = &self.tied else { return false };
-        let on: Vec<(&HostKey, String)> = tied
-            .keys
-            .iter()
-            .filter_map(|k| {
-                let entry = self.hosts.hosts().iter().find(|e| &e.name == k)?;
-                Some((&entry.name, format!("{}/", entry.url.trim_end_matches('/'))))
-            })
-            .collect();
-        crate::session::arguments().iter().any(|value| {
-            let value = value.trim();
-            let at_url =
-                |url: &str| value.get(..url.len()).is_some_and(|v| v.eq_ignore_ascii_case(url));
-            let named = || {
-                value.parse::<gitea_core::types::RepoRef>().ok().and_then(|r| r.host).is_some_and(
-                    |h| on.iter().any(|(k, _)| k.same_host(&h, gitea_core::config::HostPart::Site)),
-                )
-            };
-            on.iter().any(|(_, url)| at_url(url)) || named()
-        })
+        // Decided before anything is read or written for the host: no credential, no OAuth
+        // renewal, no `hosts.toml` save for one only guessed.
+        let staged = Self::stage(globals)?;
+        refuse_a_tie(staged.selection.tied.as_ref(), &staged.selection.source)?;
+        Self::build(globals, staged, Mode::Command)
     }
 
     /// [`Runtime::new`] without its refusal of a guessed host: for `api`, `raw` and `web`, which
@@ -1237,6 +1215,21 @@ fn say_the_login_note(note: &str, mode: &Mode, env: &dyn Env, warnings: &mut Vec
             }));
         }
     }
+}
+
+/// Refuses a host only guessed ([`Runtime::new`]): `tied`, the checkout's remote on several saved
+/// instances, with nothing naming one, `--host` or the environment (`source`), or a target on
+/// the command line ([`crate::session::named_hosts`]). A target naming one of them settles the
+/// guess: the command itself then checks the host it names against the one in use.
+fn refuse_a_tie(tied: Option<&Tied>, source: &HostSource) -> Result<()> {
+    let Some(tied) = tied else { return Ok(()) };
+    if matches!(source, HostSource::Flag | HostSource::Env(_)) {
+        return Ok(());
+    }
+    let named = crate::session::named_hosts()
+        .iter()
+        .any(|h| tied.keys.iter().any(|k| k.same_host(h, gitea_core::config::HostPart::Site)));
+    if named { Ok(()) } else { Err(tied.refusal()) }
 }
 
 /// The host a command talks to, and the repository resolution that chose it — worked out

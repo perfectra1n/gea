@@ -1451,6 +1451,7 @@ fn the_callers_repository_is_left_alone() {
         "a_helper_set_under_a_pattern_git_matches_is_found",
         "a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there",
         "a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it",
+        "a_guessed_host_is_refused_before_its_session_is_renewed",
         "a_new_pin_clears_every_older_one",
         "local_pull_requests_take_the_checkouts_own_repository_however_named",
         "a_pin_marks_the_remote_that_names_the_repository_on_its_host",
@@ -1936,6 +1937,44 @@ fn auth_status_says_the_environment_users_note_once() {
     let why = String::from_utf8_lossy(&out.stderr);
     assert_eq!(why.matches("GEA_USER names nobody").count(), 1, "{why}");
     assert!(why.contains("127.0.0.1:9") && why.contains("127.0.0.1:8"), "{why}");
+}
+
+/// Bug this prevents: a command on a host only guessed (the checkout's remote on either of two
+/// saved instances) refused only after the runtime had read its credential, renewing an expired
+/// OAuth session on the guessed instance and saving it. Nothing is read, renewed or sent first.
+#[test]
+fn a_guessed_host_is_refused_before_its_session_is_renewed() {
+    let (renewer, renewals) = recording_host();
+    let (active, active_seen) = recording_host();
+    let (other, _) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let session = format!(
+        concat!(
+            r#"{{"v":1,"kind":"oauth2","access_token":"at","refresh_token":"rt","#,
+            r#""expires_at":"2000-01-01T00:00:00Z","#,
+            r#""client_id":"a4792ccc-144e-407e-86c9-5e7d8d9c3269","#,
+            r#""token_endpoint":"{}/login/oauth/access_token"}}"#,
+        ),
+        renewer
+    );
+    let entry = format!(
+        "[[hosts]]\nname = \"{a}\"\nurl = \"{active}\"\nactive_login = \"me\"\n\
+         credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"me\"\nkind = \"oauth2\"\n\
+         token = '{session}'\n\n"
+    );
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[entry, host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["issue", "list", "--no-retry"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("more than one saved instance"), "{said}");
+    assert!(heads(&renewals).is_empty(), "renewed on a guessed host: {:?}", heads(&renewals));
+    assert!(heads(&active_seen).is_empty(), "{:?}", heads(&active_seen));
 }
 
 /// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the

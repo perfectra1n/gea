@@ -580,6 +580,12 @@ impl<T> InstanceUrl<T> {
     pub fn as_str(&self) -> &str {
         &self.typed
     }
+
+    /// The instance the URL names, `host[:port][/subpath]` with no userinfo; `None` for a path
+    /// without scheme and host.
+    pub fn site(&self) -> Option<&str> {
+        self.site.as_deref()
+    }
 }
 
 impl<T> fmt::Display for InstanceUrl<T> {

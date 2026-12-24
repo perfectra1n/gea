@@ -215,30 +215,44 @@ pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) ->
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
     check_output_syntax(globals)?;
     crate::session::begin(globals);
-    crate::session::note_arguments(targets(leaf_matches));
+    crate::session::note_named_hosts(named_hosts(leaf, leaf_matches));
     Ok(())
 }
 
-/// The leaf's values that name what it acts on, as typed: a repository (`HOST/owner/name`), a
-/// pull request or a run (a number, or a URL on an instance). Read by the type each was parsed
-/// into, never by the text: free text (a `--website`, a `--body`) naming an instance's address
-/// names no target, and settles nothing.
-fn targets(matches: &ArgMatches) -> Vec<String> {
-    use crate::args::{PrSelector, RepoArg};
-    use crate::cmd::run::run_ref::RunRef;
-    let is_target = |id: &str| {
-        matches.try_get_many::<RepoArg>(id).is_ok()
-            || matches.try_get_many::<PrSelector>(id).is_ok()
-            || matches.try_get_many::<RunRef>(id).is_ok()
-    };
-    matches
+/// The instances the leaf's targets name: each value parsed into a type that names a target
+/// ([`crate::args::NamesATarget`]), and `repo rename`'s positionals, which the command parses
+/// itself. Read by the type each was parsed into, never by the text: free text (a `--website`, a
+/// `--body`) naming an instance's address names no target, and settles nothing.
+fn named_hosts(leaf: &str, matches: &ArgMatches) -> Vec<String> {
+    use crate::args::NamesATarget;
+    fn of<T: NamesATarget + Clone + Send + Sync + 'static>(
+        matches: &ArgMatches,
+        id: &str,
+    ) -> Option<Vec<String>> {
+        let values = matches.try_get_many::<T>(id).ok()??;
+        Some(values.filter_map(NamesATarget::named_host).collect())
+    }
+    let mut hosts: Vec<String> = matches
         .ids()
         .map(clap::Id::as_str)
-        .filter(|id| is_target(id))
-        .filter_map(|id| matches.try_get_raw(id).ok().flatten())
+        .filter_map(|id| {
+            of::<crate::args::RepoArg>(matches, id)
+                .or_else(|| of::<crate::args::PrSelector>(matches, id))
+                .or_else(|| of::<crate::cmd::run::run_ref::RunRef>(matches, id))
+                .or_else(|| of::<crate::cmd::ci::target::Target>(matches, id))
+        })
         .flatten()
-        .filter_map(|v| v.to_str().map(str::to_owned))
-        .collect()
+        .collect();
+    if leaf == "repo rename" {
+        let word = |id: &str| matches.try_get_one::<String>(id).ok().flatten().cloned();
+        if let Some(first) = word("first") {
+            let args = crate::cmd::repo::edit::RenameArgs { first, second: word("second") };
+            if let Ok((Some(repo), _)) = crate::cmd::repo::edit::rename_target(&args) {
+                hosts.extend(repo.named_host());
+            }
+        }
+    }
+    hosts
 }
 
 /// Parse and run one command line of the derive tree (`api`, `web` and every porcelain group),
